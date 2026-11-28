@@ -64,7 +64,7 @@ object HomeAssistantAuth {
             // Only plain-HTTP calls wait here, on their own thread, so HTTPS calls in the same race start right away.
             val url = chain.request().url
             val instanceId = unverifiedHttpOrigins[origin(url)]?.second
-            if (instanceId != null && !LocalHomeAssistant.isVerified(url.host, instanceId)) {
+            if (instanceId != null && !LocalHomeAssistant.isVerified(url.host, instanceId) { chain.call().isCanceled() }) {
                 throw IOException("Home Assistant at ${url.host} did not confirm its identity")
             }
             chain.proceed(chain.request())
@@ -118,14 +118,17 @@ object HomeAssistantAuth {
         val urls = listOfNotNull(getInternalUrl(context), getExternalUrl(context), signInUrl)
             .distinctBy { it.lowercase() }
         val instanceId = prefs(context).getString("ha_instance_id", null).orEmpty()
+        val signInOrigin = signInUrl?.toHttpUrlOrNull()?.let(::origin)
+        val activeUnverified = mutableMapOf<String, Pair<String, String>>()
         for (url in urls) {
             val parsed = url.toHttpUrlOrNull()?.takeIf { !it.isHttps } ?: continue
-            if (url.equals(signInUrl, ignoreCase = true)) {
-                unverifiedHttpOrigins.remove(origin(parsed))
-            } else {
-                unverifiedHttpOrigins[origin(parsed)] = parsed.host to instanceId
+            val key = origin(parsed)
+            if (key != signInOrigin) {
+                activeUnverified[key] = parsed.host to instanceId
             }
         }
+        unverifiedHttpOrigins.keys.retainAll(activeUnverified.keys)
+        unverifiedHttpOrigins.putAll(activeUnverified)
         LocalHomeAssistant.watch(context) { unverifiedHttpOrigins.values.toList() }
         if (instanceId.isBlank() && unverifiedHttpOrigins.isNotEmpty()) fetchInstanceId(context, urls)
         return urls
@@ -142,11 +145,15 @@ object HomeAssistantAuth {
             instanceIdFetchedAt = now
         }
         val appContext = context.applicationContext
+        val signInOrigin = getBaseUrl(appContext)?.trimEnd('/')?.toHttpUrlOrNull()?.let(::origin)
+        val trustedUrls = urls.filter { candidate ->
+            val parsed = candidate.toHttpUrlOrNull() ?: return@filter false
+            parsed.isHttps || origin(parsed) == signInOrigin
+        }
         ioExecutor.execute {
-            // Unverified local addresses are refused without a probe, so this reaches Home Assistant over HTTPS.
-            if (urls.any { saveInstanceId(appContext, it, webhookId) }) {
+            if (trustedUrls.any { saveInstanceId(appContext, it, webhookId) }) {
                 endpoints(appContext)
-                unverifiedHttpOrigins.values.forEach { (host, id) -> LocalHomeAssistant.isVerified(host, id) }
+                LocalHomeAssistant.precheck(unverifiedHttpOrigins.values.toList())
             }
         }
     }
@@ -186,6 +193,8 @@ object HomeAssistantAuth {
         synchronized(tokenLock) {
             cachedToken = null
             cachedExpiresAt = 0L
+            unverifiedHttpOrigins.clear()
+            LocalHomeAssistant.clear()
             p.edit()
                 .remove("ha_url")
                 .remove("ha_internal_url")
@@ -391,6 +400,8 @@ object HomeAssistantAuth {
                         val prefs = prefs(context)
                         val editor = prefs.edit()
                         if (prefs.getString("ha_url", null) != cleanUrl) {
+                            unverifiedHttpOrigins.clear()
+                            LocalHomeAssistant.clear()
                             editor.remove("ha_internal_url")
                                 .remove("ha_external_url")
                                 .remove("ha_instance_id")
@@ -1025,7 +1036,11 @@ object HomeAssistantAuth {
             httpClient.newCall(request).execute().use { response ->
                 val instanceId = JSONObject(response.body?.string().orEmpty()).optString("instance_id")
                 (response.isSuccessful && instanceId.isNotBlank()).also { saved ->
-                    if (saved) prefs(context).edit().putString("ha_instance_id", instanceId).apply()
+                    if (saved) {
+                        prefs(context).edit().putString("ha_instance_id", instanceId).apply()
+                        endpoints(context)
+                        LocalHomeAssistant.precheck(unverifiedHttpOrigins.values.toList())
+                    }
                 }
             }
         } catch (e: Exception) {

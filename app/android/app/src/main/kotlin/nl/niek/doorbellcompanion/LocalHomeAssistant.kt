@@ -12,74 +12,145 @@ import java.net.Socket
 import java.net.SocketAddress
 import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.SocketFactory
-import kotlin.concurrent.thread
 import kotlin.random.Random
 
 /**
  * Confirms that a plain-HTTP address is the signed-in Home Assistant before it receives credentials.
  * Home Assistant's mDNS service record includes its instance ID, so a direct mDNS query to the address
  * must return `uuid=<instance ID>`. Another device that happens to use the same address can't do that.
- * A successful check only counts for the network it ran on, and connections to that address use that network.
+ * Results are cached per active [Network], prechecked on network changes, and coalesced across callers.
  */
 object LocalHomeAssistant {
-    private val verified: MutableSet<String> = ConcurrentHashMap.newKeySet()
-    /** The address each verified host answered from, and the network each verified address answered on. */
+    private const val MDNS_PORT = 5353
+    private const val PROBE_TIMEOUT_MS = 800L
+    private val RETRY_DELAYS_MS = longArrayOf(0L, 100L, 300L)
+
+    private val stateLock = Any()
+    private val verified = mutableSetOf<String>()
+    private val inFlight = mutableMapOf<String, Probe>()
     private val addresses = ConcurrentHashMap<String, InetAddress>()
     private val routes = ConcurrentHashMap<InetAddress, Network>()
-    @Volatile private var generation = 0
+    private var generation = 0
+    private var currentNetwork: Network? = null
     @Volatile private var connectivity: ConnectivityManager? = null
+
     private val serviceName = listOf("_home-assistant", "_tcp", "local")
         .fold(byteArrayOf()) { name, label -> name + label.length.toByte() + label.toByteArray() } + 0.toByte()
 
-    /** Clears checks when the default network changes, then rechecks [targets] (host to instance ID) on the new one. */
+    private class Probe(val generation: Int) {
+        val done = CountDownLatch(1)
+        val waiters = AtomicInteger(0)
+        val sockets = CopyOnWriteArrayList<DatagramSocket>()
+        @Volatile var confirmed = false
+        private val finished = AtomicBoolean(false)
+
+        fun finish(result: Boolean) {
+            if (finished.compareAndSet(false, true)) {
+                confirmed = result
+                done.countDown()
+                closeSockets()
+            }
+        }
+
+        fun cancel() = finish(false)
+
+        fun closeSockets() {
+            sockets.forEach { runCatching { it.close() } }
+            sockets.clear()
+        }
+    }
+
+    /** Clears checks when the default network changes, then prechecks [targets] (host to instance ID) on the new one. */
     @Synchronized
     fun watch(context: Context, targets: () -> Collection<Pair<String, String>>) {
         if (connectivity != null) return
         val manager = context.applicationContext.getSystemService(ConnectivityManager::class.java) ?: return
         connectivity = manager
+        synchronized(stateLock) {
+            currentNetwork = manager.activeNetwork
+        }
         manager.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
-            private var current = manager.activeNetwork
-
             override fun onAvailable(network: Network) {
-                // The first callback reports the network the app already uses, so checks in progress stay valid.
-                if (network != current) changed(network)
-                targets().forEach { (host, instanceId) -> thread { isVerified(host, instanceId) } }
+                synchronized(stateLock) {
+                    // The first callback reports the network already in use, so in-flight checks stay valid.
+                    if (network != currentNetwork) changedLocked(network)
+                }
+                precheck(targets())
             }
 
-            override fun onLost(network: Network) = changed(null)
-
-            private fun changed(network: Network?) {
-                current = network
-                generation++
-                verified.clear()
+            override fun onLost(network: Network) {
+                synchronized(stateLock) {
+                    // Ignore stale onLost callbacks after Android has already switched to a newer network.
+                    if (network == currentNetwork) changedLocked(null)
+                }
             }
         })
     }
 
-    /** Returns whether [host] confirmed [instanceId] on the current network, checking it now if needed. */
-    fun isVerified(host: String, instanceId: String): Boolean {
-        if (instanceId.isBlank()) return false
-        val started = generation
+    /** Warms the verification cache in the background so upcoming rings have zero verification overhead. */
+    fun precheck(targets: Collection<Pair<String, String>>) {
+        for ((host, instanceId) in targets) {
+            if (instanceId.isBlank()) continue
+            HomeAssistantAuth.ioExecutor.execute { isVerified(host, instanceId) }
+        }
+    }
+
+    /** Clears all cached verifications and routes (e.g., on disconnect or server change). */
+    fun clear() {
+        synchronized(stateLock) {
+            changedLocked(currentNetwork)
+        }
+    }
+
+    /** Returns whether [host] confirmed [instanceId] on the current network, coalescing concurrent checks. */
+    fun isVerified(host: String, instanceId: String, isCanceled: () -> Boolean = { false }): Boolean {
+        if (instanceId.isBlank() || isCanceled()) return false
         val network = connectivity?.activeNetwork ?: return false
         val key = "$network/$host/$instanceId"
-        if (key in verified) return true
-        val address = try {
-            InetAddress.getByName(host)
-        } catch (_: Exception) {
-            return false
+
+        val probe: Probe
+        val shouldStart: Boolean
+        synchronized(stateLock) {
+            if (network != currentNetwork) changedLocked(network)
+            if (key in verified) return true
+            val existing = inFlight[key]
+            if (existing != null) {
+                probe = existing
+                shouldStart = false
+            } else {
+                probe = Probe(generation)
+                inFlight[key] = probe
+                shouldStart = true
+            }
+            probe.waiters.incrementAndGet()
         }
-        val confirmed = try {
-            query(network, address, "uuid=$instanceId".toByteArray())
-        } catch (_: Exception) {
+
+        if (shouldStart) {
+            HomeAssistantAuth.ioExecutor.execute { runProbe(network, host, instanceId, key, probe) }
+        }
+
+        return try {
+            while (!probe.done.await(50, TimeUnit.MILLISECONDS)) {
+                if (isCanceled()) return false
+            }
+            probe.confirmed
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
             false
+        } finally {
+            if (probe.waiters.decrementAndGet() == 0 && probe.done.count > 0) {
+                probe.cancel()
+                synchronized(stateLock) {
+                    if (inFlight[key] === probe) inFlight.remove(key)
+                }
+            }
         }
-        // A check that started before a network change says nothing about the new network.
-        if (!confirmed || started != generation) return false
-        addresses[host] = address
-        routes[address] = network
-        verified += key
-        return true
     }
 
     /** Resolves a verified host to the address that answered the check. */
@@ -89,8 +160,8 @@ object LocalHomeAssistant {
     }
 
     /**
-     * Binds a connection to a verified address to the network the check ran on. If the phone switched networks
-     * after the check, the connection uses the old network or fails; it never goes out over the new one.
+     * Binds connections to a verified address to the network the check ran on. If the phone switched networks
+     * right after the check, the connection uses the old network or fails instead of leaking onto the new one.
      */
     val socketFactory: SocketFactory = object : SocketFactory() {
         private val system = SocketFactory.getDefault()
@@ -110,31 +181,109 @@ object LocalHomeAssistant {
             system.createSocket(address, port, localAddress, localPort)
     }
 
-    /** Queries twice, the second time from a new socket: after a miss, a retry on the same socket rarely gets an answer. */
-    private fun query(network: Network, address: InetAddress, expected: ByteArray): Boolean =
-        (1..2).any { queryOnce(network, address, expected) }
-
-    private fun queryOnce(network: Network, address: InetAddress, expected: ByteArray): Boolean = DatagramSocket().use { socket ->
-        network.bindSocket(socket)
-        socket.connect(address, 5353)
-        socket.soTimeout = 400
-        // A legacy unicast query gets a direct reply. A fresh ID keeps a retry from being dropped as a duplicate.
-        val id = Random.nextInt(0x10000)
-        val packet = byteArrayOf((id shr 8).toByte(), id.toByte(), 0, 0, 0, 1, 0, 0, 0, 0, 0, 0) +
-            serviceName + byteArrayOf(0, 12, 0, 1) // PTR, IN
-        socket.send(DatagramPacket(packet, packet.size))
-        val buffer = ByteArray(9000)
-        try {
-            while (true) {
-                val reply = DatagramPacket(buffer, buffer.size)
-                socket.receive(reply)
-                if (buffer.contains(reply.length, expected)) return true
-            }
-        } catch (_: SocketTimeoutException) {
-        }
-        false
+    private fun changedLocked(network: Network?) {
+        currentNetwork = network
+        generation++
+        verified.clear()
+        addresses.clear()
+        routes.clear()
+        inFlight.values.forEach { it.cancel() }
+        inFlight.clear()
     }
 
-    private fun ByteArray.contains(length: Int, needle: ByteArray): Boolean =
-        (0..length - needle.size).any { start -> needle.indices.all { this[start + it] == needle[it] } }
+    private fun runProbe(network: Network, host: String, instanceId: String, key: String, probe: Probe) {
+        try {
+            val address = try {
+                network.getByName(host)
+            } catch (_: Exception) {
+                probe.finish(false)
+                return
+            }
+            val expected = expectedTxtEntry(instanceId)
+            val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PROBE_TIMEOUT_MS)
+            val remaining = AtomicInteger(RETRY_DELAYS_MS.size)
+
+            for (delayMs in RETRY_DELAYS_MS) {
+                HomeAssistantAuth.ioExecutor.execute {
+                    try {
+                        if (delayMs > 0 && probe.done.await(delayMs, TimeUnit.MILLISECONDS)) return@execute
+                        if (probe.done.count == 0L) return@execute
+                        val leftMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
+                        if (leftMs <= 0L) return@execute
+                        if (queryOnce(network, address, expected, leftMs.toInt(), probe)) {
+                            synchronized(stateLock) {
+                                // A check that started before a network change says nothing about the new network.
+                                if (probe.generation == generation) {
+                                    addresses[host] = address
+                                    routes[address] = network
+                                    verified += key
+                                    probe.finish(true)
+                                } else {
+                                    probe.finish(false)
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {
+                    } finally {
+                        if (remaining.decrementAndGet() == 0) probe.finish(false)
+                    }
+                }
+            }
+            probe.done.await(PROBE_TIMEOUT_MS + 50, TimeUnit.MILLISECONDS)
+            probe.finish(false)
+        } finally {
+            synchronized(stateLock) {
+                if (inFlight[key] === probe) inFlight.remove(key)
+            }
+        }
+    }
+
+    private fun queryOnce(
+        network: Network,
+        address: InetAddress,
+        expected: ByteArray,
+        timeoutMs: Int,
+        probe: Probe,
+    ): Boolean {
+        val socket = DatagramSocket()
+        probe.sockets.add(socket)
+        try {
+            if (probe.done.count == 0L) return false
+            network.bindSocket(socket)
+            socket.connect(address, MDNS_PORT)
+            socket.soTimeout = timeoutMs
+            val packet = buildQueryPacket()
+            socket.send(DatagramPacket(packet, packet.size))
+            val buffer = ByteArray(9000)
+            while (probe.done.count > 0L) {
+                val reply = DatagramPacket(buffer, buffer.size)
+                socket.receive(reply)
+                if (isMatchingReply(buffer, reply.length, expected)) return true
+            }
+        } catch (_: SocketTimeoutException) {
+        } catch (_: Exception) {
+        } finally {
+            probe.sockets.remove(socket)
+            runCatching { socket.close() }
+        }
+        return false
+    }
+
+    internal fun buildQueryPacket(id: Int = Random.nextInt(0x10000)): ByteArray =
+        byteArrayOf((id shr 8).toByte(), id.toByte(), 0, 0, 0, 1, 0, 0, 0, 0, 0, 0) +
+            serviceName + byteArrayOf(0, 12, 0, 1) // PTR, IN
+
+    internal fun expectedTxtEntry(instanceId: String): ByteArray {
+        val raw = "uuid=$instanceId".toByteArray(Charsets.UTF_8)
+        return if (raw.size <= 255) byteArrayOf(raw.size.toByte()) + raw else raw
+    }
+
+    internal fun isMatchingReply(packet: ByteArray, length: Int, expected: ByteArray): Boolean {
+        if (length < 12 || length < expected.size) return false
+        // QR bit must be set so reflected queries are ignored.
+        if ((packet[2].toInt() and 0x80) == 0) return false
+        return (12..length - expected.size).any { start ->
+            expected.indices.all { packet[start + it] == expected[it] }
+        }
+    }
 }

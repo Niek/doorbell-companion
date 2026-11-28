@@ -101,6 +101,8 @@ final class HomeAssistant {
   private(set) var localURL: URL?
   private(set) var externalURL: URL?
   private var instanceID: String?
+  private var instanceIDFetchedAt: TimeInterval = 0
+  private let localVerifier = LocalHomeAssistant()
   private var deviceRegistration: String?
   private var registeredPushToken: String?
   private var registrationServer: URL?
@@ -132,6 +134,7 @@ final class HomeAssistant {
     deviceRegistration = defaults.string(forKey: "registration")
     registeredPushToken = defaults.string(forKey: "registered_push_token")
     registrationServer = defaults.url(forKey: "registration_server")
+    localVerifier.watch { [weak self] in self?.unverifiedLocalTargets() ?? [] }
   }
 
   nonisolated static func serverURL(_ raw: String) throws -> URL {
@@ -152,6 +155,7 @@ final class HomeAssistant {
     guard let candidate, candidate.absoluteString.lowercased() != url?.absoluteString.lowercased() else { return }
     localURL = candidate
     defaults.set(candidate, forKey: "local_url")
+    localVerifier.precheck()
   }
 
   func cachedICEServers() -> [JSON]? {
@@ -202,6 +206,7 @@ final class HomeAssistant {
       localURL = nil
       externalURL = nil
       instanceID = nil
+      localVerifier.clear()
       defaults.removeObject(forKey: "local_url")
       defaults.removeObject(forKey: "external_url")
       defaults.removeObject(forKey: "instance_id")
@@ -279,14 +284,9 @@ final class HomeAssistant {
   }
 
   func authorizedSocket(at endpoint: URL, session: URLSession? = nil, token: () async throws -> String) async throws -> HASocket {
-    let local = needsVerification(endpoint)
-    let socket = local ? HASocket(localURL: endpoint) : HASocket(baseURL: endpoint, session: session ?? webSockets)
+    guard await verifyLocalEndpoint(endpoint) else { throw URLError(.cannotConnectToHost) }
+    let socket = HASocket(baseURL: endpoint, session: session ?? webSockets)
     do {
-      if local {
-        // The socket's own connection has to reach this Home Assistant before the token goes out on it.
-        guard let instanceID else { throw URLError(.cannotConnectToHost) }
-        try await socket.verify(instanceID: instanceID)
-      }
       guard try await socket.receive()["type"] as? String == "auth_required" else {
         throw DoorbellCompanionError("Unexpected Home Assistant WebSocket response")
       }
@@ -497,6 +497,7 @@ final class HomeAssistant {
     externalURL = (config["external_url"] as? String).flatMap { try? Self.serverURL($0) }
     defaults.set(localURL, forKey: "local_url")
     defaults.set(externalURL, forKey: "external_url")
+    localVerifier.precheck()
   }
 
   static func discoverDoorbells(devices: [JSON], entities: [JSON], states: [JSON],
@@ -746,6 +747,7 @@ final class HomeAssistant {
     localURL = nil
     externalURL = nil
     instanceID = nil
+    localVerifier.clear()
     deviceRegistration = nil
     registeredPushToken = nil
     registrationServer = nil
@@ -854,16 +856,61 @@ final class HomeAssistant {
     try await request(at: endpoint, path: "api/camera_proxy/\(camera)", token: token)
   }
 
-  /// Plain-HTTP addresses other than the sign-in URL use a connection that is verified before the request goes out
-  /// on it. Only that address's request waits, so HTTPS requests in the same race start right away.
+  /// Plain-HTTP addresses other than the sign-in URL must confirm the Home Assistant instance ID over mDNS
+  /// before they receive credentials. HTTPS requests in the same race never wait.
   private func perform(_ request: URLRequest, at endpoint: URL) async throws -> (Data, URLResponse) {
-    guard needsVerification(endpoint) else { return try await session.data(for: request) }
-    guard let instanceID else { throw URLError(.cannotConnectToHost) }
-    return try await LocalHTTP.data(for: request, instanceID: instanceID)
+    guard await verifyLocalEndpoint(endpoint) else { throw URLError(.cannotConnectToHost) }
+    return try await session.data(for: request)
   }
 
-  private func needsVerification(_ endpoint: URL) -> Bool {
-    endpoint.scheme?.lowercased() == "http" && endpoint.absoluteString.lowercased() != url?.absoluteString.lowercased()
+  private func verifyLocalEndpoint(_ endpoint: URL) async -> Bool {
+    guard Self.needsVerification(endpoint, signInURL: url) else { return true }
+    guard let host = endpoint.host, !host.isEmpty else { return false }
+    guard let instanceID, !instanceID.isEmpty else {
+      fetchInstanceIDInBackground()
+      return false
+    }
+    return await localVerifier.isVerified(host: host, instanceID: instanceID)
+  }
+
+  private func unverifiedLocalTargets() -> [(host: String, instanceID: String)] {
+    guard let instanceID, !instanceID.isEmpty else { return [] }
+    return endpoints.compactMap { endpoint in
+      guard Self.needsVerification(endpoint, signInURL: url),
+            let host = endpoint.host, !host.isEmpty else { return nil }
+      return (host: host, instanceID: instanceID)
+    }
+  }
+
+  /// Installs from before local verification have no instance ID; fetch it in the background, at most once a minute.
+  private func fetchInstanceIDInBackground() {
+    guard instanceID == nil, let registration = deviceRegistration, !registration.isEmpty else { return }
+    let now = ProcessInfo.processInfo.systemUptime
+    guard now - instanceIDFetchedAt >= 60 else { return }
+    instanceIDFetchedAt = now
+    let trusted = endpoints.filter { !Self.needsVerification($0, signInURL: url) }
+    guard !trusted.isEmpty else { return }
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      for endpoint in trusted {
+        await self.saveInstanceID(at: endpoint, registration: registration)
+        if self.instanceID != nil { break }
+      }
+    }
+  }
+
+  nonisolated static func needsVerification(_ endpoint: URL, signInURL: URL?) -> Bool {
+    guard endpoint.scheme?.lowercased() == "http" else { return false }
+    guard let endpointOrigin = origin(of: endpoint) else { return true }
+    return endpointOrigin != signInURL.flatMap(origin(of:))
+  }
+
+  nonisolated static func origin(of url: URL) -> String? {
+    guard let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased(), !host.isEmpty else {
+      return nil
+    }
+    let port = url.port ?? (scheme == "https" ? 443 : 80)
+    return "\(scheme)://\(host):\(port)"
   }
 
   private func saveInstanceID(at endpoint: URL, registration: String) async {
@@ -872,6 +919,7 @@ final class HomeAssistant {
           let id = config["instance_id"] as? String, !id.isEmpty else { return }
     instanceID = id
     defaults.set(id, forKey: "instance_id")
+    localVerifier.precheck()
   }
 
   private func saveDoorbells() {
@@ -963,74 +1011,38 @@ final class HomeAssistant {
 
 @MainActor
 final class HASocket {
-  private let task: URLSessionWebSocketTask?
-  /// A local plain-HTTP socket runs on its own connection so it can be verified before the token is sent.
-  private let local: LocalConnection?
+  private let task: URLSessionWebSocketTask
   private var nextID = 0
 
   init(baseURL: URL, session: URLSession) {
-    task = session.webSocketTask(with: URLRequest(url: Self.webSocketURL(baseURL), timeoutInterval: 8))
-    local = nil
-    task?.resume()
-  }
-
-  init(localURL baseURL: URL) {
-    let options = NWProtocolWebSocket.Options()
-    options.autoReplyPing = true
-    let parameters = NWParameters.tcp
-    parameters.defaultProtocolStack.applicationProtocols.insert(options, at: 0)
-    task = nil
-    local = LocalConnection(to: .url(Self.webSocketURL(baseURL)), using: parameters)
-  }
-
-  private static func webSocketURL(_ baseURL: URL) -> URL {
     var components = URLComponents(url: baseURL.appendingPathComponent("api/websocket"),
                                    resolvingAgainstBaseURL: false)!
     components.scheme = baseURL.scheme == "http" ? "ws" : "wss"
-    return components.url!
+    task = session.webSocketTask(with: URLRequest(url: components.url!, timeoutInterval: 8))
+    task.resume()
   }
 
-  /// Confirms that this socket's connection reaches Home Assistant `instanceID` on the network it runs on.
-  func verify(instanceID: String) async throws {
-    guard let local else { return }
-    try await withTimeout(8) { try await local.verify(instanceID: instanceID) }
-  }
-
-  func close() {
-    task?.cancel(with: .goingAway, reason: nil)
-    local?.cancel()
-  }
+  func close() { task.cancel(with: .goingAway, reason: nil) }
 
   func send(_ object: JSON) async throws {
     let data = try JSONSerialization.data(withJSONObject: object)
-    if let local {
-      let text = NWProtocolWebSocket.Metadata(opcode: .text)
-      try await local.send(data, context: NWConnection.ContentContext(identifier: "text", metadata: [text]))
-    } else {
-      try await task?.send(.string(String(decoding: data, as: UTF8.self)))
-    }
+    try await task.send(.string(String(decoding: data, as: UTF8.self)))
   }
 
   func receive() async throws -> JSON {
     try await withTaskCancellationHandler {
       let data: Data
-      if let local {
-        data = try await local.receiveWebSocketMessage()
-      } else if let task {
-        switch try await task.receive() {
-        case .string(let value): data = Data(value.utf8)
-        case .data(let value): data = value
-        @unknown default: throw DoorbellCompanionError("Unknown Home Assistant WebSocket response")
-        }
-      } else {
-        throw HAWebSocketUnavailableError()
+      switch try await task.receive() {
+      case .string(let value): data = Data(value.utf8)
+      case .data(let value): data = value
+      @unknown default: throw DoorbellCompanionError("Unknown Home Assistant WebSocket response")
       }
       guard let result = try JSONSerialization.jsonObject(with: data) as? JSON else {
         throw DoorbellCompanionError("Invalid Home Assistant WebSocket response")
       }
       return result
-    } onCancel: { [task] in
-      task?.cancel(with: .goingAway, reason: nil)
+    } onCancel: {
+      task.cancel(with: .goingAway, reason: nil)
     }
   }
 
@@ -1076,262 +1088,303 @@ final class HASocket {
   }
 }
 
-/// Runs `body`, or cancels it and throws `URLError(.timedOut)` after `seconds`.
-func withTimeout<T: Sendable>(_ seconds: Double, _ body: @escaping @Sendable () async throws -> T) async throws -> T {
-  try await withThrowingTaskGroup(of: T.self) { group in
-    group.addTask(operation: body)
-    group.addTask {
-      try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-      throw URLError(.timedOut)
-    }
-    defer { group.cancelAll() }
-    return try await group.next()!
-  }
-}
+/// Confirms that a plain-HTTP address is the signed-in Home Assistant before it receives credentials.
+/// Home Assistant's mDNS service record includes `uuid=<instance ID>`. Results are cached for the active
+/// network path, prechecked on network changes, cleared when the app enters the background (so suspension
+/// never carries trust to another Wi-Fi), and coalesced across concurrent callers.
+@MainActor
+final class LocalHomeAssistant {
+  private static let backgroundNotification = Notification.Name("UIApplicationDidEnterBackgroundNotification")
 
-/// Confirms that a local plain-HTTP connection reaches the signed-in Home Assistant before it carries credentials.
-/// Home Assistant's mDNS service record includes its instance ID. Once a connection is open, a direct mDNS query
-/// goes to that connection's peer over the same interface, and the reply must contain `uuid=<instance ID>`.
-/// Every connection is checked on its own, so a result never carries over to another network.
-enum LocalHomeAssistant {
-  /// Queries at once and again at 0.4 seconds on a new socket, since a retry on the same socket rarely gets an
-  /// answer after a miss, and gives up at 0.8 seconds.
-  static func isVerified(path: NWPath, host: NWEndpoint.Host, instanceID: String) async -> Bool {
-    var remote: NWEndpoint.Host?
-    if case .hostPort(let address, _)? = path.remoteEndpoint { remote = address }
-    let peer = remote ?? host
-    let interface = path.availableInterfaces.first
-    let expected = Data("uuid=\(instanceID)".utf8)
-    let found = try? await withTimeout(0.8) {
-      await withTaskGroup(of: Bool.self) { group in
-        for delay: UInt64 in [0, 400_000_000] {
-          group.addTask {
-            try? await Task.sleep(nanoseconds: delay)
-            return await Self.query(peer, interface: interface, expected: expected)
+  @MainActor
+  private final class ProbeEntry {
+    let generation: Int
+    var task: Task<Void, Never>?
+    private var continuations: [UUID: CheckedContinuation<Bool, Never>] = [:]
+    private var result: Bool?
+    private let onEmptyCancel: () -> Void
+
+    init(generation: Int, onEmptyCancel: @escaping () -> Void) {
+      self.generation = generation
+      self.onEmptyCancel = onEmptyCancel
+    }
+
+    func wait() async -> Bool {
+      if let result { return result }
+      if Task.isCancelled { return false }
+      let id = UUID()
+      return await withTaskCancellationHandler {
+        await withCheckedContinuation { continuation in
+          if let result {
+            continuation.resume(returning: result)
+          } else if Task.isCancelled {
+            continuation.resume(returning: false)
+          } else {
+            continuations[id] = continuation
           }
         }
-        for await found in group where found {
+      } onCancel: {
+        Task { @MainActor in
+          self.cancelWaiter(id)
+        }
+      }
+    }
+
+    private func cancelWaiter(_ id: UUID) {
+      if let continuation = continuations.removeValue(forKey: id) {
+        continuation.resume(returning: false)
+      }
+      if continuations.isEmpty && result == nil {
+        task?.cancel()
+        result = false
+        onEmptyCancel()
+      }
+    }
+
+    func resolve(_ value: Bool) {
+      guard result == nil else { return }
+      result = value
+      let pending = continuations.values
+      continuations.removeAll()
+      for continuation in pending {
+        continuation.resume(returning: value)
+      }
+    }
+
+    func cancelAll() {
+      task?.cancel()
+      resolve(false)
+    }
+  }
+
+  private let monitor = NWPathMonitor()
+  private let monitorQueue = DispatchQueue(label: "nl.niek.doorbellcompanion.local-network")
+  private var watching = false
+  private var currentPath: NWPath?
+  private var generation = 0
+  private var verified: [String: TimeInterval] = [:]
+  private var inFlight: [String: ProbeEntry] = [:]
+  private var targetsProvider: (() -> [(host: String, instanceID: String)])?
+  private var backgroundObserver: NSObjectProtocol?
+
+  var port: UInt16 = 5353
+  var retryDelaysNs: [UInt64] = [0, 100_000_000, 300_000_000]
+  var probeTimeoutNs: UInt64 = 800_000_000
+  var cacheTTL: TimeInterval = 30
+
+  deinit {
+    monitor.cancel()
+    if let backgroundObserver {
+      NotificationCenter.default.removeObserver(backgroundObserver)
+    }
+  }
+
+  func watch(targets: @escaping () -> [(host: String, instanceID: String)]) {
+    targetsProvider = targets
+    guard !watching else { return }
+    watching = true
+    backgroundObserver = NotificationCenter.default.addObserver(
+      forName: Self.backgroundNotification, object: nil, queue: .main
+    ) { [weak self] _ in
+      Task { @MainActor in self?.clear() }
+    }
+    monitor.pathUpdateHandler = { [weak self] path in
+      Task { @MainActor in self?.handlePathUpdate(path) }
+    }
+    monitor.start(queue: monitorQueue)
+  }
+
+  func precheck() {
+    guard let targets = targetsProvider?() else { return }
+    for target in targets where !target.instanceID.isEmpty {
+      Task { @MainActor [weak self] in
+        _ = await self?.isVerified(host: target.host, instanceID: target.instanceID)
+      }
+    }
+  }
+
+  func clear() {
+    generation += 1
+    verified.removeAll()
+    let active = inFlight.values
+    inFlight.removeAll()
+    for entry in active { entry.cancelAll() }
+  }
+
+  func isVerified(host: String, instanceID: String) async -> Bool {
+    guard !host.isEmpty, !instanceID.isEmpty, !Task.isCancelled else { return false }
+    if watching {
+      let livePath = monitor.currentPath
+      if let currentPath, livePath != currentPath {
+        handlePathUpdate(livePath)
+      }
+    }
+    let key = "\(host.lowercased())/\(instanceID)"
+    let now = ProcessInfo.processInfo.systemUptime
+    if let verifiedAt = verified[key], now - verifiedAt < cacheTTL {
+      return true
+    }
+    if let existing = inFlight[key] {
+      return await existing.wait()
+    }
+    let started = generation
+    var entryRef: ProbeEntry?
+    let entry = ProbeEntry(generation: started) { [weak self] in
+      guard let self, let entryRef, self.inFlight[key] === entryRef else { return }
+      self.inFlight.removeValue(forKey: key)
+    }
+    entryRef = entry
+    inFlight[key] = entry
+    let probePort = port
+    let delays = retryDelaysNs
+    let timeout = probeTimeoutNs
+    entry.task = Task { [weak self] in
+      let confirmed = await Self.probe(
+        host: host, port: probePort, instanceID: instanceID, delaysNs: delays, timeoutNs: timeout
+      )
+      guard let self else {
+        entry.resolve(false)
+        return
+      }
+      if self.inFlight[key] === entry {
+        self.inFlight.removeValue(forKey: key)
+      }
+      // A check that started before a network or lifecycle change says nothing about the current network.
+      let valid = confirmed && self.generation == started
+      if valid {
+        self.verified[key] = ProcessInfo.processInfo.systemUptime
+      }
+      entry.resolve(valid)
+    }
+    return await entry.wait()
+  }
+
+  private func handlePathUpdate(_ path: NWPath) {
+    if currentPath == nil {
+      currentPath = path
+      if path.status == .satisfied { precheck() }
+      return
+    }
+    guard path != currentPath else { return }
+    currentPath = path
+    clear()
+    if path.status == .satisfied { precheck() }
+  }
+
+  /// Sends staggered legacy-unicast mDNS PTR queries on fresh UDP sockets so a dropped first packet recovers quickly.
+  nonisolated static func probe(
+    host: String,
+    port: UInt16 = 5353,
+    instanceID: String,
+    delaysNs: [UInt64] = [0, 100_000_000, 300_000_000],
+    timeoutNs: UInt64 = 800_000_000
+  ) async -> Bool {
+    let expected = expectedTxtEntry(instanceID)
+    return await withTaskGroup(of: Bool?.self) { group in
+      for delay in delaysNs {
+        group.addTask {
+          if delay > 0 {
+            do { try await Task.sleep(nanoseconds: delay) }
+            catch { return false }
+          }
+          return await queryOnce(host: host, port: port, expected: expected)
+        }
+      }
+      group.addTask {
+        try? await Task.sleep(nanoseconds: timeoutNs)
+        return nil
+      }
+      var pending = delaysNs.count
+      for await outcome in group {
+        if outcome == true {
           group.cancelAll()
           return true
         }
-        return false
+        if outcome == nil {
+          group.cancelAll()
+          return false
+        }
+        pending -= 1
+        if pending == 0 {
+          group.cancelAll()
+          return false
+        }
       }
+      return false
     }
-    return found == true
   }
 
-  /// Sends a legacy unicast PTR query for `_home-assistant._tcp.local` from a new UDP socket, which gets a direct
-  /// reply. A fresh query ID keeps a retry from being dropped as a duplicate.
-  private static func query(_ host: NWEndpoint.Host, interface: NWInterface?, expected: Data) async -> Bool {
-    guard !Task.isCancelled else { return false }
-    let parameters = NWParameters.udp
-    if let interface { parameters.requiredInterface = interface }
-    let socket = LocalConnection(to: .hostPort(host: host, port: 5353), using: parameters)
-    defer { socket.cancel() }
-    let id = UInt16.random(in: 0...UInt16.max)
+  nonisolated private static func queryOnce(host: String, port: UInt16, expected: Data) async -> Bool {
+    guard !Task.isCancelled, let nwPort = NWEndpoint.Port(rawValue: port) else { return false }
+    let queue = DispatchQueue(label: "nl.niek.doorbellcompanion.mdns-probe")
+    let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .udp)
+    let packet = buildQueryPacket()
+
+    return await withTaskCancellationHandler {
+      await withCheckedContinuation { continuation in
+        queue.async {
+          var resumed = false
+          func finish(_ value: Bool) {
+            guard !resumed else { return }
+            resumed = true
+            connection.stateUpdateHandler = nil
+            connection.cancel()
+            continuation.resume(returning: value)
+          }
+          if Task.isCancelled {
+            finish(false)
+            return
+          }
+          func receiveNext() {
+            connection.receiveMessage { data, _, _, error in
+              if let data, isMatchingReply(data, expected: expected) {
+                finish(true)
+              } else if error != nil {
+                finish(false)
+              } else if !resumed {
+                receiveNext()
+              }
+            }
+          }
+          connection.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+              // Arm receive before sending so a fast LAN reply cannot beat receiveMessage registration.
+              receiveNext()
+              connection.send(content: packet, completion: .contentProcessed { error in
+                if error != nil { finish(false) }
+              })
+            case .waiting, .failed, .cancelled:
+              finish(false)
+            default:
+              break
+            }
+          }
+          connection.start(queue: queue)
+        }
+      }
+    } onCancel: {
+      connection.cancel()
+    }
+  }
+
+  nonisolated static func buildQueryPacket(id: UInt16 = UInt16.random(in: 0...UInt16.max)) -> Data {
     var packet = Data([UInt8(id >> 8), UInt8(id & 0xff), 0, 0, 0, 1, 0, 0, 0, 0, 0, 0])
     for label in ["_home-assistant", "_tcp", "local"] {
       packet.append(UInt8(label.utf8.count))
       packet.append(contentsOf: label.utf8)
     }
-    packet.append(contentsOf: [0, 0, 12, 0, 1])
-    do {
-      _ = try await socket.ready()
-      try await socket.send(packet)
-      while true {
-        if let data = try await socket.receiveMessage().0, data.range(of: expected) != nil { return true }
-      }
-    } catch {
-      return false
-    }
-  }
-}
-
-/// One Network framework connection with async helpers. Cancelling the calling task cancels the connection,
-/// and errors surface as `URLError` so callers treat them like URLSession failures.
-final class LocalConnection: @unchecked Sendable {
-  let host: NWEndpoint.Host
-  private let connection: NWConnection
-  private let queue = DispatchQueue(label: "nl.niek.doorbellcompanion.local-connection")
-  private var readyWaiter: CheckedContinuation<NWPath, Error>?
-
-  init(to endpoint: NWEndpoint, using parameters: NWParameters) {
-    switch endpoint {
-    case .hostPort(let host, _): self.host = host
-    case .url(let url): self.host = NWEndpoint.Host(url.host ?? "")
-    default: self.host = NWEndpoint.Host("")
-    }
-    connection = NWConnection(to: endpoint, using: parameters)
-    connection.start(queue: queue)
+    packet.append(contentsOf: [0, 0, 12, 0, 1]) // PTR, IN
+    return packet
   }
 
-  func cancel() { connection.cancel() }
-
-  /// Waits for the connection to open, checks its peer, and confirms the connection is still on the path
-  /// it opened on before anything with credentials is sent.
-  func verify(instanceID: String) async throws {
-    let path = try await ready()
-    guard await LocalHomeAssistant.isVerified(path: path, host: host, instanceID: instanceID),
-          case .ready = connection.state, connection.currentPath == path else {
-      throw URLError(.cannotConnectToHost)
-    }
+  nonisolated static func expectedTxtEntry(_ instanceID: String) -> Data {
+    let raw = Data("uuid=\(instanceID)".utf8)
+    return raw.count <= 255 ? Data([UInt8(raw.count)]) + raw : raw
   }
 
-  func ready() async throws -> NWPath {
-    try await perform { continuation in
-      queue.async { [self] in
-        readyWaiter = continuation
-        stateChanged(connection.state)
-        connection.stateUpdateHandler = { [self] in stateChanged($0) }
-      }
-    }
-  }
-
-  private func stateChanged(_ state: NWConnection.State) {
-    guard let waiter = readyWaiter else { return }
-    switch state {
-    case .ready:
-      readyWaiter = nil
-      if let path = connection.currentPath {
-        waiter.resume(returning: path)
-      } else {
-        waiter.resume(throwing: URLError(.cannotConnectToHost))
-      }
-    case .failed, .cancelled:
-      readyWaiter = nil
-      waiter.resume(throwing: URLError(.cannotConnectToHost))
-    default:
-      break
-    }
-  }
-
-  func send(_ data: Data, context: NWConnection.ContentContext = .defaultMessage) async throws {
-    try await perform { (continuation: CheckedContinuation<Void, Error>) in
-      connection.send(content: data, contentContext: context, isComplete: true, completion: .contentProcessed { error in
-        if error != nil { continuation.resume(throwing: URLError(.networkConnectionLost)) } else { continuation.resume() }
-      })
-    }
-  }
-
-  /// Returns the next bytes on the stream, and whether the other side has closed it.
-  func receive() async throws -> (Data?, Bool) {
-    try await perform { continuation in
-      connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { data, _, isComplete, error in
-        if error != nil {
-          continuation.resume(throwing: URLError(.networkConnectionLost))
-        } else {
-          continuation.resume(returning: (data, isComplete))
-        }
-      }
-    }
-  }
-
-  /// Returns the next datagram or WebSocket message.
-  func receiveMessage() async throws -> (Data?, NWConnection.ContentContext?) {
-    try await perform { continuation in
-      connection.receiveMessage { data, context, _, error in
-        if error != nil {
-          continuation.resume(throwing: URLError(.networkConnectionLost))
-        } else {
-          continuation.resume(returning: (data, context))
-        }
-      }
-    }
-  }
-
-  /// Returns the next text or binary WebSocket message.
-  func receiveWebSocketMessage() async throws -> Data {
-    while true {
-      let (data, context) = try await receiveMessage()
-      let metadata = context?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata
-      switch metadata?.opcode {
-      case .text?, .binary?: return data ?? Data()
-      case .ping?, .pong?, .cont?: continue
-      default: throw HAWebSocketUnavailableError()
-      }
-    }
-  }
-
-  /// Waits for one connection callback. Cancelling the task cancels the connection, which ends the callback.
-  private func perform<T>(_ start: (CheckedContinuation<T, Error>) -> Void) async throws -> T {
-    try await withTaskCancellationHandler {
-      try await withCheckedThrowingContinuation(start)
-    } onCancel: { [connection] in
-      connection.cancel()
-    }
-  }
-}
-
-/// Sends one HTTP/1.0 request to a local Home Assistant address. The connection opens first, its peer and
-/// network are verified, and only then does the request, with its credentials, go out on that connection.
-/// The whole exchange has the same 8-second limit as the URLSession requests.
-enum LocalHTTP {
-  static func data(for request: URLRequest, instanceID: String) async throws -> (Data, URLResponse) {
-    guard let url = request.url, let host = url.host,
-          let port = NWEndpoint.Port(rawValue: UInt16(url.port ?? 80)) else { throw URLError(.badURL) }
-    let message = requestData(request, url: url, host: host)
-    let raw = try await withTimeout(8) {
-      let local = LocalConnection(to: .hostPort(host: NWEndpoint.Host(host), port: port), using: .tcp)
-      defer { local.cancel() }
-      try await local.verify(instanceID: instanceID)
-      try await local.send(message)
-      var response = Data()
-      while !Self.isComplete(response) {
-        let (data, closed) = try await local.receive()
-        if let data { response.append(data) }
-        if closed { break }
-      }
-      return response
-    }
-    return try parse(raw, url: url)
-  }
-
-  private static func requestData(_ request: URLRequest, url: URL, host: String) -> Data {
-    let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-    var target = components?.percentEncodedPath ?? ""
-    if target.isEmpty { target = "/" }
-    if let query = components?.percentEncodedQuery { target += "?\(query)" }
-    let body = request.httpBody ?? Data()
-    // HTTP/1.0 keeps the response unchunked.
-    var head = "\(request.httpMethod ?? "GET") \(target) HTTP/1.0\r\n"
-    head += "Host: \(host)\(url.port.map { ":\($0)" } ?? "")\r\nContent-Length: \(body.count)\r\n"
-    for (name, value) in request.allHTTPHeaderFields ?? [:] { head += "\(name): \(value)\r\n" }
-    return Data((head + "\r\n").utf8) + body
-  }
-
-  /// A response with Content-Length is complete once its body has arrived. Otherwise it ends when the connection closes.
-  private static func isComplete(_ response: Data) -> Bool {
-    guard let end = response.range(of: Data("\r\n\r\n".utf8)),
-          let length = headers(response[..<end.lowerBound])["content-length"].flatMap({ Int($0) }) else {
-      return false
-    }
-    return response.count - end.upperBound >= length
-  }
-
-  private static func headers(_ head: Data) -> [String: String] {
-    var headers: [String: String] = [:]
-    for line in String(decoding: head, as: UTF8.self).components(separatedBy: "\r\n").dropFirst() {
-      guard let colon = line.firstIndex(of: ":") else { continue }
-      headers[line[..<colon].lowercased()] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-    }
-    return headers
-  }
-
-  private static func parse(_ response: Data, url: URL) throws -> (Data, URLResponse) {
-    guard let end = response.range(of: Data("\r\n\r\n".utf8)) else { throw URLError(.badServerResponse) }
-    let head = response[..<end.lowerBound]
-    let status = String(decoding: head, as: UTF8.self).prefix { $0 != "\r" }.split(separator: " ")
-    var body = Data(response[end.upperBound...])
-    let fields = headers(head)
-    if let length = fields["content-length"].flatMap({ Int($0) }) {
-      // The connection closed before the whole body arrived.
-      guard body.count >= length else { throw URLError(.networkConnectionLost) }
-      body = body.prefix(length)
-    }
-    guard status.count >= 2, let code = Int(status[1]),
-          let httpResponse = HTTPURLResponse(url: url, statusCode: code, httpVersion: "HTTP/1.0", headerFields: fields) else {
-      throw URLError(.badServerResponse)
-    }
-    return (body, httpResponse)
+  nonisolated static func isMatchingReply(_ packet: Data, expected: Data) -> Bool {
+    guard packet.count >= 12, (packet[packet.startIndex + 2] & 0x80) != 0 else { return false }
+    return packet.dropFirst(12).range(of: expected) != nil
   }
 }
