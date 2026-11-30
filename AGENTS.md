@@ -77,7 +77,9 @@ Install `gplay` with `brew install PollyGlot/tap/gplay`. The `doorbell-play-publ
 
 ### Publish an iOS TestFlight build
 
-Use the **Doorbell Companion TestFlight** App Store Connect API key for **Nivadema B.V.** (`N577R5DT64`). The local `~/.config/doorbell-companion/testflight/config` sets `ASC_KEY_ID` and `ASC_ISSUER_ID`. Keep `AuthKey_<key ID>.p8` in that same directory with owner-only permissions. Xcode uses the key for provisioning and upload without an interactive Xcode sign-in. Doorbell Companion's explicit App ID has Push Notifications enabled.
+Use an **App Manager** App Store Connect team API key for **Nivadema B.V.** (`N577R5DT64`) for Xcode provisioning, upload, and TestFlight distribution. The local `~/.config/doorbell-companion/testflight/config` sets `ASC_KEY_ID` and `ASC_ISSUER_ID`. Keep `AuthKey_<key ID>.p8` in the same directory with owner-only permissions. Doorbell Companion's explicit App ID has Push Notifications enabled.
+
+An Account Holder or Admin creates the key in **Users and Access → Integrations → App Store Connect API → Team Keys**. Apple fixes a team key's role when it is created. A replacement App Manager team key has that role across all apps in the team. Install and verify the replacement before revoking the old key. [Apple's API key setup](https://developer.apple.com/help/app-store-connect/get-started/app-store-connect-api/)
 
 1. From `app/`, prepare the Flutter configuration and archive the release with Xcode.
 
@@ -110,6 +112,13 @@ Use the **Doorbell Companion TestFlight** App Store Connect API key for **Nivade
      -authenticationKeyIssuerID "$ASC_ISSUER_ID"
    ```
 
-3. After Apple processes the upload, add the exact build to **Doorbell Companion → TestFlight → Private Beta → Builds** in App Store Connect with an Account Holder, Admin, or App Manager account. Enter **What to Test**, enable **Automatically notify testers**, then choose **Submit Review** or **Start Testing**, depending on the build's status. Check the exact build's status for **Private Beta** and report whether it is awaiting review or available. [Apple’s external testing guide](https://developer.apple.com/help/app-store-connect/test-a-beta-version/invite-external-testers/)
+3. Use the same team key to [sign an App Store Connect API token](https://developer.apple.com/documentation/appstoreconnectapi/generating-tokens-for-api-requests). Find `nl.niek.doorbellcompanion` in `GET /v1/apps` and use `GET /v1/builds` with `include=preReleaseVersion` to match both the iOS version and build number in `app/pubspec.yaml`. Wait for that build's `processingState` to be `VALID`.
 
-4. The **Internal** group automatically distributes eligible builds. In App Store Connect, confirm the exact version and build number appear under **Doorbell Companion → TestFlight → Internal → Builds** and are in testing. The App Store Connect API can also verify the group's build membership and the build's `IN_BETA_TESTING` internal status. [Apple’s internal testing guide](https://developer.apple.com/help/app-store-connect/test-a-beta-version/add-internal-testers/)
+4. Use `GET /v1/apps/{appId}/betaGroups` to find **Private Beta** and **Internal**. For the exact build, use the API to complete Private Beta distribution.
+
+   - Read `GET /v1/builds/{buildId}/betaBuildLocalizations` and save **What to Test** as `whatsNew` in the app's primary locale. Create the entry with `POST /v1/betaBuildLocalizations` or update its ID with `PATCH /v1/betaBuildLocalizations/{localizationId}`.
+   - Read `GET /v1/builds/{buildId}/buildBetaDetail` and set `autoNotifyEnabled` to `true` with `PATCH /v1/buildBetaDetails/{detailId}` if needed.
+   - Read `GET /v1/betaGroups/{groupId}/builds`. If **Private Beta** lacks the build, add it with `POST /v1/betaGroups/{groupId}/relationships/builds` and the body `{"data":[{"type":"builds","id":"<buildId>"}]}`.
+   - If the build still shows `READY_FOR_BETA_SUBMISSION`, check `GET /v1/builds/{buildId}/betaAppReviewSubmission`. Create the review with `POST /v1/betaAppReviewSubmissions` if it has no submission. Set `data.type` to `betaAppReviewSubmissions` and `data.relationships.build.data` to `{"type":"builds","id":"<buildId>"}`. [Apple's TestFlight API](https://developer.apple.com/documentation/appstoreconnectapi/prerelease-versions-and-beta-testers) · [Beta review submissions](https://developer.apple.com/documentation/appstoreconnectapi/beta-app-review-submissions)
+
+5. Read back both groups' build lists and the exact build's beta detail. **Internal** automatically distributes eligible builds. Verify that the build is in **Internal** with `internalBuildState=IN_BETA_TESTING`, and that it is in **Private Beta** with review pending or available to testers. Report the external status and finish once it is submitted. [Apple's internal testing guide](https://developer.apple.com/help/app-store-connect/test-a-beta-version/add-internal-testers/)
