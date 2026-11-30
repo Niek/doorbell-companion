@@ -87,13 +87,11 @@ final class HomeAssistant {
   static let relayURL = URL(string: Bundle.main.object(forInfoDictionaryKey: "DoorbellCompanionRelayURL") as? String ?? "")!
   static var clientID: String { relayURL.appendingPathComponent("ios").absoluteString }
 
-  private let defaults = UserDefaults.standard
-  private let session: URLSession = {
-    let configuration = URLSessionConfiguration.ephemeral
-    configuration.timeoutIntervalForRequest = 8
-    configuration.timeoutIntervalForResource = 15
-    return URLSession(configuration: configuration)
-  }()
+  private let defaults: UserDefaults
+  private let session: URLSession
+  private let loadStoredCredentials: () -> HACredentials?
+  private let saveStoredCredentials: (HACredentials) throws -> Void
+  private let deleteStoredCredentials: () throws -> Void
   private let webSockets = URLSession(configuration: .ephemeral)
   private var refreshTask: Task<String, Error>?
   private var credentials: HACredentials?
@@ -119,12 +117,36 @@ final class HomeAssistant {
   var name: String { "Doorbell Companion iOS \(deviceID)" }
   private var notifyService: String { "mobile_app_doorbell_companion_ios_\(deviceID)" }
 
-  init() {
-    credentials = Self.loadCredentials()
-    deviceID = defaults.string(forKey: "device_id") ?? String(
-      UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12)
-    ).lowercased()
-    defaults.set(deviceID, forKey: "device_id")
+  init(
+    defaults: UserDefaults = .standard,
+    session: URLSession? = nil,
+    loadStoredCredentials: @escaping () -> HACredentials? = HomeAssistant.loadCredentials,
+    saveStoredCredentials: @escaping (HACredentials) throws -> Void = HomeAssistant.saveCredentials,
+    deleteStoredCredentials: @escaping () throws -> Void = HomeAssistant.deleteCredentials
+  ) {
+    self.defaults = defaults
+    self.session = session ?? {
+      let configuration = URLSessionConfiguration.ephemeral
+      configuration.timeoutIntervalForRequest = 8
+      configuration.timeoutIntervalForResource = 15
+      return URLSession(configuration: configuration)
+    }()
+    self.loadStoredCredentials = loadStoredCredentials
+    self.saveStoredCredentials = saveStoredCredentials
+    self.deleteStoredCredentials = deleteStoredCredentials
+    // Keychain items survive app uninstall on iOS, while UserDefaults is wiped.
+    // Every install writes device_id on first launch, so a missing device_id means a fresh install.
+    if let existingDeviceID = defaults.string(forKey: "device_id") {
+      deviceID = existingDeviceID
+      credentials = loadStoredCredentials()
+    } else {
+      try? deleteStoredCredentials()
+      credentials = nil
+      deviceID = String(
+        UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12)
+      ).lowercased()
+      defaults.set(deviceID, forKey: "device_id")
+    }
     doorbells = defaults.data(forKey: "doorbells").flatMap {
       try? JSONDecoder().decode([Doorbell].self, from: $0)
     } ?? []
@@ -201,7 +223,7 @@ final class HomeAssistant {
       url: url, clientID: Self.clientID, refreshToken: refresh, accessToken: access,
       expiration: Date().addingTimeInterval(response["expires_in"] as? Double ?? 1800)
     )
-    try Self.saveCredentials(value)
+    try saveStoredCredentials(value)
     if credentials?.url != url {
       localURL = nil
       externalURL = nil
@@ -270,7 +292,7 @@ final class HomeAssistant {
       }
       try Task.checkCancellation()
       guard self.credentials?.refreshToken == credentials.refreshToken else { throw CancellationError() }
-      try Self.saveCredentials(refreshed)
+      try saveStoredCredentials(refreshed)
       self.credentials = refreshed
       return refreshed.accessToken
     }
@@ -715,32 +737,42 @@ final class HomeAssistant {
     ]]
   }
 
-  func disconnect() async throws {
+  func disconnect(forceLocal: Bool = false) async throws {
     guard let credentials else { return }
-    let endpoint: URL
-    if let pending = credentials.pendingRevocation {
-      endpoint = pending
-    } else {
-      let token = try await accessToken(forceRefresh: true)
-      endpoint = try await reachableEndpoint(token: token)
-      let entryID = try await registrationEntryID(at: endpoint, token: token)
-      if let entryID {
-        try await deleteRegistration(at: endpoint, token: token, entryID: entryID)
+    if !forceLocal {
+      let endpoint: URL
+      if let pending = credentials.pendingRevocation {
+        endpoint = pending
+      } else {
+        let token: String
+        do {
+          token = try await accessToken(forceRefresh: true)
+        } catch is HARefreshRejectedError {
+          // Home Assistant already rejected this refresh token (for example, after a backup restore).
+          try clearLocalSession()
+          return
+        }
+        endpoint = try await reachableEndpoint(token: token)
+        let entryID = try await registrationEntryID(at: endpoint, token: token)
+        if let entryID {
+          try await deleteRegistration(at: endpoint, token: token, entryID: entryID)
+        }
+        // The server may already have revoked the token when a retry runs.
+        var pending = self.credentials ?? credentials
+        pending.pendingRevocation = endpoint
+        try saveStoredCredentials(pending)
+        self.credentials = pending
       }
-      // The server may already have revoked the token when a retry runs.
-      var pending = self.credentials ?? credentials
-      pending.pendingRevocation = endpoint
-      try Self.saveCredentials(pending)
-      self.credentials = pending
-    }
 
-    guard await revokeSession(at: [endpoint] + endpoints.filter { $0 != endpoint }, token: credentials.refreshToken) else {
-      throw DoorbellCompanionError("Could not revoke the Home Assistant session. Check the connection and try Disconnect again.")
+      guard await revokeSession(at: [endpoint] + endpoints.filter { $0 != endpoint }, token: credentials.refreshToken) else {
+        throw DoorbellCompanionError("Could not revoke the Home Assistant session. Check the connection and try Disconnect again.")
+      }
     }
-    let status = SecItemDelete(Self.keychainQuery as CFDictionary)
-    guard status == errSecSuccess || status == errSecItemNotFound else {
-      throw DoorbellCompanionError("Could not clear this phone's Home Assistant sign-in. Try Disconnect again.")
-    }
+    try clearLocalSession()
+  }
+
+  private func clearLocalSession() throws {
+    try deleteStoredCredentials()
     refreshTask?.cancel()
     self.credentials = nil
     doorbells = []
@@ -1006,6 +1038,13 @@ final class HomeAssistant {
       status = SecItemAdd(keychainQuery.merging(attributes) { _, new in new } as CFDictionary, nil)
     }
     guard status == errSecSuccess else { throw DoorbellCompanionError("Could not save Home Assistant sign-in") }
+  }
+
+  private static func deleteCredentials() throws {
+    let status = SecItemDelete(keychainQuery as CFDictionary)
+    guard status == errSecSuccess || status == errSecItemNotFound else {
+      throw DoorbellCompanionError("Could not clear this phone's Home Assistant sign-in. Try Disconnect again.")
+    }
   }
 }
 

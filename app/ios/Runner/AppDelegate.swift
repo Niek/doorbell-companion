@@ -109,14 +109,16 @@ import UserNotifications
         result(flutterError(DoorbellCompanionError("Already disconnecting from Home Assistant")))
         return
       }
+      let forceLocal = (arguments["forceLocal"] as? Bool) == true
       disconnecting = true
       Task {
         defer { disconnecting = false }
         do {
           debouncedSyncTask?.cancel()
           testPushTask?.cancel()
+          if forceLocal { syncTask?.cancel() }
           await syncTask?.value
-          try await home.disconnect()
+          try await home.disconnect(forceLocal: forceLocal)
           pushReady = false
           pushSetupError = nil
           result(status())

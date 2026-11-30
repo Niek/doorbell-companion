@@ -169,30 +169,42 @@ object HomeAssistantAuth {
         prefs(context).edit().putString("ha_internal_url", normalized).apply()
     }
 
-    fun disconnect(context: Context) = synchronized(pushLock) {
+    fun disconnect(context: Context, forceLocal: Boolean = false) = synchronized(pushLock) {
         val p = prefs(context)
         val baseUrl = p.getString("ha_url", null) ?: return@synchronized
-        val refresh = p.getString("ha_refresh_token", null) ?: error("Home Assistant sign-in credentials are missing")
-        val candidates = endpoints(context).ifEmpty { listOf(baseUrl) }
-        var endpoint = p.getString(PENDING_REVOCATION, null)
-        if (endpoint == null) {
-            val token = getAccessToken(context, forceRefresh = true)
-                ?: error("Could not verify your Home Assistant sign-in. Check the connection and try again.")
-            endpoint = firstReachableEndpoint(candidates, token)
-                ?: error("Could not reach Home Assistant. Check the connection and try again.")
+        if (!forceLocal) {
+            val refresh = p.getString("ha_refresh_token", null)
+                ?: error("Home Assistant sign-in credentials are missing")
+            val candidates = endpoints(context).ifEmpty { listOf(baseUrl) }
+            var endpoint = p.getString(PENDING_REVOCATION, null)
+            if (endpoint == null) {
+                val token = try {
+                    cameraAccessToken(context, forceRefresh = true)
+                } catch (_: RefreshTokenRejected) {
+                    // Home Assistant already rejected this refresh token (for example, after a backup restore).
+                    clearLocalSession(context)
+                    return@synchronized
+                } ?: error("Could not verify your Home Assistant sign-in. Check the connection and try again.")
+                endpoint = firstReachableEndpoint(candidates, token)
+                    ?: error("Could not reach Home Assistant. Check the connection and try again.")
 
-            val entryId = registrationEntryId(context, endpoint, token, p.getString("ha_webhook_id", null))
-            if (entryId != null) {
-                deleteRegistration(endpoint, token, entryId)
+                val entryId = registrationEntryId(context, endpoint, token, p.getString("ha_webhook_id", null))
+                if (entryId != null) {
+                    deleteRegistration(endpoint, token, entryId)
+                }
+                // A retry after revocation must work even if the server already invalidated this session.
+                check(p.edit().putString(PENDING_REVOCATION, endpoint).commit()) { "Could not save disconnect progress" }
             }
-            // A retry after revocation must work even if the server already invalidated this session.
-            check(p.edit().putString(PENDING_REVOCATION, endpoint).commit()) { "Could not save disconnect progress" }
-        }
 
-        check((listOf(endpoint) + candidates).distinct().any { revokeSession(it, refresh) }) {
-            "Could not revoke the Home Assistant session. Check the connection and try Disconnect again."
+            check((listOf(endpoint) + candidates).distinct().any { revokeSession(it, refresh) }) {
+                "Could not revoke the Home Assistant session. Check the connection and try Disconnect again."
+            }
         }
+        clearLocalSession(context)
+    }
 
+    private fun clearLocalSession(context: Context) {
+        val p = prefs(context)
         synchronized(tokenLock) {
             cachedToken = null
             cachedExpiresAt = 0L

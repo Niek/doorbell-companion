@@ -228,11 +228,14 @@ class DoorbellCompanionController extends ChangeNotifier {
     }
   }
 
-  Future<String?> disconnect() async {
+  Future<String?> disconnect({bool forceLocal = false}) async {
     disconnecting = true;
     notifyListeners();
     try {
-      final raw = await _channel.invokeMethod<Map<Object?, Object?>>('disconnect');
+      final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
+        'disconnect',
+        {'forceLocal': forceLocal},
+      );
       discovered = const [];
       oauthError = null;
       _discoveryActive = false;
@@ -891,8 +894,42 @@ class SettingsScreen extends StatelessWidget {
     if (confirmed != true || !context.mounted) return;
     final err = await controller.disconnect();
     if (!context.mounted) return;
-    if (err != null) {
-      _showMessage(context, err);
+    if (err == null) {
+      Navigator.of(context).pop();
+      return;
+    }
+    final forceLocal = await showDialog<bool>(
+      context: context,
+      builder: (ctx) {
+        final scheme = Theme.of(ctx).colorScheme;
+        return AlertDialog(
+          icon: const Icon(Icons.warning_amber_rounded),
+          title: const Text('Could not clean up Home Assistant'),
+          content: Text(
+            '$err\n\nYou can still disconnect this phone locally. If Home Assistant is still running, remove this phone’s Mobile App integration there.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: scheme.error,
+                foregroundColor: scheme.onError,
+              ),
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Disconnect this phone'),
+            ),
+          ],
+        );
+      },
+    );
+    if (forceLocal != true || !context.mounted) return;
+    final localErr = await controller.disconnect(forceLocal: true);
+    if (!context.mounted) return;
+    if (localErr != null) {
+      _showMessage(context, localErr);
     } else {
       Navigator.of(context).pop();
     }

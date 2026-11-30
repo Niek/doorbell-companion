@@ -170,6 +170,188 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(afterClear)
     XCTAssertEqual(responder.receivedCount, 1)
   }
+
+  @MainActor
+  func testFreshInstallClearsStaleKeychainCredentials() {
+    let suite = "nl.niek.doorbellcompanion.test.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    var stored: HACredentials? = HACredentials(
+      url: URL(string: "https://ha.example.com")!,
+      clientID: "https://relay.example.com/ios",
+      refreshToken: "stale-refresh",
+      accessToken: "stale-access",
+      expiration: Date().addingTimeInterval(1800)
+    )
+    var deleted = false
+
+    let home = HomeAssistant(
+      defaults: defaults,
+      loadStoredCredentials: { stored },
+      saveStoredCredentials: { stored = $0 },
+      deleteStoredCredentials: {
+        deleted = true
+        stored = nil
+      }
+    )
+
+    XCTAssertTrue(deleted)
+    XCTAssertNil(stored)
+    XCTAssertNil(home.url)
+    XCTAssertNotNil(defaults.string(forKey: "device_id"))
+  }
+
+  @MainActor
+  func testExistingInstallPreservesKeychainCredentials() {
+    let suite = "nl.niek.doorbellcompanion.test.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set("existing12345", forKey: "device_id")
+
+    let expectedURL = URL(string: "https://ha.example.com")!
+    var stored: HACredentials? = HACredentials(
+      url: expectedURL,
+      clientID: "https://relay.example.com/ios",
+      refreshToken: "valid-refresh",
+      accessToken: "valid-access",
+      expiration: Date().addingTimeInterval(1800)
+    )
+    var deleted = false
+
+    let home = HomeAssistant(
+      defaults: defaults,
+      loadStoredCredentials: { stored },
+      saveStoredCredentials: { stored = $0 },
+      deleteStoredCredentials: {
+        deleted = true
+        stored = nil
+      }
+    )
+
+    XCTAssertFalse(deleted)
+    XCTAssertEqual(home.url, expectedURL)
+  }
+
+  @MainActor
+  func testDisconnectClearsLocalSessionWhenRefreshTokenIsRejected() async throws {
+    let suite = "nl.niek.doorbellcompanion.test.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set("existing12345", forKey: "device_id")
+    defaults.set("webhook-123", forKey: "registration")
+    defaults.set(URL(string: "https://local.example.com"), forKey: "local_url")
+
+    let haURL = URL(string: "https://ha.example.com")!
+    var stored: HACredentials? = HACredentials(
+      url: haURL,
+      clientID: "https://relay.example.com/ios",
+      refreshToken: "revoked-refresh",
+      accessToken: "expired-access",
+      expiration: Date().addingTimeInterval(-60)
+    )
+    let session = StubURLProtocol.makeSession { request in
+      XCTAssertEqual(request.url?.path, "/auth/token")
+      let response = HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!
+      return (response, Data(#"{"error":"invalid_grant"}"#.utf8))
+    }
+
+    let home = HomeAssistant(
+      defaults: defaults,
+      session: session,
+      loadStoredCredentials: { stored },
+      saveStoredCredentials: { stored = $0 },
+      deleteStoredCredentials: { stored = nil }
+    )
+    XCTAssertEqual(home.url, haURL)
+
+    try await home.disconnect()
+
+    XCTAssertNil(stored)
+    XCTAssertNil(home.url)
+    XCTAssertNil(defaults.string(forKey: "registration"))
+    XCTAssertNil(defaults.url(forKey: "local_url"))
+  }
+
+  @MainActor
+  func testDisconnectThrowsWhenUnreachableUnlessForceLocal() async throws {
+    let suite = "nl.niek.doorbellcompanion.test.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set("existing12345", forKey: "device_id")
+
+    let haURL = URL(string: "https://ha.example.com")!
+    var stored: HACredentials? = HACredentials(
+      url: haURL,
+      clientID: "https://relay.example.com/ios",
+      refreshToken: "refresh",
+      accessToken: "access",
+      expiration: Date().addingTimeInterval(1800)
+    )
+    let session = StubURLProtocol.makeSession { _ in
+      throw URLError(.cannotConnectToHost)
+    }
+
+    let home = HomeAssistant(
+      defaults: defaults,
+      session: session,
+      loadStoredCredentials: { stored },
+      saveStoredCredentials: { stored = $0 },
+      deleteStoredCredentials: { stored = nil }
+    )
+
+    do {
+      try await home.disconnect()
+      XCTFail("Expected disconnect to throw when Home Assistant is unreachable")
+    } catch {
+      XCTAssertNotNil(stored)
+      XCTAssertEqual(home.url, haURL)
+    }
+
+    try await home.disconnect(forceLocal: true)
+    XCTAssertNil(stored)
+    XCTAssertNil(home.url)
+  }
+}
+
+private final class StubURLProtocol: URLProtocol {
+  private static let lock = NSLock()
+  private static var handlers: [String: (URLRequest) throws -> (HTTPURLResponse, Data)] = [:]
+
+  static func makeSession(handler: @escaping (URLRequest) throws -> (HTTPURLResponse, Data)) -> URLSession {
+    let id = UUID().uuidString
+    lock.lock()
+    handlers[id] = handler
+    lock.unlock()
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [StubURLProtocol.self]
+    config.httpAdditionalHeaders = ["X-Stub-ID": id]
+    return URLSession(configuration: config)
+  }
+
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+  override func startLoading() {
+    let id = request.value(forHTTPHeaderField: "X-Stub-ID") ?? ""
+    Self.lock.lock()
+    let handler = Self.handlers[id]
+    Self.lock.unlock()
+    guard let handler else {
+      client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+      return
+    }
+    do {
+      let (response, data) = try handler(request)
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocol(self, didLoad: data)
+      client?.urlProtocolDidFinishLoading(self)
+    } catch {
+      client?.urlProtocol(self, didFailWithError: error)
+    }
+  }
+
+  override func stopLoading() {}
 }
 
 private final class LoopbackMDNSResponder: @unchecked Sendable {
