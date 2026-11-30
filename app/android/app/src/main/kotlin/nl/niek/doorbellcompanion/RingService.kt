@@ -43,22 +43,22 @@ class RingService : FirebaseMessagingService() {
 
     override fun onMessageReceived(message: RemoteMessage) {
         if (message.data["type"] != "doorbell_ring") return
+        if (!HomeAssistantAuth.isConfigured(this) || HomeAssistantAuth.isPendingDisconnect(this)) {
+            Log.i("DoorbellCompanion", "Ignoring doorbell push while disconnected")
+            return
+        }
         CallTiming.start(message.data["received_at"], message.data["event_ms"])
         Log.i("DoorbellCompanion", "Doorbell push received")
 
-        var doorbellName = message.data["doorbell_name"]?.takeIf { it.isNotBlank() } ?: "Doorbell"
-        var camId: String? = null
-        if (HomeAssistantAuth.isConfigured(this)) {
-            val resolved = HomeAssistantAuth.resolveCameraForPush(this, message.data)
-            camId = resolved.first
-            doorbellName = resolved.second
-            val editor = HomeAssistantAuth.prefs(this).edit()
-                .putString("last_doorbell_name", doorbellName)
-            if (camId != null) {
-                editor.putString("last_ha_camera", camId)
-            }
-            editor.apply()
+        val resolved = HomeAssistantAuth.resolveCameraForPush(this, message.data)
+        val camId = resolved.first
+        val doorbellName = resolved.second
+        val editor = HomeAssistantAuth.prefs(this).edit()
+            .putString("last_doorbell_name", doorbellName)
+        if (camId != null) {
+            editor.putString("last_ha_camera", camId)
         }
+        editor.apply()
         RingNotification.show(this, doorbellName, camId)
     }
 

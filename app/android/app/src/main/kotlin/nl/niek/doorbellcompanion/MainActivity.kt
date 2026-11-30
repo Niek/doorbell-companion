@@ -178,10 +178,11 @@ class MainActivity : FlutterActivity() {
                 }
 
                 "disconnect" -> {
+                    val forceLocal = call.argument<Boolean>("forceLocal") == true
                     main.removeCallbacks(syncAutomationRunnable)
                     syncExecutor.execute {
                         try {
-                            HomeAssistantAuth.disconnect(applicationContext)
+                            HomeAssistantAuth.disconnect(applicationContext, forceLocal = forceLocal)
                             main.post {
                                 if (!isDestroyed) {
                                     pushReady = false

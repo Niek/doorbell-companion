@@ -123,7 +123,7 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
     update.supportsDTMF = false
 
     // Report every VoIP invite immediately, even if the local configuration changed.
-    let available = active == nil && bell != nil && home.url != nil
+    let available = active == nil && bell != nil && home.url != nil && !home.pendingDisconnect
     if available, let bell {
       let media = makeMedia(bell, workerTimeMs: workerTimeMs, eventTimeMs: eventTimeMs)
       media.snapshotReady = { [weak self] data in
