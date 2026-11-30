@@ -320,7 +320,16 @@ if [[ "$DO_IOS" == true ]]; then
   IOS_STATUS_JSON="$(TESTFLIGHT_CONFIG_DIR="$TESTFLIGHT_CONFIG_DIR" \
     node "$REPO_ROOT/scripts/testflight.mjs" status "$VERSION_NAME" "$BUILD_NUMBER")"
   IOS_STATUS="$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync(0, "utf8")).status || "")' <<<"$IOS_STATUS_JSON")"
-  PREVIOUS_UPLOAD_ID="$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync(0, "utf8")).upload?.id || "")' <<<"$IOS_STATUS_JSON")"
+  FAILED_UPLOAD_IDS=()
+  while IFS= read -r upload_id; do
+    [[ -n "$upload_id" ]] && FAILED_UPLOAD_IDS+=("$upload_id")
+  done < <(node -e '
+    const data = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    const ids = Array.isArray(data.failedUploadIds) && data.failedUploadIds.length > 0
+      ? data.failedUploadIds
+      : (data.upload?.id ? [data.upload.id] : []);
+    for (const id of ids) console.log(id);
+  ' <<<"$IOS_STATUS_JSON")
 
   NEED_IOS_UPLOAD=false
   DISTRIBUTE_EXTRA_ARGS=()
@@ -330,11 +339,11 @@ if [[ "$DO_IOS" == true ]]; then
       ;;
     UPLOAD_FAILED)
       if [[ "$RETRY_IOS_UPLOAD" == true ]]; then
-        echo "Previous TestFlight upload ($PREVIOUS_UPLOAD_ID) failed; retrying archive and upload (--retry-ios-upload)."
+        echo "Previous TestFlight upload(s) failed (${FAILED_UPLOAD_IDS[*]+${FAILED_UPLOAD_IDS[*]}}); retrying archive and upload (--retry-ios-upload)."
         NEED_IOS_UPLOAD=true
-        if [[ -n "$PREVIOUS_UPLOAD_ID" ]]; then
-          DISTRIBUTE_EXTRA_ARGS+=(--ignore-upload "$PREVIOUS_UPLOAD_ID")
-        fi
+        for upload_id in ${FAILED_UPLOAD_IDS[@]+"${FAILED_UPLOAD_IDS[@]}"}; do
+          DISTRIBUTE_EXTRA_ARGS+=(--ignore-upload "$upload_id")
+        done
       else
         echo "Previous TestFlight upload for $VERSION_NAME ($BUILD_NUMBER) failed:" >&2
         echo "$IOS_STATUS_JSON" >&2

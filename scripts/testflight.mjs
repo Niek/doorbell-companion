@@ -142,22 +142,31 @@ async function findBuild(appId, version, buildNumber) {
   return builds.find((b) => b.version === version && b.buildNumber === buildNumber) ?? null;
 }
 
-async function findBuildUpload(appId, version, buildNumber, ignoreUploadIds = new Set()) {
+async function listMatchingBuildUploads(appId, version, buildNumber) {
   const params = new URLSearchParams({
     'filter[cfBundleShortVersionString]': version,
     'filter[cfBundleVersion]': buildNumber,
     'filter[platform]': 'IOS',
-    limit: '10',
+    limit: '200',
   });
-  const res = await asc('GET', `/v1/apps/${appId}/buildUploads?${params.toString()}`);
-  const uploads = (res.data || [])
-    .map(mapBuildUpload)
-    .filter((u) => u.version === version && u.buildNumber === buildNumber)
+  const uploads = [];
+  let nextUrl = `/v1/apps/${appId}/buildUploads?${params.toString()}`;
+  while (nextUrl) {
+    const res = await asc('GET', nextUrl);
+    for (const u of (res.data || []).map(mapBuildUpload)) {
+      if (u.version === version && u.buildNumber === buildNumber) uploads.push(u);
+    }
+    nextUrl = res.links?.next || null;
+  }
+  return uploads.sort((a, b) => String(b.createdDate || '').localeCompare(String(a.createdDate || '')));
+}
+
+async function findBuildUpload(appId, version, buildNumber, ignoreUploadIds = new Set()) {
+  const uploads = (await listMatchingBuildUploads(appId, version, buildNumber))
     .filter((u) => !(u.state === 'FAILED' && ignoreUploadIds.has(u.id)));
   if (uploads.length === 0) return null;
   // Prefer an active/complete upload over an earlier failed attempt; otherwise return the most recent one.
-  const sorted = uploads.sort((a, b) => String(b.createdDate || '').localeCompare(String(a.createdDate || '')));
-  return sorted.find((u) => u.state !== 'FAILED') ?? sorted[0];
+  return uploads.find((u) => u.state !== 'FAILED') ?? uploads[0];
 }
 
 async function findBetaGroups(appId) {
@@ -244,10 +253,18 @@ if (cmd === 'builds') {
   const app = await findApp();
   const build = await findBuild(app.id, version, buildNumber);
   if (!build) {
-    const upload = await findBuildUpload(app.id, version, buildNumber);
+    const uploads = await listMatchingBuildUploads(app.id, version, buildNumber);
+    const upload = uploads.find((u) => u.state !== 'FAILED') ?? uploads[0] ?? null;
     if (upload) {
       const status = upload.state === 'FAILED' ? 'UPLOAD_FAILED' : 'UPLOAD_PROCESSING';
-      console.log(JSON.stringify({ status, version, buildNumber, upload }, null, 2));
+      const failedUploadIds = uploads.filter((u) => u.state === 'FAILED').map((u) => u.id);
+      console.log(JSON.stringify({
+        status,
+        version,
+        buildNumber,
+        upload,
+        ...(failedUploadIds.length > 0 && { failedUploadIds }),
+      }, null, 2));
       process.exit(0);
     }
     console.log(JSON.stringify({ status: 'NOT_FOUND', version, buildNumber }, null, 2));
