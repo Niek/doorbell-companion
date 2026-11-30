@@ -121,12 +121,30 @@ adb install -r build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
 
 For APNs VoIP relay configuration, see [Relay setup for iOS](worker/README.md#ios-voip-pushes).
 
-## Self-hosting the relay
+## Self-hosting
 
-The app uses a hosted Cloudflare Worker relay by default. To run your own, follow the [Worker setup](worker/README.md) and update the relay base URL in:
+The app uses a hosted Cloudflare Worker relay by default. To self-host the relay (on Cloudflare Workers or with Docker), follow [Relay setup](worker/README.md) and build the app pointing at your relay:
 
-- **Android:** `RELAY_BASE_URL` in [HomeAssistantAuth.kt](app/android/app/src/main/kotlin/nl/niek/doorbellcompanion/HomeAssistantAuth.kt)
-- **iOS:** `DoorbellCompanionRelayURL` in [Info.plist](app/ios/Runner/Info.plist)
+- **Android:**
+  1. Replace [google-services.json](app/android/app/google-services.json) with the one from your own Firebase project (registered for `nl.niek.doorbellcompanion`, or your custom `applicationId`).
+  2. Pass `RELAY_BASE_URL` at build time via an environment variable or a Gradle property (`RELAY_BASE_URL` / `relayBaseUrl`):
+
+     ```sh
+     cd app
+     RELAY_BASE_URL=https://relay.example.com flutter build apk --release --split-per-abi
+     ```
+
+- **iOS:** Set `DoorbellCompanionRelayURL` in [Info.plist](app/ios/Runner/Info.plist) to your relay URL and build with your own Apple Developer team and APNs VoIP key.
+
+### Relay environment variables
+
+| Variable | Required for | Description |
+| --- | --- | --- |
+| `FIREBASE_SERVICE_ACCOUNT` | Android | JSON of a Firebase service account with permission to send FCM messages. |
+| `APP_ID` | Optional | Expected `app_id` (defaults to `nl.niek.doorbellcompanion`). Used for Android, and as fallback for iOS when `APNS_BUNDLE_ID` is unset. |
+| `APNS_AUTH` | iOS | JSON (`team_id`, `key_id`, `private_key`) for an APNs signing key. Alternatively set `APNS_SANDBOX_AUTH` and `APNS_PRODUCTION_AUTH` separately. |
+| `APNS_BUNDLE_ID` | Optional (iOS) | iOS bundle ID for the `<bundle-id>.voip` APNs topic (defaults to `APP_ID` or `nl.niek.doorbellcompanion`). |
+| `PORT` | Optional (Docker) | Port the Docker container listens on (defaults to `8787`). |
 
 ## Debugging timings
 

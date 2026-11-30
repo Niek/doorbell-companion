@@ -10,10 +10,28 @@ val uploadSigning = rootProject.file("key.properties").takeIf { it.isFile }?.let
     Properties().apply { file.inputStream().use(::load) }
 }
 
+val defaultRelayBaseUrl = "https://doorbell-companion.nivadema.workers.dev"
+val relayBaseUrl = listOf(
+    providers.gradleProperty("RELAY_BASE_URL").orNull,
+    providers.gradleProperty("relayBaseUrl").orNull,
+    providers.environmentVariable("RELAY_BASE_URL").orNull,
+).firstOrNull { !it.isNullOrBlank() }?.trim()?.trimEnd('/') ?: defaultRelayBaseUrl
+
+require(relayBaseUrl.startsWith("https://") || relayBaseUrl.startsWith("http://")) {
+    "RELAY_BASE_URL must start with http:// or https:// (got '$relayBaseUrl')"
+}
+require(!relayBaseUrl.any { it == '"' || it == '\\' || it == '\n' || it == '\r' }) {
+    "RELAY_BASE_URL contains invalid characters"
+}
+
 android {
     namespace = "nl.niek.doorbellcompanion"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
+
+    buildFeatures {
+        buildConfig = true
+    }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -26,6 +44,7 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        buildConfigField("String", "RELAY_BASE_URL", "\"$relayBaseUrl\"")
     }
 
     signingConfigs {

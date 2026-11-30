@@ -39,9 +39,9 @@ data class DoorbellInfo(
 )
 
 object HomeAssistantAuth {
-    const val RELAY_BASE_URL = "https://doorbell-companion.nivadema.workers.dev"
-    const val ANDROID_CLIENT_ID = "$RELAY_BASE_URL/android"
-    const val PUSH_RELAY_URL = "$RELAY_BASE_URL/push"
+    val RELAY_BASE_URL: String = BuildConfig.RELAY_BASE_URL.trimEnd('/')
+    val ANDROID_CLIENT_ID: String = "$RELAY_BASE_URL/android"
+    val PUSH_RELAY_URL: String = "$RELAY_BASE_URL/push"
     private const val PREFS = "doorbell_companion"
     private const val PENDING_REVOCATION = "ha_pending_revocation"
     private const val SYNCED_SUBSCRIPTION = "ha_synced_subscription"
@@ -965,7 +965,7 @@ object HomeAssistantAuth {
         if (webhookId.isNullOrBlank()) {
             val regBody = JSONObject()
                 .put("device_id", registrationDeviceId(context))
-                .put("app_id", "nl.niek.doorbellcompanion")
+                .put("app_id", context.packageName)
                 .put("app_name", "Doorbell Companion")
                 .put("app_version", appVersion(context))
                 .put("device_name", deviceName(context))

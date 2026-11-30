@@ -112,7 +112,7 @@ async function getAPNSToken({ team_id, key_id, private_key }) {
 }
 
 async function sendIOS(body, pushToken, env, receivedAt) {
-  const topic = env.APNS_BUNDLE_ID || APP_ID;
+  const topic = env.APNS_BUNDLE_ID || env.APP_ID || APP_ID;
   const validated = validateDoorbellPush(body, topic);
   if (validated.error) return validated.error;
 
@@ -165,8 +165,11 @@ async function sendIOS(body, pushToken, env, receivedAt) {
 }
 
 async function sendAndroid(body, pushToken, env, receivedAt) {
-  const validated = validateDoorbellPush(body, APP_ID);
+  const validated = validateDoorbellPush(body, env.APP_ID || APP_ID);
   if (validated.error) return validated.error;
+  if (!env.FIREBASE_SERVICE_ACCOUNT) {
+    return Response.json({ error: 'Firebase is not configured' }, { status: 503 });
+  }
 
   const fcmData = {
     type: 'doorbell_ring',
