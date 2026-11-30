@@ -7,11 +7,9 @@ import okhttp3.Dns
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
-import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketAddress
 import java.net.SocketTimeoutException
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -25,17 +23,19 @@ import kotlin.random.Random
  * Home Assistant's mDNS service record includes its instance ID, so a direct mDNS query to the address
  * must return `uuid=<instance ID>`. Another device that happens to use the same address can't do that.
  * Results are cached per active [Network], prechecked on network changes, and coalesced across callers.
+ * Each approved request stays pinned to its verified [VerifiedRoute] even if the default network changes mid-flight.
  */
 object LocalHomeAssistant {
     private const val MDNS_PORT = 5353
     private const val PROBE_TIMEOUT_MS = 800L
     private val RETRY_DELAYS_MS = longArrayOf(0L, 100L, 300L)
 
+    data class VerifiedRoute(val host: String, val address: InetAddress, val network: Network)
+
     private val stateLock = Any()
-    private val verified = mutableSetOf<String>()
+    private val verified = mutableMapOf<String, VerifiedRoute>()
     private val inFlight = mutableMapOf<String, Probe>()
-    private val addresses = ConcurrentHashMap<String, InetAddress>()
-    private val routes = ConcurrentHashMap<InetAddress, Network>()
+    private val activeRoute = ThreadLocal<VerifiedRoute?>()
     private var generation = 0
     private var currentNetwork: Network? = null
     @Volatile private var connectivity: ConnectivityManager? = null
@@ -47,18 +47,18 @@ object LocalHomeAssistant {
         val done = CountDownLatch(1)
         val waiters = AtomicInteger(0)
         val sockets = CopyOnWriteArrayList<DatagramSocket>()
-        @Volatile var confirmed = false
+        @Volatile var route: VerifiedRoute? = null
         private val finished = AtomicBoolean(false)
 
-        fun finish(result: Boolean) {
+        fun finish(result: VerifiedRoute?) {
             if (finished.compareAndSet(false, true)) {
-                confirmed = result
+                route = result
                 done.countDown()
                 closeSockets()
             }
         }
 
-        fun cancel() = finish(false)
+        fun cancel() = finish(null)
 
         fun closeSockets() {
             sockets.forEach { runCatching { it.close() } }
@@ -97,28 +97,39 @@ object LocalHomeAssistant {
     fun precheck(targets: Collection<Pair<String, String>>) {
         for ((host, instanceId) in targets) {
             if (instanceId.isBlank()) continue
-            HomeAssistantAuth.ioExecutor.execute { isVerified(host, instanceId) }
+            HomeAssistantAuth.ioExecutor.execute { verify(host, instanceId) }
         }
     }
 
-    /** Clears all cached verifications and routes (e.g., on disconnect or server change). */
+    /** Clears all cached verifications (e.g., on disconnect or server change). */
     fun clear() {
         synchronized(stateLock) {
             changedLocked(currentNetwork)
         }
     }
 
-    /** Returns whether [host] confirmed [instanceId] on the current network, coalescing concurrent checks. */
-    fun isVerified(host: String, instanceId: String, isCanceled: () -> Boolean = { false }): Boolean {
-        if (instanceId.isBlank() || isCanceled()) return false
-        val network = connectivity?.activeNetwork ?: return false
+    /** Runs [block] with OkHttp DNS and socket creation pinned to [route], unaffected by later cache clears. */
+    fun <T> withRoute(route: VerifiedRoute, block: () -> T): T {
+        val previous = activeRoute.get()
+        activeRoute.set(route)
+        return try {
+            block()
+        } finally {
+            if (previous == null) activeRoute.remove() else activeRoute.set(previous)
+        }
+    }
+
+    /** Confirms [host] has [instanceId] on the current network and returns the pinned route, coalescing concurrent checks. */
+    fun verify(host: String, instanceId: String, isCanceled: () -> Boolean = { false }): VerifiedRoute? {
+        if (instanceId.isBlank() || isCanceled()) return null
+        val network = connectivity?.activeNetwork ?: return null
         val key = "$network/$host/$instanceId"
 
         val probe: Probe
         val shouldStart: Boolean
         synchronized(stateLock) {
             if (network != currentNetwork) changedLocked(network)
-            if (key in verified) return true
+            verified[key]?.let { return it }
             val existing = inFlight[key]
             if (existing != null) {
                 probe = existing
@@ -137,12 +148,12 @@ object LocalHomeAssistant {
 
         return try {
             while (!probe.done.await(50, TimeUnit.MILLISECONDS)) {
-                if (isCanceled()) return false
+                if (isCanceled()) return null
             }
-            probe.confirmed
+            probe.route
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
-            false
+            null
         } finally {
             if (probe.waiters.decrementAndGet() == 0 && probe.done.count > 0) {
                 probe.cancel()
@@ -153,22 +164,23 @@ object LocalHomeAssistant {
         }
     }
 
-    /** Resolves a verified host to the address that answered the check. */
+    /** Resolves a verified request's host to the exact address that answered the check. */
     val dns = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> =
-            addresses[hostname]?.let { listOf(it) } ?: Dns.SYSTEM.lookup(hostname)
+            activeRoute.get()?.takeIf { it.host.equals(hostname, ignoreCase = true) }?.let { listOf(it.address) }
+                ?: Dns.SYSTEM.lookup(hostname)
     }
 
     /**
-     * Binds connections to a verified address to the network the check ran on. If the phone switched networks
-     * right after the check, the connection uses the old network or fails instead of leaking onto the new one.
+     * Binds a verified request's socket to the network the check ran on. If the phone switched networks
+     * after verification passed, the connection stays bound to the verified network and fails if it is gone.
      */
     val socketFactory: SocketFactory = object : SocketFactory() {
         private val system = SocketFactory.getDefault()
 
         override fun createSocket(): Socket = object : Socket() {
             override fun connect(endpoint: SocketAddress?, timeout: Int) {
-                (endpoint as? InetSocketAddress)?.address?.let { routes[it]?.bindSocket(this) }
+                activeRoute.get()?.network?.bindSocket(this)
                 super.connect(endpoint, timeout)
             }
         }
@@ -185,8 +197,6 @@ object LocalHomeAssistant {
         currentNetwork = network
         generation++
         verified.clear()
-        addresses.clear()
-        routes.clear()
         inFlight.values.forEach { it.cancel() }
         inFlight.clear()
     }
@@ -196,7 +206,7 @@ object LocalHomeAssistant {
             val address = try {
                 network.getByName(host)
             } catch (_: Exception) {
-                probe.finish(false)
+                probe.finish(null)
                 return
             }
             val expected = expectedTxtEntry(instanceId)
@@ -214,23 +224,22 @@ object LocalHomeAssistant {
                             synchronized(stateLock) {
                                 // A check that started before a network change says nothing about the new network.
                                 if (probe.generation == generation) {
-                                    addresses[host] = address
-                                    routes[address] = network
-                                    verified += key
-                                    probe.finish(true)
+                                    val verifiedRoute = VerifiedRoute(host, address, network)
+                                    verified[key] = verifiedRoute
+                                    probe.finish(verifiedRoute)
                                 } else {
-                                    probe.finish(false)
+                                    probe.finish(null)
                                 }
                             }
                         }
                     } catch (_: Exception) {
                     } finally {
-                        if (remaining.decrementAndGet() == 0) probe.finish(false)
+                        if (remaining.decrementAndGet() == 0) probe.finish(null)
                     }
                 }
             }
             probe.done.await(PROBE_TIMEOUT_MS + 50, TimeUnit.MILLISECONDS)
-            probe.finish(false)
+            probe.finish(null)
         } finally {
             synchronized(stateLock) {
                 if (inFlight[key] === probe) inFlight.remove(key)

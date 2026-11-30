@@ -64,10 +64,13 @@ object HomeAssistantAuth {
             // Only plain-HTTP calls wait here, on their own thread, so HTTPS calls in the same race start right away.
             val url = chain.request().url
             val instanceId = unverifiedHttpOrigins[origin(url)]?.second
-            if (instanceId != null && !LocalHomeAssistant.isVerified(url.host, instanceId) { chain.call().isCanceled() }) {
-                throw IOException("Home Assistant at ${url.host} did not confirm its identity")
+            if (instanceId != null) {
+                val route = LocalHomeAssistant.verify(url.host, instanceId) { chain.call().isCanceled() }
+                    ?: throw IOException("Home Assistant at ${url.host} did not confirm its identity")
+                LocalHomeAssistant.withRoute(route) { chain.proceed(chain.request()) }
+            } else {
+                chain.proceed(chain.request())
             }
-            chain.proceed(chain.request())
         }
         .build()
 
