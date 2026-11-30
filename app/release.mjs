@@ -2,8 +2,8 @@
 // Build, upload, distribute, and verify Doorbell Companion releases on Google Play and TestFlight.
 //
 // Usage:
-//   scripts/release.mjs --check [--android|--ios]
-//   scripts/release.mjs [options] "<release notes>"
+//   app/release.mjs --check [--android|--ios]
+//   app/release.mjs [options] "<release notes>"
 //
 // Options:
 //   --android           Publish Android only (Internal + Open testing)
@@ -24,8 +24,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const APP = path.join(REPO, 'app');
+const APP = path.dirname(fileURLToPath(import.meta.url));
+const REPO = path.resolve(APP, '..');
 const PKG = 'nl.niek.doorbellcompanion';
 const GPLAY_ACCOUNT = 'doorbell-play-publisher';
 const TEAM_ID = 'N577R5DT64';
@@ -392,7 +392,7 @@ async function releaseIos({ version, build }, opts) {
 
   if (opts.noWait) {
     console.log('Skipping TestFlight distribution (--no-wait). Finish later with:');
-    console.log(`  scripts/release.mjs --ios --skip-build ${shQuote(opts.notes)}`);
+    console.log(`  app/release.mjs --ios --skip-build ${shQuote(opts.notes)}`);
     return;
   }
   const result = await asc.distribute(app, version, build, opts.notes, { waitSecs: WAIT_SECS, ignoreFailedIds });
@@ -441,7 +441,7 @@ async function main() {
     return;
   }
 
-  if (!opts.notes) die('Release notes are required. Example: scripts/release.mjs "Describe what changed."', 2);
+  if (!opts.notes) die('Release notes are required. Example: app/release.mjs "Describe what changed."', 2);
   if (!opts.allowDirty && capture('git', ['-C', REPO, 'status', '--porcelain']).trim()) {
     die('Working tree has uncommitted changes. Commit/push first, use a clean worktree, or pass --allow-dirty.');
   }
