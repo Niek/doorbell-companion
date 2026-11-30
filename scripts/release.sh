@@ -90,6 +90,7 @@ check_flutter() {
 check_android_prereqs() {
   command -v gplay >/dev/null 2>&1 || { echo "Missing gplay (brew install PollyGlot/tap/gplay)" >&2; exit 1; }
   command -v node >/dev/null 2>&1 || { echo "Missing node" >&2; exit 1; }
+  command -v unzip >/dev/null 2>&1 || { echo "Missing unzip (required to validate Android App Bundle)" >&2; exit 1; }
   local auth_out
   auth_out="$(gplay auth status --account "$GPLAY_ACCOUNT")"
   echo "$auth_out"
@@ -105,6 +106,7 @@ check_android_prereqs() {
 check_ios_prereqs() {
   command -v node >/dev/null 2>&1 || { echo "Missing node (required for scripts/testflight.mjs)" >&2; exit 1; }
   command -v xcodebuild >/dev/null 2>&1 || { echo "Missing xcodebuild (Xcode is required for iOS releases)" >&2; exit 1; }
+  [[ -x /usr/libexec/PlistBuddy ]] || { echo "Missing /usr/libexec/PlistBuddy" >&2; exit 1; }
   [[ -f "$TESTFLIGHT_CONFIG_DIR/config" ]] || { echo "Missing $TESTFLIGHT_CONFIG_DIR/config" >&2; exit 1; }
   # shellcheck disable=SC1091
   . "$TESTFLIGHT_CONFIG_DIR/config"
@@ -125,6 +127,89 @@ play_track_has_version() {
     );
     process.exit(ok ? 0 : 1);
   ' "$track" "$code" <<<"$json"
+}
+
+validate_android_aab() {
+  local aab_path="$1"
+  [[ -f "$aab_path" ]] || { echo "Missing $aab_path" >&2; exit 1; }
+  unzip -p "$aab_path" base/manifest/AndroidManifest.xml | node -e '
+    const [expectedPkg, expectedName, expectedCode, aabPath] = process.argv.slice(1);
+    const buf = require("node:fs").readFileSync(0);
+    if (buf.length === 0) {
+      console.error(`Failed to read base/manifest/AndroidManifest.xml from ${aabPath}`);
+      process.exit(1);
+    }
+    function readVarint(b, o) {
+      let v = 0n, shift = 0n;
+      while (o < b.length) {
+        const byte = BigInt(b[o++]);
+        v |= (byte & 0x7fn) << shift;
+        if ((byte & 0x80n) === 0n) return [Number(v), o];
+        shift += 7n;
+      }
+      throw new Error("truncated protobuf varint");
+    }
+    function parseFields(b) {
+      const fields = [];
+      let o = 0;
+      while (o < b.length) {
+        const [tag, o1] = readVarint(b, o);
+        const num = tag >>> 3, wire = tag & 7;
+        if (wire === 0) { const [val, o2] = readVarint(b, o1); fields.push([num, wire, val]); o = o2; }
+        else if (wire === 2) { const [len, o2] = readVarint(b, o1); fields.push([num, wire, b.subarray(o2, o2 + len)]); o = o2 + len; }
+        else if (wire === 5) { fields.push([num, wire, b.readUInt32LE(o1)]); o = o1 + 4; }
+        else if (wire === 1) { fields.push([num, wire, b.readBigUInt64LE(o1)]); o = o1 + 8; }
+        else throw new Error("unsupported protobuf wire type " + wire);
+      }
+      return fields;
+    }
+    const root = parseFields(buf).find(([n, w]) => n === 1 && w === 2)?.[2];
+    const elemFields = root ? parseFields(root) : [];
+    const elemName = elemFields.find(([n, w]) => n === 3 && w === 2)?.[2]?.toString("utf8");
+    if (elemName !== "manifest") {
+      console.error(`Unexpected AndroidManifest root element "${elemName}" in ${aabPath}`);
+      process.exit(1);
+    }
+    const attrs = {};
+    for (const [n, w, v] of elemFields) {
+      if (n !== 4 || w !== 2) continue;
+      const af = parseFields(v);
+      const name = af.find(([fn, fw]) => fn === 2 && fw === 2)?.[2]?.toString("utf8");
+      const strVal = af.find(([fn, fw]) => fn === 3 && fw === 2)?.[2]?.toString("utf8");
+      const compiled = af.find(([fn, fw]) => fn === 6 && fw === 2)?.[2];
+      let intVal;
+      if (compiled) {
+        const prim = parseFields(compiled).find(([fn, fw]) => fn === 7 && fw === 2)?.[2];
+        if (prim) {
+          const pf = parseFields(prim);
+          intVal = pf.find(([fn, fw]) => (fn === 3 || fn === 4) && fw === 0)?.[2];
+        }
+      }
+      if (name) attrs[name] = strVal ? strVal : (intVal !== undefined ? String(intVal) : "");
+    }
+    if (attrs.package !== expectedPkg || attrs.versionName !== expectedName || attrs.versionCode !== expectedCode) {
+      console.error(
+        `Android bundle mismatch in ${aabPath}: found ${attrs.package} ${attrs.versionName} (${attrs.versionCode}), expected ${expectedPkg} ${expectedName} (${expectedCode})`
+      );
+      process.exit(1);
+    }
+    console.log(`Verified Android bundle: ${attrs.package} ${attrs.versionName} (${attrs.versionCode})`);
+  ' "$PACKAGE_NAME" "$VERSION_NAME" "$BUILD_NUMBER" "$aab_path"
+}
+
+validate_ios_archive() {
+  local archive_path="$1"
+  local plist="$archive_path/Info.plist"
+  [[ -f "$plist" ]] || { echo "Missing $plist" >&2; exit 1; }
+  local bundle_id short_ver bundle_ver
+  bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :ApplicationProperties:CFBundleIdentifier' "$plist")"
+  short_ver="$(/usr/libexec/PlistBuddy -c 'Print :ApplicationProperties:CFBundleShortVersionString' "$plist")"
+  bundle_ver="$(/usr/libexec/PlistBuddy -c 'Print :ApplicationProperties:CFBundleVersion' "$plist")"
+  if [[ "$bundle_id" != "$PACKAGE_NAME" || "$short_ver" != "$VERSION_NAME" || "$bundle_ver" != "$BUILD_NUMBER" ]]; then
+    echo "iOS archive mismatch in $archive_path: found $bundle_id $short_ver ($bundle_ver), expected $PACKAGE_NAME $VERSION_NAME ($BUILD_NUMBER)" >&2
+    exit 1
+  fi
+  echo "Verified iOS archive: $bundle_id $short_ver ($bundle_ver)"
 }
 
 echo "Target release from app/pubspec.yaml: $VERSION_NAME ($BUILD_NUMBER)"
@@ -173,30 +258,41 @@ if [[ "$DO_ANDROID" == true ]]; then
   TRACKS_BEFORE="$(gplay tracks list --account "$GPLAY_ACCOUNT" --package "$PACKAGE_NAME" --output json)"
 
   if play_track_has_version internal "$BUILD_NUMBER" "$TRACKS_BEFORE"; then
-    echo "Internal testing already has version code $BUILD_NUMBER; skipping build and upload."
+    echo "Internal testing already has version code $BUILD_NUMBER (completed); skipping build and upload."
   else
     if [[ "$SKIP_BUILD" == false ]]; then
       (cd "$APP_DIR" && "$FLUTTER_BIN" build appbundle --release --no-pub)
     fi
     AAB_PATH="$APP_DIR/build/app/outputs/bundle/release/app-release.aab"
-    [[ -f "$AAB_PATH" ]] || { echo "Missing $AAB_PATH" >&2; exit 1; }
+    validate_android_aab "$AAB_PATH"
     gplay releases upload "$AAB_PATH" \
       --account "$GPLAY_ACCOUNT" --package "$PACKAGE_NAME" \
       --track internal --complete --release-notes "$RELEASE_NOTES"
   fi
 
   if play_track_has_version beta "$BUILD_NUMBER" "$TRACKS_BEFORE"; then
-    echo "Open testing (beta) already has version code $BUILD_NUMBER; skipping promote."
+    echo "Open testing (beta) already has version code $BUILD_NUMBER (completed); skipping promote."
   else
     gplay releases promote --account "$GPLAY_ACCOUNT" \
       --package "$PACKAGE_NAME" --from internal --to beta \
       --version-code "$BUILD_NUMBER" --complete
   fi
 
+  TRACKS_AFTER="$(gplay tracks list --account "$GPLAY_ACCOUNT" --package "$PACKAGE_NAME" --output json)"
   echo ""
   echo "Google Play tracks:"
   gplay tracks list --account "$GPLAY_ACCOUNT" --package "$PACKAGE_NAME" \
     --output table --columns track,release,status,versionCodes
+
+  if ! play_track_has_version internal "$BUILD_NUMBER" "$TRACKS_AFTER"; then
+    echo "Error: Google Play internal track does not show version code $BUILD_NUMBER as completed." >&2
+    exit 1
+  fi
+  if ! play_track_has_version beta "$BUILD_NUMBER" "$TRACKS_AFTER"; then
+    echo "Error: Google Play beta track does not show version code $BUILD_NUMBER as completed." >&2
+    exit 1
+  fi
+  echo "Note: Check Play Console Publishing overview (or release lifecycle state) for Open testing version code $BUILD_NUMBER and click Send for review if Play is waiting for it."
 fi
 
 if [[ "$DO_IOS" == true ]]; then
@@ -208,43 +304,53 @@ if [[ "$DO_IOS" == true ]]; then
 
   IOS_STATUS_JSON="$(TESTFLIGHT_CONFIG_DIR="$TESTFLIGHT_CONFIG_DIR" \
     node "$REPO_ROOT/scripts/testflight.mjs" status "$VERSION_NAME" "$BUILD_NUMBER")"
+  IOS_STATUS="$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync(0, "utf8")).status || "")' <<<"$IOS_STATUS_JSON")"
 
-  if grep -q '"status": "NOT_FOUND"' <<<"$IOS_STATUS_JSON"; then
-    ARCHIVE_PATH="$APP_DIR/build/ios/archive/DoorbellCompanion.xcarchive"
-    if [[ "$SKIP_BUILD" == false ]]; then
+  case "$IOS_STATUS" in
+    NOT_FOUND)
+      ARCHIVE_PATH="$APP_DIR/build/ios/archive/DoorbellCompanion.xcarchive"
+      if [[ "$SKIP_BUILD" == false ]]; then
+        (
+          cd "$APP_DIR"
+          "$FLUTTER_BIN" build ios --release --config-only --no-codesign --no-pub
+          xcodebuild archive \
+            -workspace ios/Runner.xcworkspace -scheme Runner \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -archivePath "$ARCHIVE_PATH" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM" CODE_SIGN_STYLE=Automatic
+        )
+      fi
+      validate_ios_archive "$ARCHIVE_PATH"
       (
         cd "$APP_DIR"
-        "$FLUTTER_BIN" build ios --release --config-only --no-codesign --no-pub
-        xcodebuild archive \
-          -workspace ios/Runner.xcworkspace -scheme Runner \
-          -configuration Release -destination 'generic/platform=iOS' \
+        xcodebuild -exportArchive \
           -archivePath "$ARCHIVE_PATH" \
+          -exportPath "$APP_DIR/build/ios/testflight" \
+          -exportOptionsPlist ios/TestFlightExportOptions.plist \
           -allowProvisioningUpdates \
           -authenticationKeyPath "$ASC_KEY_PATH" \
           -authenticationKeyID "$ASC_KEY_ID" \
-          -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
-          DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM" CODE_SIGN_STYLE=Automatic
+          -authenticationKeyIssuerID "$ASC_ISSUER_ID"
       )
-    fi
-    [[ -d "$ARCHIVE_PATH" ]] || { echo "Missing $ARCHIVE_PATH" >&2; exit 1; }
-    (
-      cd "$APP_DIR"
-      xcodebuild -exportArchive \
-        -archivePath "$ARCHIVE_PATH" \
-        -exportPath "$APP_DIR/build/ios/testflight" \
-        -exportOptionsPlist ios/TestFlightExportOptions.plist \
-        -allowProvisioningUpdates \
-        -authenticationKeyPath "$ASC_KEY_PATH" \
-        -authenticationKeyID "$ASC_KEY_ID" \
-        -authenticationKeyIssuerID "$ASC_ISSUER_ID"
-    )
-  else
-    echo "Build $VERSION_NAME ($BUILD_NUMBER) is already on App Store Connect; skipping archive and upload."
-  fi
+      ;;
+    UPLOAD_PROCESSING|PROCESSING|VALID)
+      echo "Build $VERSION_NAME ($BUILD_NUMBER) is already on App Store Connect ($IOS_STATUS); skipping archive and upload."
+      ;;
+    *)
+      echo "App Store Connect reports an unrecoverable status ($IOS_STATUS) for $VERSION_NAME ($BUILD_NUMBER):" >&2
+      echo "$IOS_STATUS_JSON" >&2
+      exit 1
+      ;;
+  esac
 
   if [[ "$NO_WAIT" == true ]]; then
     echo "Skipping TestFlight distribution (--no-wait). Finish later with:"
-    echo "  node scripts/testflight.mjs distribute $VERSION_NAME $BUILD_NUMBER \"$RELEASE_NOTES\" --wait 600"
+    printf '  node scripts/testflight.mjs distribute %q %q %q --wait %q\n' \
+      "$VERSION_NAME" "$BUILD_NUMBER" "$RELEASE_NOTES" "$TESTFLIGHT_WAIT_SECS"
   else
     TESTFLIGHT_CONFIG_DIR="$TESTFLIGHT_CONFIG_DIR" \
       node "$REPO_ROOT/scripts/testflight.mjs" distribute \

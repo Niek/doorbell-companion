@@ -13,7 +13,14 @@ import os from 'node:os';
 import path from 'node:path';
 
 const BUNDLE_ID = 'nl.niek.doorbellcompanion';
+const API_BASE = (process.env.ASC_API_BASE_URL || 'https://api.appstoreconnect.apple.com').replace(/\/+$/, '');
 const CONFIG_DIR = process.env.TESTFLIGHT_CONFIG_DIR || path.join(os.homedir(), '.config/doorbell-companion/testflight');
+const ACCEPTABLE_EXTERNAL_STATES = new Set([
+  'WAITING_FOR_BETA_REVIEW',
+  'IN_BETA_REVIEW',
+  'BETA_APPROVED',
+  'IN_BETA_TESTING',
+]);
 
 function loadConfig() {
   const configPath = path.join(CONFIG_DIR, 'config');
@@ -57,7 +64,7 @@ function makeJwt() {
 }
 
 async function asc(method, apiPath, body) {
-  const url = apiPath.startsWith('http') ? apiPath : `https://api.appstoreconnect.apple.com${apiPath}`;
+  const url = apiPath.startsWith('http') ? apiPath : `${API_BASE}${apiPath}`;
   const res = await fetch(url, {
     method,
     headers: {
@@ -91,6 +98,20 @@ function mapBuild(b, included) {
   };
 }
 
+function mapBuildUpload(u) {
+  return {
+    id: u.id,
+    version: u.attributes?.cfBundleShortVersionString ?? null,
+    buildNumber: u.attributes?.cfBundleVersion ?? null,
+    platform: u.attributes?.platform ?? null,
+    state: u.attributes?.state?.state ?? null,
+    errors: u.attributes?.state?.errors ?? [],
+    warnings: u.attributes?.state?.warnings ?? [],
+    createdDate: u.attributes?.createdDate ?? null,
+    uploadedDate: u.attributes?.uploadedDate ?? null,
+  };
+}
+
 async function findApp() {
   const apps = await asc('GET', `/v1/apps?filter[bundleId]=${encodeURIComponent(BUNDLE_ID)}`);
   const app = apps.data?.[0];
@@ -121,6 +142,23 @@ async function findBuild(appId, version, buildNumber) {
   return builds.find((b) => b.version === version && b.buildNumber === buildNumber) ?? null;
 }
 
+async function findBuildUpload(appId, version, buildNumber) {
+  const params = new URLSearchParams({
+    'filter[cfBundleShortVersionString]': version,
+    'filter[cfBundleVersion]': buildNumber,
+    'filter[platform]': 'IOS',
+    limit: '10',
+  });
+  const res = await asc('GET', `/v1/apps/${appId}/buildUploads?${params.toString()}`);
+  const uploads = (res.data || [])
+    .map(mapBuildUpload)
+    .filter((u) => u.version === version && u.buildNumber === buildNumber);
+  if (uploads.length === 0) return null;
+  // Prefer an active/complete upload over an earlier failed attempt; otherwise return the most recent one.
+  const sorted = uploads.sort((a, b) => String(b.createdDate || '').localeCompare(String(a.createdDate || '')));
+  return sorted.find((u) => u.state !== 'FAILED') ?? sorted[0];
+}
+
 async function findBetaGroups(appId) {
   const groupsRes = await asc('GET', `/v1/apps/${appId}/betaGroups?limit=50`);
   const groups = groupsRes.data || [];
@@ -145,13 +183,20 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function waitForBuild(appId, version, buildNumber, waitSeconds) {
   const deadline = Date.now() + waitSeconds * 1000;
   let build = await findBuild(appId, version, buildNumber);
+  let upload = build ? null : await findBuildUpload(appId, version, buildNumber);
   while (Date.now() < deadline && (!build || build.processingState === 'PROCESSING')) {
-    const state = build ? build.processingState : 'NOT_YET_LISTED';
+    if (!build && upload?.state === 'FAILED') {
+      return { build: null, upload };
+    }
+    const state = build
+      ? build.processingState
+      : (upload ? `UPLOAD_${upload.state}` : 'NOT_YET_LISTED');
     console.error(`Waiting for TestFlight build ${version} (${buildNumber}): ${state}…`);
     await sleep(20_000);
     build = await findBuild(appId, version, buildNumber);
+    upload = build ? null : await findBuildUpload(appId, version, buildNumber);
   }
-  return build;
+  return { build, upload };
 }
 
 function parseWaitFlag(args) {
@@ -187,6 +232,12 @@ if (cmd === 'builds') {
   const app = await findApp();
   const build = await findBuild(app.id, version, buildNumber);
   if (!build) {
+    const upload = await findBuildUpload(app.id, version, buildNumber);
+    if (upload) {
+      const status = upload.state === 'FAILED' ? 'UPLOAD_FAILED' : 'UPLOAD_PROCESSING';
+      console.log(JSON.stringify({ status, version, buildNumber, upload }, null, 2));
+      process.exit(0);
+    }
     console.log(JSON.stringify({ status: 'NOT_FOUND', version, buildNumber }, null, 2));
     process.exit(0);
   }
@@ -207,22 +258,31 @@ if (cmd === 'builds') {
   const waitSeconds = parseWaitFlag(flags);
   const app = await findApp();
   const primaryLocale = app.attributes?.primaryLocale || 'en-US';
-  const build = waitSeconds > 0
+  const { build, upload } = waitSeconds > 0
     ? await waitForBuild(app.id, version, buildNumber, waitSeconds)
-    : await findBuild(app.id, version, buildNumber);
+    : {
+      build: await findBuild(app.id, version, buildNumber),
+      upload: null,
+    };
 
   if (!build) {
+    const activeUpload = upload ?? await findBuildUpload(app.id, version, buildNumber);
+    if (activeUpload) {
+      const status = activeUpload.state === 'FAILED' ? 'UPLOAD_FAILED' : 'UPLOAD_PROCESSING';
+      console.log(JSON.stringify({ status, version, buildNumber, upload: activeUpload }, null, 2));
+      process.exit(activeUpload.state === 'FAILED' ? 1 : 3);
+    }
     console.log(JSON.stringify({ status: 'NOT_FOUND', version, buildNumber }, null, 2));
     process.exit(2);
   }
   if (build.processingState !== 'VALID') {
     console.log(JSON.stringify({ status: build.processingState, build }, null, 2));
-    process.exit(3);
+    process.exit(build.processingState === 'PROCESSING' ? 3 : 1);
   }
 
-  // 1. Save What to Test in the app's primary locale.
+  // 1. Save What to Test in the app's primary locale without overwriting other locales.
   const locs = await asc('GET', `/v1/builds/${build.id}/betaBuildLocalizations`);
-  const existingLoc = (locs.data || []).find((l) => l.attributes?.locale === primaryLocale) || locs.data?.[0];
+  const existingLoc = (locs.data || []).find((l) => l.attributes?.locale === primaryLocale);
   if (existingLoc) {
     if (existingLoc.attributes?.whatsNew !== whatsNew) {
       await asc('PATCH', `/v1/betaBuildLocalizations/${existingLoc.id}`, {
@@ -286,19 +346,36 @@ if (cmd === 'builds') {
   const finalDetail = (await asc('GET', `/v1/builds/${build.id}/buildBetaDetail`)).data;
   const inInternalGroup = groups.internal ? await groupHasBuild(groups.internal.id, build.id) : false;
   const inPrivateBetaGroup = await groupHasBuild(groups.privateBeta.id, build.id);
+  const autoNotifyEnabled = finalDetail?.attributes?.autoNotifyEnabled ?? null;
+  const internalBuildState = finalDetail?.attributes?.internalBuildState ?? null;
+  const externalBuildState = finalDetail?.attributes?.externalBuildState ?? null;
 
-  console.log(JSON.stringify({
-    status: 'DONE',
+  const errors = [];
+  if (!inInternalGroup) errors.push('Build is not in the Internal beta group');
+  if (internalBuildState !== 'IN_BETA_TESTING') {
+    errors.push(`Expected internalBuildState=IN_BETA_TESTING, got ${internalBuildState}`);
+  }
+  if (!inPrivateBetaGroup) errors.push('Build is not in the Private Beta group');
+  if (autoNotifyEnabled !== true) errors.push(`Expected autoNotifyEnabled=true, got ${autoNotifyEnabled}`);
+  if (!ACCEPTABLE_EXTERNAL_STATES.has(externalBuildState)) {
+    errors.push(`Unexpected externalBuildState=${externalBuildState}`);
+  }
+
+  const summary = {
+    status: errors.length === 0 ? 'DONE' : 'FAILED',
     buildId: build.id,
     version,
     buildNumber,
-    autoNotifyEnabled: finalDetail?.attributes?.autoNotifyEnabled ?? null,
-    internalBuildState: finalDetail?.attributes?.internalBuildState ?? null,
-    externalBuildState: finalDetail?.attributes?.externalBuildState ?? null,
+    autoNotifyEnabled,
+    internalBuildState,
+    externalBuildState,
     inInternalGroup,
     inPrivateBetaGroup,
     reviewSubmissionState: reviewSubmission?.attributes?.betaReviewState ?? null,
-  }, null, 2));
+    ...(errors.length > 0 && { errors }),
+  };
+  console.log(JSON.stringify(summary, null, 2));
+  if (errors.length > 0) process.exit(1);
 } else {
   throw new Error(`Unknown command "${cmd}". Run with --help for usage.`);
 }
