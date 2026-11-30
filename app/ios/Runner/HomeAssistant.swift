@@ -135,17 +135,18 @@ final class HomeAssistant {
     self.saveStoredCredentials = saveStoredCredentials
     self.deleteStoredCredentials = deleteStoredCredentials
     // Keychain items survive app uninstall on iOS, while UserDefaults is wiped.
-    // Every install writes device_id on first launch, so a missing device_id means a fresh install.
+    // Record device_id only after Keychain cleanup succeeds so a failed deletion retries on next launch.
     if let existingDeviceID = defaults.string(forKey: "device_id") {
       deviceID = existingDeviceID
       credentials = loadStoredCredentials()
     } else {
-      try? deleteStoredCredentials()
       credentials = nil
       deviceID = String(
         UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12)
       ).lowercased()
-      defaults.set(deviceID, forKey: "device_id")
+      if (try? deleteStoredCredentials()) != nil {
+        defaults.set(deviceID, forKey: "device_id")
+      }
     }
     doorbells = defaults.data(forKey: "doorbells").flatMap {
       try? JSONDecoder().decode([Doorbell].self, from: $0)
@@ -224,6 +225,7 @@ final class HomeAssistant {
       expiration: Date().addingTimeInterval(response["expires_in"] as? Double ?? 1800)
     )
     try saveStoredCredentials(value)
+    defaults.set(deviceID, forKey: "device_id")
     if credentials?.url != url {
       localURL = nil
       externalURL = nil

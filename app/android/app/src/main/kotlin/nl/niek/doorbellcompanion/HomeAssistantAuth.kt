@@ -230,6 +230,8 @@ object HomeAssistantAuth {
                 .remove("ha_registered_push_token")
                 .remove("ha_legacy_device")
                 .remove("ha_instance_id")
+                .remove("last_doorbell_name")
+                .remove("last_ha_camera")
                 .remove(SYNCED_SUBSCRIPTION)
                 .remove(PENDING_REVOCATION)
                 .apply()

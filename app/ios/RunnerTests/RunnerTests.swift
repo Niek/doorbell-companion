@@ -203,6 +203,56 @@ final class RunnerTests: XCTestCase {
   }
 
   @MainActor
+  func testFreshInstallRetriesKeychainResetAfterDeletionFailure() {
+    let suite = "nl.niek.doorbellcompanion.test.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    var stored: HACredentials? = HACredentials(
+      url: URL(string: "https://ha.example.com")!,
+      clientID: "https://relay.example.com/ios",
+      refreshToken: "stale-refresh",
+      accessToken: "stale-access",
+      expiration: Date().addingTimeInterval(1800)
+    )
+    var failDelete = true
+    var deleteAttempts = 0
+
+    let firstLaunch = HomeAssistant(
+      defaults: defaults,
+      loadStoredCredentials: { stored },
+      saveStoredCredentials: { stored = $0 },
+      deleteStoredCredentials: {
+        deleteAttempts += 1
+        if failDelete { throw DoorbellCompanionError("Keychain unavailable") }
+        stored = nil
+      }
+    )
+
+    XCTAssertEqual(deleteAttempts, 1)
+    XCTAssertNil(firstLaunch.url)
+    XCTAssertNil(defaults.string(forKey: "device_id"))
+    XCTAssertNotNil(stored)
+
+    failDelete = false
+    let secondLaunch = HomeAssistant(
+      defaults: defaults,
+      loadStoredCredentials: { stored },
+      saveStoredCredentials: { stored = $0 },
+      deleteStoredCredentials: {
+        deleteAttempts += 1
+        if failDelete { throw DoorbellCompanionError("Keychain unavailable") }
+        stored = nil
+      }
+    )
+
+    XCTAssertEqual(deleteAttempts, 2)
+    XCTAssertNil(secondLaunch.url)
+    XCTAssertNil(stored)
+    XCTAssertNotNil(defaults.string(forKey: "device_id"))
+  }
+
+  @MainActor
   func testExistingInstallPreservesKeychainCredentials() {
     let suite = "nl.niek.doorbellcompanion.test.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
