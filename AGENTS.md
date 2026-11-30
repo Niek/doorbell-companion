@@ -39,20 +39,19 @@ When asked to **release a new version**, publish to **Internal testing** and **O
 
 The Mac is usually locked, so routine releases finish with store-side API verification. Only check native TestFlight or install on a device when specifically requested and the device is accessible.
 
-1. **Check current store versions:** Run `scripts/release.sh --check` to verify prerequisites and list the latest Google Play version codes and TestFlight builds.
+1. **Check current store versions:** Run `scripts/release.mjs --check` to verify prerequisites and list the latest Google Play version codes and TestFlight builds.
 2. **Bump and push `main`:** Update `version: X.Y.Z+N` once in [`app/pubspec.yaml`](app/pubspec.yaml) with `N` higher than every Play version code and every iOS build number for `X.Y.Z`. Commit as `Bump Doorbell Companion to X.Y.Z (N)` and push to `main`. Build both apps from that clean checkout (if the local working tree has unrelated changes, use a temporary `git worktree` off `origin/main` and copy the Git-ignored `app/android/key.properties` and `app/android/upload-keystore.jks` into it).
-3. **Build, upload, and distribute:** Run [`scripts/release.sh`](scripts/release.sh) from the repo root with concise release notes describing what changed since the previous release:
+3. **Build, upload, and distribute:** Run [`scripts/release.mjs`](scripts/release.mjs) from the repo root with concise release notes describing what changed since the previous release:
 
    ```sh
-   scripts/release.sh 'Describe what changed in this build.'
+   scripts/release.mjs 'Describe what changed in this build.'
    ```
 
-   - Use `--android` or `--ios` for a single platform. Set `FLUTTER_BIN=/path/to/flutter` if `flutter` on `PATH` does not match `.github/workflows/android-apk.yml`.
+   - Use `--android` or `--ios` for a single platform, `--no-wait` to skip waiting for Apple processing, and `--retry-ios-upload` to re-upload after a failed TestFlight upload. Set `FLUTTER_BIN=/path/to/flutter` if `flutter` on `PATH` does not match `.github/workflows/android-apk.yml`.
    - The script is idempotent: if a track or TestFlight build already exists, it skips completed steps and finishes the remaining destinations.
-   - For TestFlight distribution alone (or to resume after `--no-wait`), run [`scripts/testflight.mjs`](scripts/testflight.mjs): `node scripts/testflight.mjs distribute <version> <build> '<notes>' --wait 600`.
 4. **Verify and report:** Report the exact version and build number on every destination:
    - **Google Play:** confirm `internal` and `beta` both show the exact version code as `completed` in `gplay tracks list`. Because a `completed` track can still await submission in Play Console, also check the Open testing release's lifecycle state (`applications.tracks.releases.list` `releaseLifecycleState`) or **Publishing overview** in Play Console: use **Send for review** if Play is waiting for it, leave submission to Play if quick checks say Play will submit automatically, and report the actual status (running quick checks, waiting to send for review, in review, ready to publish, or available to testers). For a requested device install check, use the [Internal test invite](https://play.google.com/apps/internaltest/4700516454089035458) with an account in the **Niek** tester group. [Google Play publishing guide](https://support.google.com/googleplay/android-developer/answer/9859654)
-   - **TestFlight:** confirm **Internal** (`IN_BETA_TESTING`) and **Private Beta** (awaiting review or available to testers) from `scripts/testflight.mjs`, then finish the release task.
+   - **TestFlight:** confirm **Internal** (`IN_BETA_TESTING`) and **Private Beta** (awaiting review or available to testers) from `scripts/release.mjs`, then finish the release task.
 
 ### Store credentials (new Mac setup)
 
