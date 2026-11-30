@@ -8,13 +8,14 @@ set -euo pipefail
 #   scripts/release.sh [options] "<release notes>"
 #
 # Options:
-#   --android       Publish Android only (Internal + Open testing)
-#   --ios           Publish iOS only (TestFlight Internal + Private Beta)
-#   --check         Run preflight checks and print current store versions without building or uploading
-#   --skip-build    Reuse existing built artifacts (app-release.aab / DoorbellCompanion.xcarchive)
-#   --no-wait       Upload iOS build without waiting for App Store Connect processing/distribution
-#   --allow-dirty   Allow running with uncommitted git changes
-#   -h, --help      Show this help
+#   --android           Publish Android only (Internal + Open testing)
+#   --ios               Publish iOS only (TestFlight Internal + Private Beta)
+#   --check             Run preflight checks and print current store versions without building or uploading
+#   --skip-build        Reuse existing built artifacts (app-release.aab / DoorbellCompanion.xcarchive)
+#   --no-wait           Upload iOS build without waiting for App Store Connect processing/distribution
+#   --retry-ios-upload  Re-archive and re-upload iOS when the previous build upload failed
+#   --allow-dirty       Allow running with uncommitted git changes
+#   -h, --help          Show this help
 #
 # Environment overrides:
 #   FLUTTER_BIN            Path to the flutter binary (defaults to "flutter" on PATH)
@@ -35,11 +36,12 @@ DO_IOS=true
 CHECK_ONLY=false
 SKIP_BUILD=false
 NO_WAIT=false
+RETRY_IOS_UPLOAD=false
 ALLOW_DIRTY=false
 RELEASE_NOTES=""
 
 usage() {
-  sed -n '4,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '4,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -49,6 +51,7 @@ while [[ $# -gt 0 ]]; do
     --check) CHECK_ONLY=true; shift ;;
     --skip-build) SKIP_BUILD=true; shift ;;
     --no-wait) NO_WAIT=true; shift ;;
+    --retry-ios-upload) RETRY_IOS_UPLOAD=true; shift ;;
     --allow-dirty) ALLOW_DIRTY=true; shift ;;
     -h|--help) usage; exit 0 ;;
     --) shift; RELEASE_NOTES="${1:-}"; break ;;
@@ -175,17 +178,29 @@ validate_android_aab() {
       if (n !== 4 || w !== 2) continue;
       const af = parseFields(v);
       const name = af.find(([fn, fw]) => fn === 2 && fw === 2)?.[2]?.toString("utf8");
-      const strVal = af.find(([fn, fw]) => fn === 3 && fw === 2)?.[2]?.toString("utf8");
+      const rawVal = af.find(([fn, fw]) => fn === 3 && fw === 2)?.[2]?.toString("utf8");
       const compiled = af.find(([fn, fw]) => fn === 6 && fw === 2)?.[2];
+      let compiledStr;
       let intVal;
       if (compiled) {
-        const prim = parseFields(compiled).find(([fn, fw]) => fn === 7 && fw === 2)?.[2];
+        const itemFields = parseFields(compiled);
+        // aapt.pb.Item: str = 2 (String{value=1}), raw_str = 3 (RawString{value=1}), prim = 7 (Primitive)
+        const strMsg = itemFields.find(([fn, fw]) => (fn === 2 || fn === 3) && fw === 2)?.[2];
+        if (strMsg) {
+          compiledStr = parseFields(strMsg).find(([fn, fw]) => fn === 1 && fw === 2)?.[2]?.toString("utf8");
+        }
+        const prim = itemFields.find(([fn, fw]) => fn === 7 && fw === 2)?.[2];
         if (prim) {
+          // aapt.pb.Primitive: int_decimal_value = 6 (int32), int_hexadecimal_value = 7 (uint32)
           const pf = parseFields(prim);
-          intVal = pf.find(([fn, fw]) => (fn === 3 || fn === 4) && fw === 0)?.[2];
+          intVal = pf.find(([fn, fw]) => (fn === 6 || fn === 7) && fw === 0)?.[2];
         }
       }
-      if (name) attrs[name] = strVal ? strVal : (intVal !== undefined ? String(intVal) : "");
+      if (name) {
+        if (intVal !== undefined) attrs[name] = String(intVal);
+        else if (compiledStr) attrs[name] = compiledStr;
+        else attrs[name] = rawVal ?? "";
+      }
     }
     if (attrs.package !== expectedPkg || attrs.versionName !== expectedName || attrs.versionCode !== expectedCode) {
       console.error(
@@ -305,37 +320,27 @@ if [[ "$DO_IOS" == true ]]; then
   IOS_STATUS_JSON="$(TESTFLIGHT_CONFIG_DIR="$TESTFLIGHT_CONFIG_DIR" \
     node "$REPO_ROOT/scripts/testflight.mjs" status "$VERSION_NAME" "$BUILD_NUMBER")"
   IOS_STATUS="$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync(0, "utf8")).status || "")' <<<"$IOS_STATUS_JSON")"
+  PREVIOUS_UPLOAD_ID="$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync(0, "utf8")).upload?.id || "")' <<<"$IOS_STATUS_JSON")"
 
+  NEED_IOS_UPLOAD=false
+  DISTRIBUTE_EXTRA_ARGS=()
   case "$IOS_STATUS" in
     NOT_FOUND)
-      ARCHIVE_PATH="$APP_DIR/build/ios/archive/DoorbellCompanion.xcarchive"
-      if [[ "$SKIP_BUILD" == false ]]; then
-        (
-          cd "$APP_DIR"
-          "$FLUTTER_BIN" build ios --release --config-only --no-codesign --no-pub
-          xcodebuild archive \
-            -workspace ios/Runner.xcworkspace -scheme Runner \
-            -configuration Release -destination 'generic/platform=iOS' \
-            -archivePath "$ARCHIVE_PATH" \
-            -allowProvisioningUpdates \
-            -authenticationKeyPath "$ASC_KEY_PATH" \
-            -authenticationKeyID "$ASC_KEY_ID" \
-            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
-            DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM" CODE_SIGN_STYLE=Automatic
-        )
+      NEED_IOS_UPLOAD=true
+      ;;
+    UPLOAD_FAILED)
+      if [[ "$RETRY_IOS_UPLOAD" == true ]]; then
+        echo "Previous TestFlight upload ($PREVIOUS_UPLOAD_ID) failed; retrying archive and upload (--retry-ios-upload)."
+        NEED_IOS_UPLOAD=true
+        if [[ -n "$PREVIOUS_UPLOAD_ID" ]]; then
+          DISTRIBUTE_EXTRA_ARGS+=(--ignore-upload "$PREVIOUS_UPLOAD_ID")
+        fi
+      else
+        echo "Previous TestFlight upload for $VERSION_NAME ($BUILD_NUMBER) failed:" >&2
+        echo "$IOS_STATUS_JSON" >&2
+        echo "Fix the underlying issue and re-run with --retry-ios-upload to retry the same build number." >&2
+        exit 1
       fi
-      validate_ios_archive "$ARCHIVE_PATH"
-      (
-        cd "$APP_DIR"
-        xcodebuild -exportArchive \
-          -archivePath "$ARCHIVE_PATH" \
-          -exportPath "$APP_DIR/build/ios/testflight" \
-          -exportOptionsPlist ios/TestFlightExportOptions.plist \
-          -allowProvisioningUpdates \
-          -authenticationKeyPath "$ASC_KEY_PATH" \
-          -authenticationKeyID "$ASC_KEY_ID" \
-          -authenticationKeyIssuerID "$ASC_ISSUER_ID"
-      )
       ;;
     UPLOAD_PROCESSING|PROCESSING|VALID)
       echo "Build $VERSION_NAME ($BUILD_NUMBER) is already on App Store Connect ($IOS_STATUS); skipping archive and upload."
@@ -347,13 +352,49 @@ if [[ "$DO_IOS" == true ]]; then
       ;;
   esac
 
+  if [[ "$NEED_IOS_UPLOAD" == true ]]; then
+    ARCHIVE_PATH="$APP_DIR/build/ios/archive/DoorbellCompanion.xcarchive"
+    if [[ "$SKIP_BUILD" == false ]]; then
+      (
+        cd "$APP_DIR"
+        "$FLUTTER_BIN" build ios --release --config-only --no-codesign --no-pub
+        xcodebuild archive \
+          -workspace ios/Runner.xcworkspace -scheme Runner \
+          -configuration Release -destination 'generic/platform=iOS' \
+          -archivePath "$ARCHIVE_PATH" \
+          -allowProvisioningUpdates \
+          -authenticationKeyPath "$ASC_KEY_PATH" \
+          -authenticationKeyID "$ASC_KEY_ID" \
+          -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+          DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM" CODE_SIGN_STYLE=Automatic
+      )
+    fi
+    validate_ios_archive "$ARCHIVE_PATH"
+    (
+      cd "$APP_DIR"
+      xcodebuild -exportArchive \
+        -archivePath "$ARCHIVE_PATH" \
+        -exportPath "$APP_DIR/build/ios/testflight" \
+        -exportOptionsPlist ios/TestFlightExportOptions.plist \
+        -allowProvisioningUpdates \
+        -authenticationKeyPath "$ASC_KEY_PATH" \
+        -authenticationKeyID "$ASC_KEY_ID" \
+        -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+    )
+  fi
+
   if [[ "$NO_WAIT" == true ]]; then
     echo "Skipping TestFlight distribution (--no-wait). Finish later with:"
-    printf '  node scripts/testflight.mjs distribute %q %q %q --wait %q\n' \
+    printf '  node scripts/testflight.mjs distribute %q %q %q --wait %q' \
       "$VERSION_NAME" "$BUILD_NUMBER" "$RELEASE_NOTES" "$TESTFLIGHT_WAIT_SECS"
+    for arg in ${DISTRIBUTE_EXTRA_ARGS[@]+"${DISTRIBUTE_EXTRA_ARGS[@]}"}; do
+      printf ' %q' "$arg"
+    done
+    printf '\n'
   else
     TESTFLIGHT_CONFIG_DIR="$TESTFLIGHT_CONFIG_DIR" \
       node "$REPO_ROOT/scripts/testflight.mjs" distribute \
-      "$VERSION_NAME" "$BUILD_NUMBER" "$RELEASE_NOTES" --wait "$TESTFLIGHT_WAIT_SECS"
+      "$VERSION_NAME" "$BUILD_NUMBER" "$RELEASE_NOTES" --wait "$TESTFLIGHT_WAIT_SECS" \
+      ${DISTRIBUTE_EXTRA_ARGS[@]+"${DISTRIBUTE_EXTRA_ARGS[@]}"}
   fi
 fi

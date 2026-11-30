@@ -142,7 +142,7 @@ async function findBuild(appId, version, buildNumber) {
   return builds.find((b) => b.version === version && b.buildNumber === buildNumber) ?? null;
 }
 
-async function findBuildUpload(appId, version, buildNumber) {
+async function findBuildUpload(appId, version, buildNumber, ignoreUploadIds = new Set()) {
   const params = new URLSearchParams({
     'filter[cfBundleShortVersionString]': version,
     'filter[cfBundleVersion]': buildNumber,
@@ -152,7 +152,8 @@ async function findBuildUpload(appId, version, buildNumber) {
   const res = await asc('GET', `/v1/apps/${appId}/buildUploads?${params.toString()}`);
   const uploads = (res.data || [])
     .map(mapBuildUpload)
-    .filter((u) => u.version === version && u.buildNumber === buildNumber);
+    .filter((u) => u.version === version && u.buildNumber === buildNumber)
+    .filter((u) => !(u.state === 'FAILED' && ignoreUploadIds.has(u.id)));
   if (uploads.length === 0) return null;
   // Prefer an active/complete upload over an earlier failed attempt; otherwise return the most recent one.
   const sorted = uploads.sort((a, b) => String(b.createdDate || '').localeCompare(String(a.createdDate || '')));
@@ -180,10 +181,10 @@ async function groupHasBuild(groupId, buildId) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function waitForBuild(appId, version, buildNumber, waitSeconds) {
+async function waitForBuild(appId, version, buildNumber, waitSeconds, ignoreUploadIds = new Set()) {
   const deadline = Date.now() + waitSeconds * 1000;
   let build = await findBuild(appId, version, buildNumber);
-  let upload = build ? null : await findBuildUpload(appId, version, buildNumber);
+  let upload = build ? null : await findBuildUpload(appId, version, buildNumber, ignoreUploadIds);
   while (Date.now() < deadline && (!build || build.processingState === 'PROCESSING')) {
     if (!build && upload?.state === 'FAILED') {
       return { build: null, upload };
@@ -194,20 +195,31 @@ async function waitForBuild(appId, version, buildNumber, waitSeconds) {
     console.error(`Waiting for TestFlight build ${version} (${buildNumber}): ${state}…`);
     await sleep(20_000);
     build = await findBuild(appId, version, buildNumber);
-    upload = build ? null : await findBuildUpload(appId, version, buildNumber);
+    upload = build ? null : await findBuildUpload(appId, version, buildNumber, ignoreUploadIds);
   }
   return { build, upload };
 }
 
-function parseWaitFlag(args) {
-  const idx = args.indexOf('--wait');
-  if (idx === -1) return 0;
-  const raw = args[idx + 1];
-  const seconds = Number(raw);
-  if (!Number.isFinite(seconds) || seconds < 0) {
-    throw new Error(`Invalid --wait value: ${raw}`);
+function parseDistributeFlags(args) {
+  let waitSeconds = 0;
+  const ignoreUploadIds = new Set();
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === '--wait') {
+      const raw = args[++i];
+      const seconds = Number(raw);
+      if (!Number.isFinite(seconds) || seconds < 0) {
+        throw new Error(`Invalid --wait value: ${raw}`);
+      }
+      waitSeconds = seconds;
+    } else if (args[i] === '--ignore-upload') {
+      const id = args[++i];
+      if (!id) throw new Error('Missing value for --ignore-upload');
+      ignoreUploadIds.add(id);
+    } else {
+      throw new Error(`Unknown flag: ${args[i]}`);
+    }
   }
-  return seconds;
+  return { waitSeconds, ignoreUploadIds };
 }
 
 const [cmd, ...rest] = process.argv.slice(2);
@@ -216,7 +228,7 @@ if (!cmd || cmd === '--help' || cmd === '-h') {
   console.log(`Usage:
   node scripts/testflight.mjs builds
   node scripts/testflight.mjs status <version> <buildNumber>
-  node scripts/testflight.mjs distribute <version> <buildNumber> <whatsNew> [--wait <seconds>]`);
+  node scripts/testflight.mjs distribute <version> <buildNumber> <whatsNew> [--wait <seconds>] [--ignore-upload <id>]`);
   process.exit(0);
 }
 
@@ -255,18 +267,18 @@ if (cmd === 'builds') {
   if (!version || !buildNumber || !whatsNew) {
     throw new Error('Usage: node scripts/testflight.mjs distribute <version> <buildNumber> <whatsNew> [--wait <seconds>]');
   }
-  const waitSeconds = parseWaitFlag(flags);
+  const { waitSeconds, ignoreUploadIds } = parseDistributeFlags(flags);
   const app = await findApp();
   const primaryLocale = app.attributes?.primaryLocale || 'en-US';
   const { build, upload } = waitSeconds > 0
-    ? await waitForBuild(app.id, version, buildNumber, waitSeconds)
+    ? await waitForBuild(app.id, version, buildNumber, waitSeconds, ignoreUploadIds)
     : {
       build: await findBuild(app.id, version, buildNumber),
       upload: null,
     };
 
   if (!build) {
-    const activeUpload = upload ?? await findBuildUpload(app.id, version, buildNumber);
+    const activeUpload = upload ?? await findBuildUpload(app.id, version, buildNumber, ignoreUploadIds);
     if (activeUpload) {
       const status = activeUpload.state === 'FAILED' ? 'UPLOAD_FAILED' : 'UPLOAD_PROCESSING';
       console.log(JSON.stringify({ status, version, buildNumber, upload: activeUpload }, null, 2));
