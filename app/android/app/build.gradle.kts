@@ -26,7 +26,7 @@ require(!relayBaseUrl.any { it == '"' || it == '\\' || it == '\n' || it == '\r' 
 
 android {
     namespace = "nl.niek.doorbellcompanion"
-    compileSdk = flutter.compileSdkVersion
+    compileSdk = 37
     ndkVersion = flutter.ndkVersion
 
     buildFeatures {
@@ -81,8 +81,8 @@ flutter {
 }
 
 dependencies {
-    implementation(platform("com.google.firebase:firebase-bom:35.1.0"))
+    implementation(platform("com.google.firebase:firebase-bom:35.2.0"))
     implementation("com.google.firebase:firebase-messaging")
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    implementation("io.github.webrtc-sdk:android:150.7871.01")
+    implementation("com.squareup.okhttp3:okhttp:5.5.1")
+    implementation("io.github.webrtc-sdk:android:150.7871.09")
 }

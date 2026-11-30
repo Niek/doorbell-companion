@@ -26,4 +26,4 @@ jobs:
         working-directory: worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_WORKER_DEPLOY_TOKEN }}
-        run: npx --yes wrangler@4.168.0 deploy --keep-vars --message "GitHub ${GITHUB_SHA}"
+        run: npx --yes wrangler@4.169.1 deploy --keep-vars --message "GitHub ${GITHUB_SHA}"

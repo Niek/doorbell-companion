@@ -35,11 +35,11 @@ jobs:
 
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
-          flutter-version: '3.47.0'
+          flutter-version: '3.50.1'
           cache: true
 
-      - name: Install the NDK used by Flutter
-        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358"'
+      - name: Install the Android SDK and NDK
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "ndk;28.2.13676358"'
 
       - name: Resolve dependencies
         run: flutter pub get
