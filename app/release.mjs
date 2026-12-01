@@ -32,6 +32,7 @@ const TEAM_ID = 'N577R5DT64';
 const FLUTTER = process.env.FLUTTER_BIN || 'flutter';
 const TF_DIR = process.env.TESTFLIGHT_CONFIG_DIR || path.join(os.homedir(), '.config/doorbell-companion/testflight');
 const WAIT_SECS = Number(process.env.TESTFLIGHT_WAIT_SECS ?? 600);
+const INTERNAL_GRACE_SECS = 180;
 const ASC_BASE = (process.env.ASC_API_BASE_URL || 'https://api.appstoreconnect.apple.com').replace(/\/+$/, '');
 const OK_EXTERNAL = new Set(['WAITING_FOR_BETA_REVIEW', 'IN_BETA_REVIEW', 'BETA_APPROVED', 'IN_BETA_TESTING']);
 
@@ -137,7 +138,76 @@ const trackHasCompleted = (tracksJson, track, build) =>
     (r) => r.status === 'completed' && (r.versionCodes || []).map(String).includes(build),
   ) ?? false;
 
-function releaseAndroid({ version, build }, opts) {
+// gplay has no command for a release's review state (releaseLifecycleState), so read gplay's
+// service-account credential from the macOS Keychain for one read-only API call. Never print it.
+async function playAccessToken() {
+  let sa;
+  try {
+    const raw = capture('security', ['find-generic-password', '-s', 'gplay', '-a', GPLAY_ACCOUNT, '-w']).trim();
+    // gplay stores it through go-keyring: plain JSON, "go-keyring-base64:<base64>" or "go-keyring-encoded:<hex>".
+    const prefix = (p) => raw.startsWith(p) ? raw.slice(p.length) : null;
+    const decoded = raw.startsWith('{') ? raw
+      : prefix('go-keyring-base64:') !== null ? Buffer.from(prefix('go-keyring-base64:'), 'base64').toString('utf8')
+      : prefix('go-keyring-encoded:') !== null ? Buffer.from(prefix('go-keyring-encoded:'), 'hex').toString('utf8')
+      : '';
+    sa = JSON.parse(decoded);
+  } catch {
+    return null;
+  }
+  if (!sa?.client_email || !sa?.private_key) return null;
+  const now = Math.floor(Date.now() / 1000);
+  const unsigned = [
+    { alg: 'RS256', typ: 'JWT' },
+    { iss: sa.client_email, scope: 'https://www.googleapis.com/auth/androidpublisher',
+      aud: 'https://oauth2.googleapis.com/token', iat: now, exp: now + 600 },
+  ].map((x) => Buffer.from(JSON.stringify(x)).toString('base64url')).join('.');
+  const assertion = `${unsigned}.${crypto.sign('RSA-SHA256', Buffer.from(unsigned), sa.private_key).toString('base64url')}`;
+  const res = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion }),
+  }).catch(() => null);
+  return res?.ok ? (await res.json()).access_token ?? null : null;
+}
+
+const PLAY_STATES = {
+  RELEASE_LIFECYCLE_STATE_PUBLISHED: 'available to testers',
+  RELEASE_LIFECYCLE_STATE_IN_REVIEW: 'in review (sent for review; nothing to do)',
+  RELEASE_LIFECYCLE_STATE_APPROVED_NOT_PUBLISHED: 'approved, not published: publish it in Play Console Publishing overview',
+  RELEASE_LIFECYCLE_STATE_NOT_SENT_FOR_REVIEW:
+    'not sent for review: unless Publishing overview says Play will send it after quick checks, click Send for review',
+  RELEASE_LIFECYCLE_STATE_NOT_APPROVED: 'not approved: check Play Console Inbox and Policy status',
+  RELEASE_LIFECYCLE_STATE_DRAFT: 'draft',
+};
+
+// Prints the review state of each release on the Internal and Open testing tracks.
+// With `build`, only that version code's release is shown per track. Returns false if it could not check.
+async function printPlayReleaseStates(build) {
+  const token = await playAccessToken();
+  if (!token) return false;
+  const label = { internal: 'Internal testing', beta: 'Open testing' };
+  console.log(build ? `Google Play review state for versionCode ${build}:` : 'Google Play review state:');
+  for (const track of ['internal', 'beta']) {
+    const res = await fetch(
+      `https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${PKG}/tracks/${track}/releases`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    ).catch(() => null);
+    if (!res?.ok) return false;
+    const releases = ((await res.json()).releases || []).map((r) => ({
+      name: r.releaseName,
+      codes: (r.activeArtifacts || []).map((a) => String(a.versionCode)),
+      state: r.releaseLifecycleState,
+    }));
+    const shown = build ? releases.filter((r) => r.codes.includes(build) || r.name === build) : releases;
+    if (shown.length === 0) console.log(`  ${label[track]}: versionCode ${build} not found`);
+    for (const r of shown) {
+      console.log(`  ${label[track]} ${r.name}: ${PLAY_STATES[r.state] ?? r.state ?? 'unknown'}`);
+    }
+  }
+  return true;
+}
+
+async function releaseAndroid({ version, build }, opts) {
   console.log(`\n=== Google Play: ${version} (${build}) ===`);
   const tracksBefore = JSON.parse(gplay(['tracks', 'list', '--output', 'json']));
   if (trackHasCompleted(tracksBefore, 'internal', build)) {
@@ -161,7 +231,9 @@ function releaseAndroid({ version, build }, opts) {
   for (const t of ['internal', 'beta']) {
     if (!trackHasCompleted(tracksAfter, t, build)) die(`Google Play ${t} track is missing completed versionCode ${build}`);
   }
-  console.log(`Note: Verify Open testing versionCode ${build} in Play Console Publishing overview (or releaseLifecycleState) and click Send for review if Play is waiting.`);
+  if (!(await printPlayReleaseStates(build))) {
+    console.log(`Note: Could not read the review state. Check Open testing versionCode ${build} in Play Console Publishing overview and click Send for review if Play is waiting.`);
+  }
 }
 
 // --- App Store Connect / TestFlight ---
@@ -320,16 +392,36 @@ export function createAscClient(cfg = loadAscConfig(), baseUrl = ASC_BASE) {
         })).data;
       reviewState = sub?.attributes?.betaReviewState ?? null;
     }
-    const finalDetail = (await req('GET', `/v1/builds/${b.id}/buildBetaDetail`)).data;
-    const inInternalGroup = groups.internal ? await groupHasBuild(groups.internal.id, b.id) : false;
-    const inPrivateBetaGroup = await groupHasBuild(groups.privateBeta.id, b.id);
-    const { autoNotifyEnabled, internalBuildState, externalBuildState } = finalDetail?.attributes || {};
-    const errors = [];
-    if (!inInternalGroup) errors.push('Build is not in the Internal beta group');
-    if (internalBuildState !== 'IN_BETA_TESTING') errors.push(`Expected internalBuildState=IN_BETA_TESTING, got ${internalBuildState}`);
-    if (!inPrivateBetaGroup) errors.push('Build is not in the Private Beta group');
-    if (autoNotifyEnabled !== true) errors.push(`Expected autoNotifyEnabled=true, got ${autoNotifyEnabled}`);
-    if (!OK_EXTERNAL.has(externalBuildState)) errors.push(`Unexpected externalBuildState=${externalBuildState}`);
+    const verify = async () => {
+      const finalDetail = (await req('GET', `/v1/builds/${b.id}/buildBetaDetail`)).data;
+      const inInternalGroup = groups.internal ? await groupHasBuild(groups.internal.id, b.id) : false;
+      const inPrivateBetaGroup = await groupHasBuild(groups.privateBeta.id, b.id);
+      const { autoNotifyEnabled, internalBuildState, externalBuildState } = finalDetail?.attributes || {};
+      const internalErrors = [];
+      if (!inInternalGroup) internalErrors.push('Build is not in the Internal beta group');
+      if (internalBuildState !== 'IN_BETA_TESTING') internalErrors.push(`Expected internalBuildState=IN_BETA_TESTING, got ${internalBuildState}`);
+      const otherErrors = [];
+      if (!inPrivateBetaGroup) otherErrors.push('Build is not in the Private Beta group');
+      if (autoNotifyEnabled !== true) otherErrors.push(`Expected autoNotifyEnabled=true, got ${autoNotifyEnabled}`);
+      if (!OK_EXTERNAL.has(externalBuildState)) otherErrors.push(`Unexpected externalBuildState=${externalBuildState}`);
+      return {
+        autoNotifyEnabled, internalBuildState, externalBuildState, inInternalGroup, inPrivateBetaGroup,
+        errors: [...internalErrors, ...otherErrors],
+        // Apple adds new builds to the Internal group itself (automatic distribution) shortly after
+        // processing; until then the build is READY_FOR_BETA_TESTING and not yet in the group.
+        waitingForInternal: internalErrors.length > 0 && otherErrors.length === 0 &&
+          ['READY_FOR_BETA_TESTING', 'IN_BETA_TESTING'].includes(internalBuildState),
+      };
+    };
+    // Give Apple's Internal assignment at least INTERNAL_GRACE_SECS even when processing used up the wait.
+    const internalDeadline = waitSecs > 0 ? Math.max(deadline, Date.now() + INTERNAL_GRACE_SECS * 1000) : 0;
+    let v = await verify();
+    while (v.waitingForInternal && Date.now() < internalDeadline) {
+      console.error(`Waiting for Apple to add ${version} (${buildNumber}) to Internal: ${v.internalBuildState}…`);
+      await sleep(20_000);
+      v = await verify();
+    }
+    const { autoNotifyEnabled, internalBuildState, externalBuildState, inInternalGroup, inPrivateBetaGroup, errors } = v;
     return {
       ok: errors.length === 0,
       exitCode: errors.length === 0 ? 0 : 1,
@@ -431,6 +523,7 @@ async function main() {
       run('gplay', ['auth', 'status', '--account', GPLAY_ACCOUNT]);
       run('gplay', ['tracks', 'list', '--account', GPLAY_ACCOUNT, '--package', PKG,
         '--output', 'table', '--columns', 'track,release,status,versionCodes']);
+      if (!(await printPlayReleaseStates())) console.log('Note: Could not read Google Play review states.');
     }
     if (opts.ios) {
       console.log('\n=== App Store Connect / TestFlight ===');
@@ -459,7 +552,7 @@ async function main() {
     console.log('\n=== Resolving Flutter dependencies ===');
     run(FLUTTER, ['pub', 'get'], { cwd: APP });
   }
-  if (opts.android) releaseAndroid(target, opts);
+  if (opts.android) await releaseAndroid(target, opts);
   if (opts.ios) await releaseIos(target, opts);
 }
 
