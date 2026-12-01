@@ -147,6 +147,9 @@ class DoorbellCompanionController extends ChangeNotifier {
         } else {
           notifyListeners();
         }
+      case 'onOAuthCancelled':
+        oauthProgress = null;
+        notifyListeners();
       case 'onOAuthError':
         oauthProgress = null;
         oauthError = (call.arguments as String?) ?? 'Connection failed';
@@ -181,7 +184,7 @@ class DoorbellCompanionController extends ChangeNotifier {
     url = url.trim();
     if (url.isEmpty) return;
     oauthError = null;
-    oauthProgress = 'Continue in browser…';
+    oauthProgress = 'Signing in to Home Assistant…';
     notifyListeners();
     try {
       await _channel.invokeMethod('startOAuth', {'url': url});
@@ -614,7 +617,7 @@ class _OnboardingBody extends StatelessWidget {
                 ? null
                 : () => controller.startOAuth(value.text),
             icon: const Icon(Icons.login),
-            label: const Text('Sign in with browser'),
+            label: const Text('Sign in'),
           ),
         ),
       ],

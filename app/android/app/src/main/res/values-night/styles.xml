@@ -15,4 +15,6 @@
     <style name="NormalTheme" parent="@android:style/Theme.Black.NoTitleBar">
         <item name="android:windowBackground">?android:colorBackground</item>
     </style>
+    <!-- In-app Home Assistant sign-in (dark mode). The activity adds its own toolbar with a cancel button. -->
+    <style name="SignInTheme" parent="@android:style/Theme.DeviceDefault.NoActionBar" />
 </resources>

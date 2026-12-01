@@ -28,7 +28,6 @@ class MainActivity : FlutterActivity() {
     private var discovery: HomeAssistantDiscovery? = null
     private var passiveLanProbe: HomeAssistantDiscovery? = null
     private val discoveredInternalUrls = mutableMapOf<String, String>()
-    private var pendingCallbackUri: Uri? = null
     private var pushReady = false
     private var pushError: String? = null
     private val random = SecureRandom()
@@ -42,17 +41,19 @@ class MainActivity : FlutterActivity() {
             pushReady = false
             pushError = "Run Disconnect again to finish signing out of Home Assistant"
         }
-        val data = intent.data
-        if (channel != null) {
-            handleOAuthCallback(data)
-        } else {
-            pendingCallbackUri = data
-        }
     }
 
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        handleOAuthCallback(intent.data)
+    @Deprecated("FlutterActivity is a plain Activity, so sign-in uses the platform result API")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQUEST_SIGN_IN) return
+        if (resultCode == RESULT_OK) {
+            handleOAuthCallback(data?.data)
+        } else {
+            cancelPendingOAuth()
+            startMdnsDiscovery()
+            channel?.invokeMethod("onOAuthCancelled", null)
+        }
     }
 
     private val syncAutomationRunnable = Runnable { syncPush(refreshTriggers = false) }
@@ -128,7 +129,7 @@ class MainActivity : FlutterActivity() {
                     if (rawUrl.isEmpty()) {
                         result.error("INVALID_URL", "Enter a Home Assistant URL", null)
                     } else {
-                        startBrowserOAuth(HomeAssistantAuth.normalizeBaseUrl(rawUrl))
+                        startSignIn(HomeAssistantAuth.normalizeBaseUrl(rawUrl))
                         result.success(null)
                     }
                 }
@@ -294,11 +295,6 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
-
-        pendingCallbackUri?.let { uri ->
-            pendingCallbackUri = null
-            handleOAuthCallback(uri)
-        }
     }
 
     override fun onResume() {
@@ -416,7 +412,7 @@ class MainActivity : FlutterActivity() {
         }, 4_000L)
     }
 
-    private fun startBrowserOAuth(baseUrl: String) {
+    private fun startSignIn(baseUrl: String) {
         discovery?.stop()
         discovery = null
         cancelPendingOAuth()
@@ -433,30 +429,36 @@ class MainActivity : FlutterActivity() {
         val url = Uri.parse("$baseUrl/auth/authorize").buildUpon()
             .appendQueryParameter("response_type", "code")
             .appendQueryParameter("client_id", HomeAssistantAuth.ANDROID_CLIENT_ID)
-            .appendQueryParameter("redirect_uri", "doorbell-companion://auth-callback")
+            .appendQueryParameter("redirect_uri", "${SignInActivity.REDIRECT_SCHEME}://auth-callback")
             .appendQueryParameter("state", state)
             .appendQueryParameter("code_challenge", base64Url.encodeToString(challenge))
             .appendQueryParameter("code_challenge_method", "S256")
             .build()
             .toString()
-        if (!openCustomTab(url)) {
-            cancelPendingOAuth()
-            channel?.invokeMethod("onOAuthError", "No browser app found to sign in")
-        }
+        @Suppress("DEPRECATION")
+        startActivityForResult(
+            Intent(this, SignInActivity::class.java).putExtra(SignInActivity.EXTRA_URL, url),
+            REQUEST_SIGN_IN,
+        )
     }
 
     private fun oauthNonce(): String = base64Url.encodeToString(ByteArray(32).also(random::nextBytes))
 
     private fun handleOAuthCallback(uri: Uri?) {
-        if (uri == null || uri.scheme != "doorbell-companion" ||
-            uri.encodedAuthority != "auth-callback" || !uri.encodedPath.isNullOrEmpty()
-        ) return
-        if (System.currentTimeMillis() >= hostedOAuth.getLong("expires", 0)) return
-        val state = hostedOAuth.getString("state", null) ?: return
-        if (uri.getQueryParameter("state") != state) return
-        val url = hostedOAuth.getString("url", null) ?: return
-        val verifier = hostedOAuth.getString("verifier", null) ?: return
-        completeOAuthCode(uri.getQueryParameter("code"), url, verifier)
+        val url = hostedOAuth.getString("url", null)
+        val verifier = hostedOAuth.getString("verifier", null)
+        val valid = uri != null && uri.scheme == SignInActivity.REDIRECT_SCHEME &&
+            uri.encodedAuthority == "auth-callback" && uri.encodedPath.isNullOrEmpty() &&
+            System.currentTimeMillis() < hostedOAuth.getLong("expires", 0) &&
+            uri.getQueryParameter("state") == hostedOAuth.getString("state", null) &&
+            url != null && verifier != null
+        if (!valid) {
+            cancelPendingOAuth()
+            startMdnsDiscovery()
+            channel?.invokeMethod("onOAuthError", "Sign-in expired. Please try again.")
+            return
+        }
+        completeOAuthCode(uri!!.getQueryParameter("code"), url!!, verifier!!)
     }
 
     private fun completeOAuthCode(code: String?, baseUrl: String, verifier: String) {
@@ -557,5 +559,9 @@ class MainActivity : FlutterActivity() {
         passiveLanProbe?.stop()
         syncExecutor.shutdownNow()
         super.onDestroy()
+    }
+
+    companion object {
+        private const val REQUEST_SIGN_IN = 1001
     }
 }
