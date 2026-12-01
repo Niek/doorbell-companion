@@ -138,38 +138,6 @@ const trackHasCompleted = (tracksJson, track, build) =>
     (r) => r.status === 'completed' && (r.versionCodes || []).map(String).includes(build),
   ) ?? false;
 
-// gplay has no command for a release's review state (releaseLifecycleState), so read gplay's
-// service-account credential from the macOS Keychain for one read-only API call. Never print it.
-async function playAccessToken() {
-  let sa;
-  try {
-    const raw = capture('security', ['find-generic-password', '-s', 'gplay', '-a', GPLAY_ACCOUNT, '-w']).trim();
-    // gplay stores it through go-keyring: plain JSON, "go-keyring-base64:<base64>" or "go-keyring-encoded:<hex>".
-    const prefix = (p) => raw.startsWith(p) ? raw.slice(p.length) : null;
-    const decoded = raw.startsWith('{') ? raw
-      : prefix('go-keyring-base64:') !== null ? Buffer.from(prefix('go-keyring-base64:'), 'base64').toString('utf8')
-      : prefix('go-keyring-encoded:') !== null ? Buffer.from(prefix('go-keyring-encoded:'), 'hex').toString('utf8')
-      : '';
-    sa = JSON.parse(decoded);
-  } catch {
-    return null;
-  }
-  if (!sa?.client_email || !sa?.private_key) return null;
-  const now = Math.floor(Date.now() / 1000);
-  const unsigned = [
-    { alg: 'RS256', typ: 'JWT' },
-    { iss: sa.client_email, scope: 'https://www.googleapis.com/auth/androidpublisher',
-      aud: 'https://oauth2.googleapis.com/token', iat: now, exp: now + 600 },
-  ].map((x) => Buffer.from(JSON.stringify(x)).toString('base64url')).join('.');
-  const assertion = `${unsigned}.${crypto.sign('RSA-SHA256', Buffer.from(unsigned), sa.private_key).toString('base64url')}`;
-  const res = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion }),
-  }).catch(() => null);
-  return res?.ok ? (await res.json()).access_token ?? null : null;
-}
-
 const PLAY_STATES = {
   RELEASE_LIFECYCLE_STATE_PUBLISHED: 'available to testers',
   RELEASE_LIFECYCLE_STATE_IN_REVIEW: 'in review (sent for review; nothing to do)',
@@ -182,32 +150,32 @@ const PLAY_STATES = {
 
 // Prints the review state of each release on the Internal and Open testing tracks.
 // With `build`, only that version code's release is shown per track. Returns false if it could not check.
-async function printPlayReleaseStates(build) {
-  const token = await playAccessToken();
-  if (!token) return false;
+function printPlayReleaseStates(build) {
   const label = { internal: 'Internal testing', beta: 'Open testing' };
-  console.log(build ? `Google Play review state for versionCode ${build}:` : 'Google Play review state:');
-  for (const track of ['internal', 'beta']) {
-    const res = await fetch(
-      `https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${PKG}/tracks/${track}/releases`,
-      { headers: { Authorization: `Bearer ${token}` } },
-    ).catch(() => null);
-    if (!res?.ok) return false;
-    const releases = ((await res.json()).releases || []).map((r) => ({
-      name: r.releaseName,
-      codes: (r.activeArtifacts || []).map((a) => String(a.versionCode)),
-      state: r.releaseLifecycleState,
+  let tracks;
+  try {
+    tracks = ['internal', 'beta'].map((track) => ({
+      track,
+      releases: JSON.parse(gplay(['releases', 'lifecycle', 'list', '--track', track, '--output', 'json'])).releases || [],
     }));
-    const shown = build ? releases.filter((r) => r.codes.includes(build) || r.name === build) : releases;
+  } catch {
+    return false;
+  }
+  console.log(build ? `Google Play review state for versionCode ${build}:` : 'Google Play review state:');
+  for (const { track, releases } of tracks) {
+    const shown = build
+      ? releases.filter((r) => r.releaseName === build || (r.activeArtifacts || []).some((a) => String(a.versionCode) === build))
+      : releases;
     if (shown.length === 0) console.log(`  ${label[track]}: versionCode ${build} not found`);
     for (const r of shown) {
-      console.log(`  ${label[track]} ${r.name}: ${PLAY_STATES[r.state] ?? r.state ?? 'unknown'}`);
+      const state = r.releaseLifecycleState;
+      console.log(`  ${label[track]} ${r.releaseName}: ${PLAY_STATES[state] ?? state ?? 'unknown'}`);
     }
   }
   return true;
 }
 
-async function releaseAndroid({ version, build }, opts) {
+function releaseAndroid({ version, build }, opts) {
   console.log(`\n=== Google Play: ${version} (${build}) ===`);
   const tracksBefore = JSON.parse(gplay(['tracks', 'list', '--output', 'json']));
   if (trackHasCompleted(tracksBefore, 'internal', build)) {
@@ -231,7 +199,7 @@ async function releaseAndroid({ version, build }, opts) {
   for (const t of ['internal', 'beta']) {
     if (!trackHasCompleted(tracksAfter, t, build)) die(`Google Play ${t} track is missing completed versionCode ${build}`);
   }
-  if (!(await printPlayReleaseStates(build))) {
+  if (!printPlayReleaseStates(build)) {
     console.log(`Note: Could not read the review state. Check Open testing versionCode ${build} in Play Console Publishing overview and click Send for review if Play is waiting.`);
   }
 }
@@ -523,7 +491,7 @@ async function main() {
       run('gplay', ['auth', 'status', '--account', GPLAY_ACCOUNT]);
       run('gplay', ['tracks', 'list', '--account', GPLAY_ACCOUNT, '--package', PKG,
         '--output', 'table', '--columns', 'track,release,status,versionCodes']);
-      if (!(await printPlayReleaseStates())) console.log('Note: Could not read Google Play review states.');
+      if (!printPlayReleaseStates()) console.log('Note: Could not read Google Play review states.');
     }
     if (opts.ios) {
       console.log('\n=== App Store Connect / TestFlight ===');
@@ -552,7 +520,7 @@ async function main() {
     console.log('\n=== Resolving Flutter dependencies ===');
     run(FLUTTER, ['pub', 'get'], { cwd: APP });
   }
-  if (opts.android) await releaseAndroid(target, opts);
+  if (opts.android) releaseAndroid(target, opts);
   if (opts.ios) await releaseIos(target, opts);
 }
 
