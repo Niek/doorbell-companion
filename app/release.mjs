@@ -3,12 +3,14 @@
 //
 // Usage:
 //   app/release.mjs --check [--android|--ios]
+//   app/release.mjs --review-state
 //   app/release.mjs [options] "<release notes>"
 //
 // Options:
 //   --android           Publish Android only (Internal + Open testing)
 //   --ios               Publish iOS only (TestFlight Internal + Private Beta)
 //   --check             Check prerequisites and list current store versions
+//   --review-state      Print the Google Play Open testing review state (uses Play's small release-listing quota)
 //   --skip-build        Reuse existing built artifacts (app-release.aab / DoorbellCompanion.xcarchive)
 //   --no-wait           Upload iOS build without waiting for processing/distribution
 //   --retry-ios-upload  Re-archive and re-upload iOS after a failed App Store Connect upload
@@ -132,11 +134,24 @@ export function validateIosArchive(archivePath, expected) {
 
 // --- Google Play ---
 
-const gplay = (args) => capture('gplay', [...args, '--account', GPLAY_ACCOUNT, '--package', PKG]);
+const gplayArgs = (args) => [...args, '--account', GPLAY_ACCOUNT, '--package', PKG];
+const gplay = (args) => capture('gplay', gplayArgs(args));
+const runGplay = (args) => run('gplay', gplayArgs(args));
+const listTracks = () => JSON.parse(gplay(['tracks', 'list', '--output', 'json']));
 const trackHasCompleted = (tracksJson, track, build) =>
   (tracksJson.tracks || []).find((t) => t.track === track)?.releases?.some(
     (r) => r.status === 'completed' && (r.versionCodes || []).map(String).includes(build),
   ) ?? false;
+
+function printTracks(tracksJson) {
+  const rows = [['TRACK', 'RELEASE', 'STATUS', 'VERSION_CODES']];
+  for (const t of tracksJson.tracks || []) {
+    const releases = t.releases?.length ? t.releases : [{}];
+    for (const r of releases) rows.push([t.track, r.name ?? '', r.status ?? '', (r.versionCodes || []).join(',')]);
+  }
+  const widths = rows[0].map((_, i) => Math.max(...rows.map((row) => row[i].length)));
+  for (const row of rows) console.log(row.map((cell, i) => cell.padEnd(widths[i])).join('  ').trimEnd());
+}
 
 const PLAY_STATES = {
   RELEASE_LIFECYCLE_STATE_PUBLISHED: 'available to testers',
@@ -148,59 +163,57 @@ const PLAY_STATES = {
   RELEASE_LIFECYCLE_STATE_DRAFT: 'draft',
 };
 
-// Prints the review state of each release on the Internal and Open testing tracks.
-// With `build`, only that version code's release is shown per track. Returns false if it could not check.
-function printPlayReleaseStates(build) {
-  const label = { internal: 'Internal testing', beta: 'Open testing' };
-  let tracks;
+// Prints the review state of Open testing releases; Internal testing releases are never reviewed.
+// Play's release-listing quota is small (a --check right before a release used it up), so only the
+// release itself and --review-state call this, once each. With `build`, only that version code's
+// release is shown. Prints the reason and returns false if it could not check.
+function printOpenTestingState(build) {
+  let releases;
   try {
-    tracks = ['internal', 'beta'].map((track) => ({
-      track,
-      releases: JSON.parse(gplay(['releases', 'lifecycle', 'list', '--track', track, '--output', 'json'])).releases || [],
-    }));
-  } catch {
+    releases = JSON.parse(gplay(['releases', 'lifecycle', 'list', '--track', 'beta', '--output', 'json'])).releases || [];
+  } catch (err) {
+    const reason = String(err.stderr || err.message).match(/^gplay: (.+)$/m)?.[1] ?? String(err.message).split('\n')[0];
+    console.log(`Could not read the Open testing review state: ${reason}`);
+    if (/quota exceeded/i.test(reason)) {
+      console.log('Play limits how often releases can be listed. Run app/release.mjs --review-state again later.');
+    }
     return false;
   }
-  console.log(build ? `Google Play review state for versionCode ${build}:` : 'Google Play review state:');
-  for (const { track, releases } of tracks) {
-    const shown = build
-      ? releases.filter((r) => r.releaseName === build || (r.activeArtifacts || []).some((a) => String(a.versionCode) === build))
-      : releases;
-    if (shown.length === 0) console.log(`  ${label[track]}: ${build ? `versionCode ${build} not found` : 'no releases'}`);
-    for (const r of shown) {
-      const state = r.releaseLifecycleState;
-      console.log(`  ${label[track]} ${r.releaseName}: ${PLAY_STATES[state] ?? state ?? 'unknown'}`);
-    }
+  const shown = build
+    ? releases.filter((r) => r.releaseName === build || (r.activeArtifacts || []).some((a) => String(a.versionCode) === build))
+    : releases;
+  console.log(build ? `Open testing review state for versionCode ${build}:` : 'Open testing review state:');
+  if (shown.length === 0) console.log(`  ${build ? `versionCode ${build} not found` : 'no releases'}`);
+  for (const r of shown) {
+    const state = r.releaseLifecycleState;
+    console.log(`  ${r.releaseName}: ${PLAY_STATES[state] ?? state ?? 'unknown'}`);
   }
   return true;
 }
 
 function releaseAndroid({ version, build }, opts) {
   console.log(`\n=== Google Play: ${version} (${build}) ===`);
-  const tracksBefore = JSON.parse(gplay(['tracks', 'list', '--output', 'json']));
+  const tracksBefore = listTracks();
   if (trackHasCompleted(tracksBefore, 'internal', build)) {
     console.log(`Internal testing already has versionCode ${build} (completed); skipping build/upload.`);
   } else {
     if (!opts.skipBuild) run(FLUTTER, ['build', 'appbundle', '--release', '--no-pub'], { cwd: APP });
     const aab = path.join(APP, 'build/app/outputs/bundle/release/app-release.aab');
     validateAndroidAab(aab, { version, build });
-    run('gplay', ['releases', 'upload', aab, '--account', GPLAY_ACCOUNT, '--package', PKG,
-      '--track', 'internal', '--complete', '--release-notes', opts.notes]);
+    runGplay(['releases', 'upload', aab, '--track', 'internal', '--complete', '--release-notes', opts.notes]);
   }
   if (trackHasCompleted(tracksBefore, 'beta', build)) {
     console.log(`Open testing (beta) already has versionCode ${build} (completed); skipping promote.`);
   } else {
-    run('gplay', ['releases', 'promote', '--account', GPLAY_ACCOUNT, '--package', PKG,
-      '--from', 'internal', '--to', 'beta', '--version-code', build, '--complete']);
+    runGplay(['releases', 'promote', '--from', 'internal', '--to', 'beta', '--version-code', build, '--complete']);
   }
-  const tracksAfter = JSON.parse(gplay(['tracks', 'list', '--output', 'json']));
-  run('gplay', ['tracks', 'list', '--account', GPLAY_ACCOUNT, '--package', PKG,
-    '--output', 'table', '--columns', 'track,release,status,versionCodes']);
+  const tracksAfter = listTracks();
+  printTracks(tracksAfter);
   for (const t of ['internal', 'beta']) {
     if (!trackHasCompleted(tracksAfter, t, build)) die(`Google Play ${t} track is missing completed versionCode ${build}`);
   }
-  if (!printPlayReleaseStates(build)) {
-    console.log(`Note: Could not read the review state. Check Open testing versionCode ${build} in Play Console Publishing overview and click Send for review if Play is waiting.`);
+  if (!printOpenTestingState(build)) {
+    console.log(`Check Open testing versionCode ${build} in Play Console Publishing overview, and click Send for review if Play is waiting.`);
   }
 }
 
@@ -463,15 +476,18 @@ async function releaseIos({ version, build }, opts) {
 // --- CLI ---
 
 async function main() {
-  const opts = { android: true, ios: true, check: false, skipBuild: false, noWait: false, retryIosUpload: false, allowDirty: false, notes: '' };
+  const opts = { android: true, ios: true, check: false, reviewState: false, skipBuild: false, noWait: false, retryIosUpload: false, allowDirty: false, notes: '' };
   for (const arg of process.argv.slice(2)) {
     if (arg === '-h' || arg === '--help') {
-      console.log(fs.readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 18).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
+      const lines = fs.readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1);
+      const header = lines.slice(0, lines.findIndex((l) => !l.startsWith('//')));
+      console.log(header.map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
       return;
     }
     if (arg === '--android') { opts.android = true; opts.ios = false; }
     else if (arg === '--ios') { opts.android = false; opts.ios = true; }
     else if (arg === '--check') opts.check = true;
+    else if (arg === '--review-state') opts.reviewState = true;
     else if (arg === '--skip-build') opts.skipBuild = true;
     else if (arg === '--no-wait') opts.noWait = true;
     else if (arg === '--retry-ios-upload') opts.retryIosUpload = true;
@@ -484,14 +500,17 @@ async function main() {
   const target = parsePubspec();
   console.log(`Target release from app/pubspec.yaml: ${target.version} (${target.build})`);
 
+  if (opts.reviewState) {
+    if (!printOpenTestingState()) process.exit(1);
+    return;
+  }
+
   if (opts.check) {
     checkFlutter();
     if (opts.android) {
       console.log('\n=== Google Play ===');
       run('gplay', ['auth', 'status', '--account', GPLAY_ACCOUNT]);
-      run('gplay', ['tracks', 'list', '--account', GPLAY_ACCOUNT, '--package', PKG,
-        '--output', 'table', '--columns', 'track,release,status,versionCodes']);
-      if (!printPlayReleaseStates()) console.log('Note: Could not read Google Play review states.');
+      printTracks(listTracks());
     }
     if (opts.ios) {
       console.log('\n=== App Store Connect / TestFlight ===');
