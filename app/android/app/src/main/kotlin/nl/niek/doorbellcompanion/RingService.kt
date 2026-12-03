@@ -111,7 +111,8 @@ object RingNotification {
             enableVibration(true)
         }
         val loopChannel = NotificationChannel(LOOP_CHANNEL, "Doorbell calls", NotificationManager.IMPORTANCE_HIGH).apply {
-            description = "Incoming call screen. Choose the sound under Doorbell ringtone."
+            description = "Incoming call screen. Choose the sound under Doorbell ringtone. " +
+                "Turn on Override Do Not Disturb to ring during Do Not Disturb."
             setSound(null, null)
             enableVibration(true)
         }
@@ -408,6 +409,18 @@ object RingNotification {
         }
     }
 
+    /**
+     * True when Do Not Disturb is in priority mode and the user turned on Override Do Not Disturb
+     * for Doorbell calls (directly, or by allowing the app under Do Not Disturb → Apps). Android
+     * then shows the call screen. Total silence and alarms-only modes are always respected.
+     */
+    fun ringsThroughDnd(context: Context): Boolean {
+        val nm = context.getSystemService(NotificationManager::class.java)
+        if (nm.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_PRIORITY) return false
+        createChannel(context)
+        return nm.getNotificationChannel(LOOP_CHANNEL)?.canBypassDnd() == true
+    }
+
     /** Opens the system settings for the Doorbell ringtone channel, where its sound is chosen. */
     fun ringtoneSettingsIntent(context: Context): Intent {
         createChannel(context)
@@ -517,18 +530,30 @@ class RingtoneService : Service() {
         }
         startForeground(RingNotification.ID, notification)
 
-        val ringerMode = getSystemService(AudioManager::class.java).ringerMode
+        val audio = getSystemService(AudioManager::class.java)
+        // In priority Do Not Disturb, apps are told the ringer is silent and ringtone audio is muted.
+        // If the user let Doorbell calls override Do Not Disturb, follow the ringer mode they set
+        // (Settings.Global.MODE_RINGER keeps it) and ring as an alarm, which priority mode lets through.
+        val throughDnd = RingNotification.ringsThroughDnd(this)
+        val ringerMode = if (throughDnd) {
+            Settings.Global.getInt(contentResolver, Settings.Global.MODE_RINGER, audio.ringerMode)
+        } else {
+            audio.ringerMode
+        }
+        val usage = if (throughDnd) AudioAttributes.USAGE_ALARM else AudioAttributes.USAGE_NOTIFICATION_RINGTONE
+        if (throughDnd) Log.i("DoorbellCompanion", "Ringing through Do Not Disturb (ringer mode $ringerMode)")
         if (player == null && ringerMode == AudioManager.RINGER_MODE_NORMAL) {
-            RingNotification.ringtoneUri(this)?.let(::playRingtone)
+            RingNotification.ringtoneUri(this)?.let { playRingtone(it, usage) }
         }
         if (!vibrating && ringerMode != AudioManager.RINGER_MODE_SILENT) {
             val vib = vibrator()
             val effect = VibrationEffect.createWaveform(longArrayOf(0, 700, 800), 0)
             if (Build.VERSION.SDK_INT >= 33) {
-                vib.vibrate(effect, VibrationAttributes.createForUsage(VibrationAttributes.USAGE_RINGTONE))
+                val vibrationUsage = if (throughDnd) VibrationAttributes.USAGE_ALARM else VibrationAttributes.USAGE_RINGTONE
+                vib.vibrate(effect, VibrationAttributes.createForUsage(vibrationUsage))
             } else {
                 @Suppress("DEPRECATION")
-                vib.vibrate(effect, AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE).build())
+                vib.vibrate(effect, AudioAttributes.Builder().setUsage(usage).build())
             }
             vibrating = true
         }
@@ -536,16 +561,16 @@ class RingtoneService : Service() {
     }
 
     /** Loops [uri], falling back to the phone's ringtone if the chosen sound cannot be played. */
-    private fun playRingtone(uri: Uri) {
+    private fun playRingtone(uri: Uri, usage: Int) {
         val defaultUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-        val fallback = { if (uri != defaultUri && defaultUri != null && ringingStartId != null) playRingtone(defaultUri) }
+        val fallback = {
+            if (uri != defaultUri && defaultUri != null && ringingStartId != null) playRingtone(defaultUri, usage)
+        }
         val mp = MediaPlayer()
         try {
             player = mp
             mp.apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE).build()
-                )
+                setAudioAttributes(AudioAttributes.Builder().setUsage(usage).build())
                 setDataSource(this@RingtoneService, uri)
                 isLooping = true
                 setOnPreparedListener { prepared ->

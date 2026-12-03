@@ -83,6 +83,7 @@ Doorbell Companion pairs a camera with a button on the same Home Assistant devic
 3. Allow **Notifications** (and **Full-screen calls** on Android). Allow **Microphone** access for talkback.
 4. Under a doorbell, tap **View** to check the camera, then tap **Test ring** and lock your phone during the 3-second countdown to test an incoming call.
 5. Optional on Android: to change the ringtone, go to **Settings → Ringing → Ringtone** and change **Sound**. Choose **Silent** or **None** to only vibrate.
+6. Optional on Android: to ring during Do Not Disturb, open the app's notification settings, then **Doorbell calls**, and turn on **Override Do Not Disturb**. Doorbell calls then ring at alarm volume while Do Not Disturb is on. They still respect **Total silence** and **Alarms only**.
 
 > [!TIP]
 > **UniFi Protect:** Enable the medium-resolution camera entity for faster video startup on cellular, then tap refresh in the app's **Settings** to rescan doorbells and update the shared automation.
