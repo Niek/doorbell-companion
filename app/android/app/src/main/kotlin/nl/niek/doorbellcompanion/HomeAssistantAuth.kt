@@ -583,16 +583,16 @@ object HomeAssistantAuth {
         var token = getAccessToken(context) ?: error("Could not authenticate with Home Assistant")
         val endpoint = firstReachableEndpoint(candidates, token) ?: candidates.first()
 
-        var results = runWarmupSession(endpoint, token)
-        if (results == null) {
+        var warmup = runWarmupSession(endpoint, token)
+        if (warmup == null) {
             // The cached access token was rejected. Refresh it and retry once.
             token = getAccessToken(context, forceRefresh = true) ?: error("Authentication rejected by Home Assistant")
             val retryEndpoint = firstReachableEndpoint(candidates, token) ?: endpoint
-            results = runWarmupSession(retryEndpoint, token)
+            warmup = runWarmupSession(retryEndpoint, token)
                 ?: error("Authentication rejected by Home Assistant")
         }
 
-        val (doorbells, msgMap) = results
+        val doorbells = warmup.doorbells
         val arr = JSONArray()
         for (db in doorbells) {
             arr.put(
@@ -607,7 +607,7 @@ object HomeAssistantAuth {
         val editor = p.edit().putString("ha_doorbells", arr.toString())
         val baseUrl = getBaseUrl(context)?.trimEnd('/')
 
-        val configResult = msgMap[4]?.optJSONObject("result")
+        val configResult = warmup.config
         configResult?.optString("internal_url")
             ?.takeIf { it.isNotBlank() && it != "null" }
             ?.let(::normalizeBaseUrl)
@@ -626,38 +626,62 @@ object HomeAssistantAuth {
             ?.let(::normalizeBaseUrl)
             ?.let { editor.putString("ha_external_url", it) }
 
-        msgMap[900]?.optJSONObject("result")?.optJSONObject("configuration")?.optJSONArray("iceServers")?.let {
+        doorbells.firstNotNullOfOrNull { db ->
+            warmup.clientConfigResults[db.cameraEntityId]
+                ?.takeIf { it.optBoolean("success", false) }
+                ?.optJSONObject("result")
+                ?.optJSONObject("configuration")
+                ?.optJSONArray("iceServers")
+        }?.let {
             editor.putString("ha_ice_servers", it.toString())
             editor.putLong("ha_ice_servers_time", System.currentTimeMillis())
         }
         val twoWayCameras = mutableSetOf<String>()
-        doorbells.forEachIndexed { idx, db ->
-            if (msgMap[1000 + idx]?.optJSONObject("result")?.optBoolean("two_way_audio", false) == true) {
-                twoWayCameras.add(db.cameraEntityId)
+        for (db in doorbells) {
+            val capMsg = warmup.capabilityResults[db.cameraEntityId]
+            val supportsTwoWay = if (capMsg?.optBoolean("success", false) == true) {
+                capMsg.optJSONObject("result")?.optBoolean("two_way_audio", false) == true
+            } else {
+                // Keep the previous capability if this camera's reply did not arrive before warmup finished.
+                supportsTwoWayAudio(context, db.cameraEntityId)
             }
+            if (supportsTwoWay) twoWayCameras.add(db.cameraEntityId)
         }
         editor.putStringSet("ha_two_way_cameras", twoWayCameras)
         val dataChannels = JSONObject()
-        doorbells.forEachIndexed { idx, db ->
+        for (db in doorbells) {
             // Keep the previous label if this camera's config did not arrive before the warmup finished.
-            val label = msgMap[2000 + idx]?.let { it.optJSONObject("result")?.optString("dataChannel") }
-                ?: dataChannel(context, db.cameraEntityId)
-            label?.takeIf { it.isNotBlank() }?.let { dataChannels.put(db.cameraEntityId, it) }
+            val configMsg = warmup.clientConfigResults[db.cameraEntityId]
+            val label = if (configMsg?.optBoolean("success", false) == true) {
+                configMsg.optJSONObject("result")?.optString("dataChannel")
+            } else {
+                dataChannel(context, db.cameraEntityId)
+            }
+            label?.takeIf { it.isNotBlank() && it != "null" }?.let { dataChannels.put(db.cameraEntityId, it) }
         }
         editor.putString("ha_data_channels", dataChannels.toString())
         editor.apply()
         return doorbells
     }
 
+    private data class WarmupResult(
+        val doorbells: List<DoorbellInfo>,
+        val config: JSONObject?,
+        val capabilityResults: Map<String, JSONObject>,
+        val clientConfigResults: Map<String, JSONObject>,
+    )
+
     /** Returns null specifically on auth_invalid so caller can force-refresh and retry once. */
     private fun runWarmupSession(
         baseUrl: String,
         token: String,
-    ): Pair<List<DoorbellInfo>, Map<Int, JSONObject>>? {
+    ): WarmupResult? {
         val results = ConcurrentHashMap<Int, JSONObject>()
         val phase1Ids = listOf(1, 2, 3, 4)
         val phase2Started = AtomicBoolean(false)
         val expectedPhase2Ids = ConcurrentHashMap.newKeySet<Int>()
+        val capIds = ConcurrentHashMap<String, Int>()
+        val configIds = ConcurrentHashMap<String, Int>()
         val doorbellsRef = AtomicReference<List<DoorbellInfo>>(emptyList())
         val authRejected = AtomicBoolean(false)
         val errorRef = AtomicReference<String?>(null)
@@ -693,7 +717,8 @@ object HomeAssistantAuth {
                                 val doorbells = parseDoorbells(devices, entities, states, version)
                                 doorbellsRef.set(doorbells)
 
-                                var nextId = 10
+                                // Home Assistant requires strictly increasing message IDs on a WebSocket connection.
+                                var nextId = phase1Ids.last() + 1
                                 for (db in doorbells) {
                                     // Keep preload_stream=false so Protect flushes an immediate IDR keyframe on play
                                     webSocket.send(
@@ -705,23 +730,17 @@ object HomeAssistantAuth {
                                             .toString()
                                     )
                                 }
-                                val primary = doorbells.firstOrNull()?.cameraEntityId
-                                if (primary != null) {
-                                    expectedPhase2Ids.add(900)
-                                    webSocket.send(
-                                        JSONObject().put("id", 900).put("type", "camera/webrtc/get_client_config")
-                                            .put("entity_id", primary).toString()
-                                    )
-                                }
-                                doorbells.forEachIndexed { idx, db ->
-                                    val capId = 1000 + idx
+                                for (db in doorbells) {
+                                    val capId = nextId++
+                                    capIds[db.cameraEntityId] = capId
                                     expectedPhase2Ids.add(capId)
                                     webSocket.send(
                                         JSONObject().put("id", capId).put("type", "camera/capabilities")
                                             .put("entity_id", db.cameraEntityId).toString()
                                     )
                                     // Some cameras, such as Nest WebRTC models, need a data channel in the offer.
-                                    val configId = 2000 + idx
+                                    val configId = nextId++
+                                    configIds[db.cameraEntityId] = configId
                                     expectedPhase2Ids.add(configId)
                                     webSocket.send(
                                         JSONObject().put("id", configId).put("type", "camera/webrtc/get_client_config")
@@ -753,7 +772,12 @@ object HomeAssistantAuth {
         if (authRejected.get()) return null
         errorRef.get()?.let { error(it) }
         if (!completed && !phase2Started.get()) error("Timed out connecting to Home Assistant")
-        return doorbellsRef.get() to results
+        return WarmupResult(
+            doorbells = doorbellsRef.get(),
+            config = results[4]?.optJSONObject("result"),
+            capabilityResults = capIds.mapNotNull { (entityId, id) -> results[id]?.let { entityId to it } }.toMap(),
+            clientConfigResults = configIds.mapNotNull { (entityId, id) -> results[id]?.let { entityId to it } }.toMap(),
+        )
     }
 
     private fun parseDoorbells(
