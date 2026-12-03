@@ -166,7 +166,7 @@ function printPlayReleaseStates(build) {
     const shown = build
       ? releases.filter((r) => r.releaseName === build || (r.activeArtifacts || []).some((a) => String(a.versionCode) === build))
       : releases;
-    if (shown.length === 0) console.log(`  ${label[track]}: versionCode ${build} not found`);
+    if (shown.length === 0) console.log(`  ${label[track]}: ${build ? `versionCode ${build} not found` : 'no releases'}`);
     for (const r of shown) {
       const state = r.releaseLifecycleState;
       console.log(`  ${label[track]} ${r.releaseName}: ${PLAY_STATES[state] ?? state ?? 'unknown'}`);
