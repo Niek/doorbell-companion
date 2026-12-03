@@ -82,6 +82,7 @@ Doorbell Companion pairs a camera with a button on the same Home Assistant devic
 2. Sign in. The app discovers your doorbells and sets up one shared Home Assistant automation. Each phone can independently choose which doorbells call it.
 3. Allow **Notifications** (and **Full-screen calls** on Android). Allow **Microphone** access for talkback.
 4. Under a doorbell, tap **View** to check the camera, then tap **Test ring** and lock your phone during the 3-second countdown to test an incoming call.
+5. Optional on Android: to change the ringtone, go to **Settings → Ringing → Ringtone** and change **Sound**. Choose **Silent** or **None** to only vibrate.
 
 > [!TIP]
 > **UniFi Protect:** Enable the medium-resolution camera entity for faster video startup on cellular, then tap refresh in the app's **Settings** to rescan doorbells and update the shared automation.

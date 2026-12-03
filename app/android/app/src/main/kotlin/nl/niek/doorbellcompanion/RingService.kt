@@ -18,6 +18,7 @@ import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.RingtoneManager
 import android.media.ThumbnailUtils
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -26,6 +27,8 @@ import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.provider.MediaStore
+import android.provider.Settings
 import android.util.Log
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
@@ -96,16 +99,19 @@ object RingNotification {
     fun createChannel(context: Context) {
         if (channelsCreated) return
         val nm = context.getSystemService(NotificationManager::class.java)
-        val channel = NotificationChannel(CHANNEL, "Doorbell calls", NotificationManager.IMPORTANCE_HIGH).apply {
-            description = "Incoming doorbell calls"
+        // This channel's sound is the ringtone RingtoneService loops, so users choose it in
+        // the system notification settings. Android keeps a user's sound when the channel
+        // is created again, so only the name and description below change on existing installs.
+        val channel = NotificationChannel(CHANNEL, "Doorbell ringtone", NotificationManager.IMPORTANCE_HIGH).apply {
+            description = "Choose the sound that rings when someone is at the door"
             setSound(
                 RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE),
                 AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE).build()
             )
             enableVibration(true)
         }
-        val loopChannel = NotificationChannel(LOOP_CHANNEL, "Doorbell calls (ringing)", NotificationManager.IMPORTANCE_HIGH).apply {
-            description = "Incoming doorbell calls"
+        val loopChannel = NotificationChannel(LOOP_CHANNEL, "Doorbell calls", NotificationManager.IMPORTANCE_HIGH).apply {
+            description = "Incoming call screen. Choose the sound under Doorbell ringtone."
             setSound(null, null)
             enableVibration(true)
         }
@@ -363,6 +369,53 @@ object RingNotification {
         return scaled
     }
 
+    /**
+     * Sound chosen for the Doorbell ringtone channel. Defaults to the phone's ringtone.
+     * Null when the user picked None, or Silent (which lowers the channel's importance
+     * and leaves its sound set). Some sound pickers store an empty URI for None.
+     */
+    fun ringtoneUri(context: Context): Uri? {
+        createChannel(context)
+        val channel = context.getSystemService(NotificationManager::class.java).getNotificationChannel(CHANNEL)
+            ?: return RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+        if (channel.importance < NotificationManager.IMPORTANCE_DEFAULT) return null
+        return channel.sound?.takeIf { it.toString().isNotEmpty() }
+    }
+
+    /**
+     * Name of the doorbell ringtone for the app's settings screen. Reads the title from the
+     * URI or MediaStore rather than through RingtoneManager.getRingtone, which prepares a
+     * MediaPlayer on the calling thread.
+     */
+    fun ringtoneTitle(context: Context): String {
+        val uri = ringtoneUri(context) ?: return "Silent"
+        if (uri == Settings.System.DEFAULT_RINGTONE_URI) {
+            val phoneRingtone = RingtoneManager.getActualDefaultRingtoneUri(context, RingtoneManager.TYPE_RINGTONE)
+                ?.let { soundTitle(context, it) }
+            return if (phoneRingtone != null) "Phone ringtone ($phoneRingtone)" else "Phone ringtone"
+        }
+        return soundTitle(context, uri) ?: "Custom sound"
+    }
+
+    private fun soundTitle(context: Context, uri: Uri): String? {
+        uri.getQueryParameter("title")?.takeIf { it.isNotBlank() }?.let { return it }
+        return try {
+            context.contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.TITLE), null, null, null)?.use {
+                if (it.moveToFirst()) it.getString(0)?.takeIf(String::isNotBlank) else null
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** Opens the system settings for the Doorbell ringtone channel, where its sound is chosen. */
+    fun ringtoneSettingsIntent(context: Context): Intent {
+        createChannel(context)
+        return Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+            .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            .putExtra(Settings.EXTRA_CHANNEL_ID, CHANNEL)
+    }
+
     fun build(
         context: Context,
         looping: Boolean,
@@ -466,27 +519,7 @@ class RingtoneService : Service() {
 
         val ringerMode = getSystemService(AudioManager::class.java).ringerMode
         if (player == null && ringerMode == AudioManager.RINGER_MODE_NORMAL) {
-            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-            if (uri != null) {
-                try {
-                    player = MediaPlayer().apply {
-                        setAudioAttributes(
-                            AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE).build()
-                        )
-                        setDataSource(this@RingtoneService, uri)
-                        isLooping = true
-                        setOnPreparedListener { it.start() }
-                        setOnErrorListener { mp, _, _ ->
-                            mp.release()
-                            if (player === mp) player = null
-                            true
-                        }
-                        prepareAsync()
-                    }
-                } catch (e: Exception) {
-                    Log.w("DoorbellCompanion", "Unable to start ringtone: ${e.message}")
-                }
-            }
+            RingNotification.ringtoneUri(this)?.let(::playRingtone)
         }
         if (!vibrating && ringerMode != AudioManager.RINGER_MODE_SILENT) {
             val vib = vibrator()
@@ -500,6 +533,43 @@ class RingtoneService : Service() {
             vibrating = true
         }
         return START_NOT_STICKY
+    }
+
+    /** Loops [uri], falling back to the phone's ringtone if the chosen sound cannot be played. */
+    private fun playRingtone(uri: Uri) {
+        val defaultUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+        val fallback = { if (uri != defaultUri && defaultUri != null && ringingStartId != null) playRingtone(defaultUri) }
+        val mp = MediaPlayer()
+        try {
+            player = mp
+            mp.apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE).build()
+                )
+                setDataSource(this@RingtoneService, uri)
+                isLooping = true
+                setOnPreparedListener { prepared ->
+                    if (player !== prepared) return@setOnPreparedListener
+                    Log.i("DoorbellCompanion", "Playing ringtone $uri")
+                    prepared.start()
+                }
+                setOnErrorListener { failed, what, extra ->
+                    failed.release()
+                    if (player === failed) {
+                        player = null
+                        Log.w("DoorbellCompanion", "Ringtone playback failed for $uri (what=$what, extra=$extra)")
+                        fallback()
+                    }
+                    true
+                }
+                prepareAsync()
+            }
+        } catch (e: Exception) {
+            Log.w("DoorbellCompanion", "Unable to start ringtone $uri: ${e.message}")
+            mp.release()
+            if (player === mp) player = null
+            fallback()
+        }
     }
 
     override fun onDestroy() {
