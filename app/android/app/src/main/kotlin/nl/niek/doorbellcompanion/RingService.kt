@@ -18,6 +18,7 @@ import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.RingtoneManager
 import android.media.ThumbnailUtils
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -26,6 +27,8 @@ import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.provider.MediaStore
+import android.provider.Settings
 import android.util.Log
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
@@ -369,32 +372,48 @@ object RingNotification {
     /**
      * Sound chosen for the Doorbell ringtone channel. Defaults to the phone's ringtone.
      * Null when the user picked None, or Silent (which lowers the channel's importance
-     * and leaves its sound set).
+     * and leaves its sound set). Some sound pickers store an empty URI for None.
      */
-    fun ringtoneUri(context: Context): android.net.Uri? {
+    fun ringtoneUri(context: Context): Uri? {
         createChannel(context)
         val channel = context.getSystemService(NotificationManager::class.java).getNotificationChannel(CHANNEL)
             ?: return RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
         if (channel.importance < NotificationManager.IMPORTANCE_DEFAULT) return null
-        return channel.sound
+        return channel.sound?.takeIf { it.toString().isNotEmpty() }
     }
 
-    /** Name of the doorbell ringtone for the app's settings screen. */
+    /**
+     * Name of the doorbell ringtone for the app's settings screen. Reads the title from the
+     * URI or MediaStore rather than through RingtoneManager.getRingtone, which prepares a
+     * MediaPlayer on the calling thread.
+     */
     fun ringtoneTitle(context: Context): String {
         val uri = ringtoneUri(context) ?: return "Silent"
+        if (uri == Settings.System.DEFAULT_RINGTONE_URI) {
+            val phoneRingtone = RingtoneManager.getActualDefaultRingtoneUri(context, RingtoneManager.TYPE_RINGTONE)
+                ?.let { soundTitle(context, it) }
+            return if (phoneRingtone != null) "Phone ringtone ($phoneRingtone)" else "Phone ringtone"
+        }
+        return soundTitle(context, uri) ?: "Custom sound"
+    }
+
+    private fun soundTitle(context: Context, uri: Uri): String? {
+        uri.getQueryParameter("title")?.takeIf { it.isNotBlank() }?.let { return it }
         return try {
-            RingtoneManager.getRingtone(context, uri)?.getTitle(context)
+            context.contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.TITLE), null, null, null)?.use {
+                if (it.moveToFirst()) it.getString(0)?.takeIf(String::isNotBlank) else null
+            }
         } catch (e: Exception) {
             null
-        } ?: "Custom sound"
+        }
     }
 
     /** Opens the system settings for the Doorbell ringtone channel, where its sound is chosen. */
     fun ringtoneSettingsIntent(context: Context): Intent {
         createChannel(context)
-        return Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
-            .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName)
-            .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, CHANNEL)
+        return Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+            .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            .putExtra(Settings.EXTRA_CHANNEL_ID, CHANNEL)
     }
 
     fun build(
@@ -517,7 +536,7 @@ class RingtoneService : Service() {
     }
 
     /** Loops [uri], falling back to the phone's ringtone if the chosen sound cannot be played. */
-    private fun playRingtone(uri: android.net.Uri) {
+    private fun playRingtone(uri: Uri) {
         val defaultUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
         val fallback = { if (uri != defaultUri && defaultUri != null && ringingStartId != null) playRingtone(defaultUri) }
         val mp = MediaPlayer()
@@ -529,15 +548,16 @@ class RingtoneService : Service() {
                 )
                 setDataSource(this@RingtoneService, uri)
                 isLooping = true
-                setOnPreparedListener {
+                setOnPreparedListener { prepared ->
+                    if (player !== prepared) return@setOnPreparedListener
                     Log.i("DoorbellCompanion", "Playing ringtone $uri")
-                    it.start()
+                    prepared.start()
                 }
-                setOnErrorListener { failed, _, _ ->
+                setOnErrorListener { failed, what, extra ->
                     failed.release()
                     if (player === failed) {
                         player = null
-                        Log.w("DoorbellCompanion", "Ringtone playback failed for $uri")
+                        Log.w("DoorbellCompanion", "Ringtone playback failed for $uri (what=$what, extra=$extra)")
                         fallback()
                     }
                     true
