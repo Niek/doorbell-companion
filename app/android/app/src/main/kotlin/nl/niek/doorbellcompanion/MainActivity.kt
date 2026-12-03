@@ -212,6 +212,11 @@ class MainActivity : FlutterActivity() {
                     result.success(null)
                 }
 
+                "openRingtoneSettings" -> {
+                    openSettings(RingNotification.ringtoneSettingsIntent(this))
+                    result.success(null)
+                }
+
                 "testCall" -> {
                     CallTiming.start(System.currentTimeMillis().toString())
                     val camera = call.argument<String>("camera").orEmpty()
@@ -354,6 +359,7 @@ class MainActivity : FlutterActivity() {
             "microphoneGranted" to micGranted,
             "fullScreenGranted" to fullScreenGranted,
             "pushReady" to pushReady,
+            "ringtone" to RingNotification.ringtoneTitle(this),
         )
         pushError?.let { map["pushError"] = it }
         return map

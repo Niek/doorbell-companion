@@ -52,6 +52,7 @@ class AppStatus {
     this.pushReady = false,
     this.pushError,
     this.snapshotNotifications,
+    this.ringtone,
   });
 
   final bool haConnected;
@@ -66,6 +67,9 @@ class AppStatus {
   /// iOS only: whether ring snapshots may be shown as notifications
   /// (`granted`, `undecided` or `denied`). CallKit rings without them.
   final String? snapshotNotifications;
+
+  /// Android only: name of the sound doorbell calls ring with.
+  final String? ringtone;
 
   int get enabledCount => doorbells.where((d) => d.enabled).length;
 
@@ -84,6 +88,7 @@ class AppStatus {
       pushReady: map['pushReady'] == true,
       pushError: map['pushError'] as String?,
       snapshotNotifications: map['snapshotNotifications'] as String?,
+      ringtone: map['ringtone'] as String?,
     );
   }
 }
@@ -284,6 +289,12 @@ class DoorbellCompanionController extends ChangeNotifier {
     if (url.isEmpty) return;
     try {
       await _channel.invokeMethod('openUrl', {'url': url});
+    } catch (_) {}
+  }
+
+  Future<void> openRingtoneSettings() async {
+    try {
+      await _channel.invokeMethod('openRingtoneSettings');
     } catch (_) {}
   }
 
@@ -1012,6 +1023,28 @@ class SettingsScreen extends StatelessWidget {
                   style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
                 ),
               ),
+              if (st.ringtone != null) ...[
+                const SizedBox(height: 28),
+                const _SectionHeader('Ringing'),
+                _DividedCard(
+                  children: [
+                    ListTile(
+                      leading: const Icon(Icons.music_note_outlined),
+                      title: const Text('Ringtone'),
+                      subtitle: Text(st.ringtone!),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: controller.openRingtoneSettings,
+                    ),
+                  ],
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(4, 8, 4, 0),
+                  child: Text(
+                    'Opens Android settings. Change Sound to pick the ringtone, or choose Silent to only vibrate.',
+                    style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                  ),
+                ),
+              ],
               const SizedBox(height: 28),
               const _SectionHeader('Permissions'),
               _DividedCard(
