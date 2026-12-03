@@ -39,9 +39,10 @@ When asked to **release a new version**, publish to **Internal testing** and **O
 
 The Mac is usually locked, so routine releases finish with store-side API verification. Only check native TestFlight or install on a device when specifically requested and the device is accessible.
 
-1. **Check current store versions:** Run `app/release.mjs --check` to verify prerequisites and list the latest Google Play version codes and TestFlight builds.
-2. **Bump and push `main`:** Update `version: X.Y.Z+N` once in [`app/pubspec.yaml`](app/pubspec.yaml) with `N` higher than every Play version code and every iOS build number for `X.Y.Z`. Commit as `Bump Doorbell Companion to X.Y.Z (N)` and push to `main`. Build both apps from that clean checkout (if the local working tree has unrelated changes, use a temporary `git worktree` off `origin/main` and copy the Git-ignored `app/android/key.properties` and `app/android/upload-keystore.jks` into it).
-3. **Build, upload, and distribute:** Run [`app/release.mjs`](app/release.mjs) from the repo root with concise release notes describing what changed since the previous release:
+1. **Switch to `main` and pull:** Always switch to `main` and pull the latest changes (`git checkout main && git pull`) before releasing — never release from a feature branch or stale checkout. If the local working tree has unrelated changes, fetch `origin/main` and release from a clean temporary `git worktree` off `origin/main` (copying the Git-ignored `app/android/key.properties` and `app/android/upload-keystore.jks` into it).
+2. **Check current store versions:** Run `app/release.mjs --check` to verify prerequisites and list the latest Google Play version codes and TestFlight builds.
+3. **Bump and push `main`:** Update `version: X.Y.Z+N` once in [`app/pubspec.yaml`](app/pubspec.yaml) with `N` higher than every Play version code and every iOS build number for `X.Y.Z`. Commit as `Bump Doorbell Companion to X.Y.Z (N)` and push to `main`, then build both apps from that clean `main` checkout.
+4. **Build, upload, and distribute:** Run [`app/release.mjs`](app/release.mjs) from the repo root with concise release notes describing what changed since the previous release:
 
    ```sh
    app/release.mjs 'Describe what changed in this build.'
@@ -49,7 +50,7 @@ The Mac is usually locked, so routine releases finish with store-side API verifi
 
    - Use `--android` or `--ios` for a single platform, `--no-wait` to skip waiting for Apple processing, and `--retry-ios-upload` to re-upload after a failed TestFlight upload. Set `FLUTTER_BIN=/path/to/flutter` if `flutter` on `PATH` does not match `.github/workflows/android-apk.yml`.
    - The script is idempotent: if a track or TestFlight build already exists, it skips completed steps and finishes the remaining destinations.
-4. **Verify and report:** Report the exact version and build number on every destination:
+5. **Verify and report:** Report the exact version and build number on every destination:
    - **Google Play:** confirm `internal` and `beta` both show the exact version code as `completed` in `gplay tracks list`. A `completed` track can still await submission in Play Console, so `app/release.mjs` also prints the Open testing review state (`releaseLifecycleState`); Internal testing is never reviewed. If it says the release was not sent for review, use **Send for review** in Play Console **Publishing overview** unless quick checks say Play will submit automatically. Play's release-listing quota is small, so `--check` doesn't read review state: if the release reports `quota exceeded`, run `gplay releases lifecycle list --track beta --account doorbell-play-publisher --package nl.niek.doorbellcompanion` later, or check **Publishing overview** yourself. Report the actual status (running quick checks, waiting to send for review, in review, ready to publish, or available to testers). For a requested device install check, use the [Internal test invite](https://play.google.com/apps/internaltest/4700516454089035458) with an account in the **Niek** tester group. [Google Play publishing guide](https://support.google.com/googleplay/android-developer/answer/9859654)
    - **TestFlight:** confirm **Internal** (`IN_BETA_TESTING`) and **Private Beta** (awaiting review or available to testers) from `app/release.mjs`, then finish the release task. Apple adds new builds to **Internal** shortly after processing, so the script keeps checking for at least three minutes before reporting it missing.
 
