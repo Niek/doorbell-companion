@@ -412,13 +412,26 @@ object RingNotification {
     /**
      * True when Do Not Disturb is in priority mode and the user turned on Override Do Not Disturb
      * for Doorbell calls (directly, or by allowing the app under Do Not Disturb → Apps). Android
-     * then shows the call screen. Total silence and alarms-only modes are always respected.
+     * then shows the call screen. Total silence and alarms-only modes are always respected, and so
+     * are modes that block every app's override (see [dndAllowsOverrides]).
      */
     fun ringsThroughDnd(context: Context): Boolean {
         val nm = context.getSystemService(NotificationManager::class.java)
         if (nm.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_PRIORITY) return false
         createChannel(context)
-        return nm.getNotificationChannel(LOOP_CHANNEL)?.canBypassDnd() == true
+        if (nm.getNotificationChannel(LOOP_CHANNEL)?.canBypassDnd() != true) return false
+        return dndAllowsOverrides(nm)
+    }
+
+    /**
+     * From Android 15, a Do Not Disturb mode can set "Apps that can interrupt" to None. Channels then
+     * keep their override flag, but Android blocks them. The SDK has no public accessor for this
+     * (Policy.allowPriorityChannels() is hidden and blocked for reflection), so read it from the
+     * active policy's description. If it is missing, assume the override is blocked.
+     */
+    private fun dndAllowsOverrides(nm: NotificationManager): Boolean {
+        if (Build.VERSION.SDK_INT < 35) return true
+        return "allowPriorityChannels=true" in nm.consolidatedNotificationPolicy.toString()
     }
 
     /** Opens the system settings for the Doorbell ringtone channel, where its sound is chosen. */
