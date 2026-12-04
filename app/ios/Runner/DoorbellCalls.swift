@@ -69,7 +69,12 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
     let rtcAudio = RTCAudioSession.sharedInstance()
     rtcAudio.useManualAudio = true
     rtcAudio.isAudioEnabled = false
-    let rtcConfiguration = RTCAudioSessionConfiguration.webRTC()
+    // This WebRTC build copies its default category and mode from AVAudioSession at launch (SoloAmbient),
+    // and applies them when audio starts. SoloAmbient has no input, so talkback would send nothing.
+    // Set a fresh configuration rather than editing the shared one, which audio setup may be reading.
+    let rtcConfiguration = RTCAudioSessionConfiguration()
+    rtcConfiguration.category = AVAudioSession.Category.playAndRecord.rawValue
+    rtcConfiguration.mode = AVAudioSession.Mode.videoChat.rawValue
     rtcConfiguration.categoryOptions = [.defaultToSpeaker, .allowBluetoothHFP]
     RTCAudioSessionConfiguration.setWebRTC(rtcConfiguration)
   }

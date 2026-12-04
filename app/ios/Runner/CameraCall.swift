@@ -394,7 +394,9 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
         mandatoryConstraints: nil, optionalConstraints: nil
       ))
       let track = Self.factory.audioTrack(with: source, trackId: "ha-talkback-mic")
-      track.isEnabled = false
+      // Enable before attaching: WebRTC stops recording for a disabled track, so attaching it disabled
+      // and enabling it right after would restart the audio unit twice.
+      track.isEnabled = !muted
       audioSender?.track = track
       microphone = track
     }
