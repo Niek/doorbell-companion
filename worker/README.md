@@ -57,10 +57,14 @@ docker run -d --name doorbell-companion-relay \
   doorbell-companion-relay
 ```
 
-Optional environment variables:
+## Environment variables
 
-- `PORT` — listen port inside the container (default `8787`)
-- `APP_ID` — expected `app_id` (default `nl.niek.doorbellcompanion`)
-- `APNS_AUTH` (or `APNS_SANDBOX_AUTH` / `APNS_PRODUCTION_AUTH`) and `APNS_BUNDLE_ID` — for iOS VoIP pushes
+| Variable | Required for | Description |
+| --- | --- | --- |
+| `FIREBASE_SERVICE_ACCOUNT` | Android | JSON of a Firebase service account with permission to send FCM messages. |
+| `APP_ID` | Optional | Expected `app_id` (defaults to `nl.niek.doorbellcompanion`). Used for Android, and as fallback for iOS when `APNS_BUNDLE_ID` is unset. |
+| `APNS_AUTH` | iOS | JSON (`team_id`, `key_id`, `private_key`) for an APNs signing key. Alternatively set `APNS_SANDBOX_AUTH` and `APNS_PRODUCTION_AUTH` separately. |
+| `APNS_BUNDLE_ID` | Optional (iOS) | iOS bundle ID for the `<bundle-id>.voip` APNs topic (defaults to `APP_ID` or `nl.niek.doorbellcompanion`). |
+| `PORT` | Optional (Docker) | Port the Docker container listens on (defaults to `8787`). |
 
 Home Assistant must be able to reach the relay URL during sign-in (`GET /android` or `/ios`) and when sending rings (`POST /push` or `/push/ios`). The phone itself does not connect to the relay directly.

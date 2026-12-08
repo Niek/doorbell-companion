@@ -16,7 +16,7 @@ The Android application ID and iOS bundle ID are both `nl.niek.doorbellcompanion
 - From `app/`, run `flutter pub get` and `flutter analyze`. Match the Flutter version in the Android workflow when reproducing CI.
 - From `app/`, run `flutter build apk --release` for Android or `flutter build ios --simulator` on macOS for an iOS compile check. Use a signed iPhone build to verify APNs VoIP delivery and CallKit.
 - In the app, use **View** on a doorbell for camera and audio, then **Test ring** with the phone locked to verify the Home Assistant push path.
-- From `worker/`, run `npx wrangler deploy --dry-run` to check the relay bundle locally.
+- From `worker/`, run `node --test index.test.mjs` and `npx wrangler deploy --dry-run` to test and check the relay bundle locally.
 
 ### Test with the Home Assistant demo
 
@@ -28,10 +28,10 @@ Use the isolated Fly Home Assistant instance for sign-in, camera playback, and p
 
 ## GitHub Actions
 
-Pushes to `main` trigger both workflows, including documentation-only pushes.
+Workflows use path filters so pushes and pull requests only run jobs for the area they touch (both also support manual `workflow_dispatch`).
 
-- [Android APK](.github/workflows/android-apk.yml) builds a release-mode APK and uploads `app-release.apk` as an artifact on the workflow run.
-- [Deploy Worker](.github/workflows/worker-deploy.yml) runs Wrangler from `worker/` and deploys the production `doorbell-companion` Worker. The workflow uses the Worker-scoped GitHub Actions secret `CLOUDFLARE_WORKER_DEPLOY_TOKEN`. Firebase and APNs credentials are runtime secrets in Cloudflare. [Relay setup](worker/README.md)
+- [Android APK](.github/workflows/android-apk.yml) runs `flutter analyze`, builds a release-mode APK, and uploads `app-release.apk` as an artifact when `app/**` changes.
+- [Deploy Worker](.github/workflows/worker-deploy.yml) runs the Worker unit tests and a Wrangler `--dry-run` check on PRs and pushes when `worker/**` changes, and deploys the production `doorbell-companion` Worker on pushes to `main`. The workflow uses the Worker-scoped GitHub Actions secret `CLOUDFLARE_WORKER_DEPLOY_TOKEN`. Firebase and APNs credentials are runtime secrets in Cloudflare. [Relay setup](worker/README.md)
 
 ## Release a new version
 
