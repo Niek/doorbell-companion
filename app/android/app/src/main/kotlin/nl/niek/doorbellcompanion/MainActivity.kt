@@ -97,7 +97,7 @@ class MainActivity : FlutterActivity() {
                 }
             }
 
-        if (HomeAssistantAuth.isConfigured(this)) {
+        if (HomeAssistantAuth.isConfigured(this) && !HomeAssistantAuth.isPendingDisconnect(this)) {
             syncExecutor.execute {
                 try {
                     HomeAssistantAuth.discoverDoorbellsAndWarmup(applicationContext)
@@ -126,10 +126,11 @@ class MainActivity : FlutterActivity() {
 
                 "startOAuth" -> {
                     val rawUrl = call.argument<String>("url")?.trim().orEmpty()
-                    if (rawUrl.isEmpty()) {
-                        result.error("INVALID_URL", "Enter a Home Assistant URL", null)
+                    val validUrl = HomeAssistantAuth.validateBaseUrl(rawUrl)
+                    if (validUrl == null) {
+                        result.error("INVALID_URL", "Enter a valid http:// or https:// Home Assistant URL", null)
                     } else {
-                        startSignIn(HomeAssistantAuth.normalizeBaseUrl(rawUrl))
+                        startSignIn(validUrl)
                         result.success(null)
                     }
                 }
@@ -181,7 +182,8 @@ class MainActivity : FlutterActivity() {
                 "disconnect" -> {
                     val forceLocal = call.argument<Boolean>("forceLocal") == true
                     main.removeCallbacks(syncAutomationRunnable)
-                    syncExecutor.execute {
+                    val disconnectExecutor = if (forceLocal) HomeAssistantAuth.ioExecutor else syncExecutor
+                    disconnectExecutor.execute {
                         try {
                             HomeAssistantAuth.disconnect(applicationContext, forceLocal = forceLocal)
                             main.post {
@@ -207,8 +209,11 @@ class MainActivity : FlutterActivity() {
                 }
 
                 "openUrl" -> {
-                    val url = call.argument<String>("url")
-                    if (!url.isNullOrBlank()) openCustomTab(url)
+                    val url = call.argument<String>("url")?.trim()
+                    val scheme = url?.let { Uri.parse(it).scheme?.lowercase() }
+                    if (!url.isNullOrBlank() && (scheme == "http" || scheme == "https")) {
+                        openCustomTab(url)
+                    }
                     result.success(null)
                 }
 
@@ -392,7 +397,7 @@ class MainActivity : FlutterActivity() {
      */
     private fun maybeProbeLanUrl() {
         val current = HomeAssistantAuth.getInternalUrl(this)
-        val isMdnsHost = current?.contains(".local", ignoreCase = true) == true
+        val isMdnsHost = current?.hasMdnsHost() == true
         if ((current != null && !isMdnsHost) || passiveLanProbe?.active == true) return
         val expectedExternal = (HomeAssistantAuth.getExternalUrl(this) ?: HomeAssistantAuth.getBaseUrl(this))
             ?.trimEnd('/') ?: return
@@ -530,7 +535,7 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun openCustomTab(url: String): Boolean =
+    private fun openCustomTab(url: String) {
         try {
             val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
                 val extras = Bundle()
@@ -538,18 +543,16 @@ class MainActivity : FlutterActivity() {
                 putExtras(extras)
             }
             startActivity(intent)
-            true
         } catch (_: ActivityNotFoundException) {
-            false
+            // Ignore when no browser is available.
         }
+    }
 
     private fun saveToken(token: String) {
         val prefs = HomeAssistantAuth.prefs(this)
         prefs.edit().putString("fcm_token", token).apply()
         if (HomeAssistantAuth.isConfigured(this) && !HomeAssistantAuth.isPendingDisconnect(this)) {
-            if (!HomeAssistantAuth.isPushSynced(this) ||
-                prefs.getString("ha_registered_push_token", null) != token
-            ) {
+            if (!HomeAssistantAuth.isPushSynced(this)) {
                 syncPush(refreshTriggers = false)
             }
         }
@@ -563,7 +566,7 @@ class MainActivity : FlutterActivity() {
         main.removeCallbacks(syncAutomationRunnable)
         discovery?.stop()
         passiveLanProbe?.stop()
-        syncExecutor.shutdownNow()
+        syncExecutor.shutdown()
         super.onDestroy()
     }
 

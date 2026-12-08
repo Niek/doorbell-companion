@@ -7,6 +7,7 @@ import android.net.wifi.WifiManager
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import java.net.Inet6Address
 import java.util.ArrayDeque
 
 data class DiscoveredHomeAssistant(
@@ -52,6 +53,7 @@ class HomeAssistantDiscovery(
             override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
                 Log.w("DoorbellCompanion", "mDNS discovery start failed: $errorCode")
+                stop()
             }
             override fun onDiscoveryStopped(serviceType: String) {}
             override fun onServiceLost(serviceInfo: NsdServiceInfo) {}
@@ -64,6 +66,7 @@ class HomeAssistantDiscovery(
             nsd.discoverServices("_home-assistant._tcp.", NsdManager.PROTOCOL_DNS_SD, listener)
         } catch (e: Exception) {
             Log.w("DoorbellCompanion", "mDNS discoverServices error: ${e.javaClass.simpleName}")
+            stop()
         }
     }
 
@@ -111,16 +114,18 @@ class HomeAssistantDiscovery(
         val locationName = txt("location_name") ?: info.serviceName ?: "Home Assistant"
         val version = txt("version")
         @Suppress("DEPRECATION")
-        val hostAddr = info.host?.hostAddress
-        val fallbackLocal = if (!hostAddr.isNullOrBlank() && info.port > 0) {
-            "http://$hostAddr:${info.port}"
+        val host = info.host
+        val hostAddr = host?.hostAddress?.substringBefore('%')
+        val formattedHost = if (host is Inet6Address && !hostAddr.isNullOrBlank()) "[$hostAddr]" else hostAddr
+        val fallbackLocal = if (!formattedHost.isNullOrBlank() && host?.isLinkLocalAddress != true && info.port > 0) {
+            "http://$formattedHost:${info.port}"
         } else null
 
         val externalUrl = txt("external_url")?.trimEnd('/')
         val txtInternal = txt("internal_url")?.trimEnd('/')
         // Prefer the resolved numeric IP over http://*.local to skip per-connection mDNS lookup latency.
         val internalUrl = if (txtInternal != null && txtInternal.startsWith("http://", ignoreCase = true) &&
-            txtInternal.contains(".local", ignoreCase = true) && fallbackLocal != null
+            txtInternal.hasMdnsHost() && fallbackLocal != null
         ) {
             fallbackLocal
         } else {

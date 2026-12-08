@@ -30,6 +30,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
@@ -43,6 +44,7 @@ class CallActivity : Activity() {
     private lateinit var dismiss: CallButton
     private lateinit var remoteVideo: SurfaceViewRenderer
     private lateinit var snapshotView: ImageView
+    private var backCallback: OnBackInvokedCallback? = null
     private lateinit var retryButton: Button
     private val main = Handler(Looper.getMainLooper())
     private var automaticRetryUsed = false
@@ -168,12 +170,19 @@ class CallActivity : Activity() {
         finish()
     }
 
-    fun updateUnansweredRing(newRingId: Long, newDoorbellName: String) {
+    fun isShowingCamera(cameraEntityId: String): Boolean =
+        activeCameraEntityId.isNotEmpty() && activeCameraEntityId == cameraEntityId
+
+    fun updateUnansweredRing(newRingId: Long, newDoorbellName: String, newCameraEntityId: String? = null) {
         if (answered || isFinishing || isDestroyed) return
         ringId = newRingId
         doorbellName = newDoorbellName
         if (::title.isInitialized) {
             title.text = doorbellName
+        }
+        if (!newCameraEntityId.isNullOrBlank() && newCameraEntityId != activeCameraEntityId && ::remoteVideo.isInitialized) {
+            releaseWebRtcView()
+            startHomeAssistantCamera(newCameraEntityId)
         }
     }
 
@@ -233,8 +242,8 @@ class CallActivity : Activity() {
             }
         }
         if (Build.VERSION.SDK_INT >= 33) {
-            onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT) {
-                dismissCall()
+            backCallback = OnBackInvokedCallback { dismissCall() }.also {
+                onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, it)
             }
         }
 
@@ -398,6 +407,9 @@ class CallActivity : Activity() {
         val incomingRingId = intent.getLongExtra(RingNotification.EXTRA_RING_ID, 0L)
         val incomingAnswer = intent.getBooleanExtra("answer", false)
         val incomingCamera = intent.getStringExtra("camera_entity_id")
+        if (answered && !incomingAnswer) {
+            return
+        }
         if (!incomingAnswer && incomingRingId != 0L && !RingNotification.attachUnansweredCall(incomingRingId, this)) {
             if (!answered) finishFromRingEnd()
             return
@@ -654,6 +666,7 @@ class CallActivity : Activity() {
         } else {
             RingNotification.stop(this)
         }
+        HomeAssistantPrewarm.cancel()
         if (!answered) {
             configureCallAudio(getSystemService(AudioManager::class.java))
             answered = true
@@ -681,6 +694,9 @@ class CallActivity : Activity() {
 
     override fun onDestroy() {
         timing?.mark("activity_destroyed")
+        if (Build.VERSION.SDK_INT >= 33) {
+            backCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
+        }
         RingNotification.detachCall(this)
         if (isFinishing && !answered) {
             val stopped = RingNotification.stopIfCurrent(this, ringId)

@@ -262,7 +262,11 @@ import UserNotifications
         self.oauthState = nil
         self.authentication = nil
         if let error {
-          self.channel?.invokeMethod("onOAuthError", arguments: error.localizedDescription)
+          if (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin {
+            self.channel?.invokeMethod("onOAuthCancelled", arguments: nil)
+          } else {
+            self.channel?.invokeMethod("onOAuthError", arguments: error.localizedDescription)
+          }
           return
         }
         let parameters = callback.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }

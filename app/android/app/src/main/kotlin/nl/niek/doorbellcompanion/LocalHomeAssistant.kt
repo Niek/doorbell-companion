@@ -155,9 +155,9 @@ object LocalHomeAssistant {
             Thread.currentThread().interrupt()
             null
         } finally {
-            if (probe.waiters.decrementAndGet() == 0 && probe.done.count > 0) {
-                probe.cancel()
-                synchronized(stateLock) {
+            synchronized(stateLock) {
+                if (probe.waiters.decrementAndGet() == 0 && probe.done.count > 0) {
+                    probe.cancel()
                     if (inFlight[key] === probe) inFlight.remove(key)
                 }
             }

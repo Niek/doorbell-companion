@@ -31,6 +31,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
+internal fun JSONObject.optNonBlankString(key: String): String? =
+    if (isNull(key)) null else optString(key).takeIf { it.isNotBlank() }
+
+internal fun String.hasMdnsHost(): Boolean =
+    toHttpUrlOrNull()?.host?.endsWith(".local", ignoreCase = true) == true
+
 data class DoorbellInfo(
     val cameraEntityId: String,
     val name: String,
@@ -93,11 +99,13 @@ object HomeAssistantAuth {
 
     fun isPushSynced(context: Context): Boolean {
         val p = prefs(context)
+        val fcmToken = p.getString("fcm_token", null)?.takeIf { it.isNotBlank() } ?: return false
         return !p.contains(PENDING_REVOCATION) &&
             !p.getString("ha_webhook_id", null).isNullOrBlank() &&
             !p.getString("ha_notify_service", null).isNullOrBlank() &&
             p.getString("ha_push_url", null) == PUSH_RELAY_URL &&
-            !p.getString("fcm_token", null).isNullOrBlank()
+            p.getString("ha_registered_push_token", null) == fcmToken &&
+            p.contains(SYNCED_SUBSCRIPTION)
     }
 
     fun getBaseUrl(context: Context): String? = prefs(context).getString("ha_url", null)
@@ -163,7 +171,7 @@ object HomeAssistantAuth {
 
     fun saveInternalUrl(context: Context, rawUrl: String?) {
         val normalized = rawUrl?.trim()?.takeIf { it.isNotBlank() && it != "null" }
-            ?.let(::normalizeBaseUrl) ?: return
+            ?.let(::validateBaseUrl) ?: return
         val base = getBaseUrl(context)?.trimEnd('/')
         if (normalized.equals(base, ignoreCase = true)) return
         prefs(context).edit().putString("ha_internal_url", normalized).apply()
@@ -248,8 +256,7 @@ object HomeAssistantAuth {
                     when (response.code) {
                         404, 410 -> null
                         200 -> response.body?.string()?.takeIf { it.isNotBlank() }?.let { body ->
-                            runCatching { JSONObject(body).optString("hass_device_id") }.getOrNull()
-                                ?.takeIf(String::isNotBlank)
+                            runCatching { JSONObject(body).optNonBlankString("hass_device_id") }.getOrNull()
                                 ?: error("Home Assistant did not identify the phone registration")
                         }
                         else -> error("Could not verify the phone registration (HTTP ${response.code})")
@@ -272,9 +279,9 @@ object HomeAssistantAuth {
         val device = matching.singleOrNull { it.optString("id") == deviceId }
             ?: error("Could not verify that the Home Assistant registration belongs to this phone")
         val entries = device.optJSONArray("config_entries")
-        val entryId = if (entries == null) device.optString("config_entry_id")
-            else if (entries.length() == 1) entries.optString(0) else ""
-        return entryId.takeIf { it.isNotBlank() }
+        val entryId = if (entries == null) device.optNonBlankString("config_entry_id")
+            else if (entries.length() == 1 && !entries.isNull(0)) entries.optString(0).takeIf { it.isNotBlank() } else null
+        return entryId
             ?: error("Could not identify the phone's Mobile App entry in Home Assistant")
     }
 
@@ -380,6 +387,23 @@ object HomeAssistantAuth {
         return trimmed.trimEnd('/')
     }
 
+    /** Returns a normalized HTTP(S) base URL without credentials, query, or fragment, or null if invalid. */
+    fun validateBaseUrl(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        val schemeIdx = trimmed.indexOf("://")
+        if (schemeIdx != -1) {
+            val scheme = trimmed.substring(0, schemeIdx).lowercase()
+            if (scheme != "http" && scheme != "https") return null
+        }
+        val normalized = normalizeBaseUrl(trimmed)
+        val parsed = normalized.toHttpUrlOrNull() ?: return null
+        if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) return null
+        if (parsed.query != null || parsed.fragment != null) return null
+        if (parsed.host.isBlank()) return null
+        return normalized
+    }
+
     fun wsUrl(baseUrl: String): String {
         val clean = baseUrl.trimEnd('/')
         return when {
@@ -423,11 +447,20 @@ object HomeAssistantAuth {
                                 .remove("ha_external_url")
                                 .remove("ha_instance_id")
                                 .remove("ha_webhook_id")
+                                .remove("ha_push_url")
                                 .remove("ha_registered_push_token")
                                 .remove("ha_notify_service")
+                                .remove("ha_doorbells")
+                                .remove("ha_disabled_cameras")
+                                .remove("ha_two_way_cameras")
+                                .remove("ha_data_channels")
+                                .remove("ha_legacy_device")
                                 .remove("ha_ice_servers")
                                 .remove("ha_ice_servers_time")
+                                .remove("last_doorbell_name")
+                                .remove("last_ha_camera")
                                 .remove(SYNCED_SUBSCRIPTION)
+                                .remove(PENDING_REVOCATION)
                         }
                         editor
                             .putString("ha_url", cleanUrl)
@@ -556,18 +589,24 @@ object HomeAssistantAuth {
                 val candidates = endpoints(context)
                 if (candidates.isEmpty()) return@synchronized
                 try {
-                    val ok = candidates.any { endpoint ->
-                        try {
+                    var result = RegistrationUpdateResult.FAILED
+                    for (endpoint in candidates) {
+                        result = try {
                             updateRegistration(context, endpoint, webhookId, pushUrl, newToken)
                         } catch (_: IOException) {
-                            false
+                            RegistrationUpdateResult.FAILED
+                        }
+                        if (result == RegistrationUpdateResult.UPDATED || result == RegistrationUpdateResult.NOT_FOUND) {
+                            break
                         }
                     }
-                    Log.i("DoorbellCompanion", "Push token sync via webhook: ok=$ok")
-                    if (ok) {
-                        p.edit().putString("ha_registered_push_token", newToken).apply()
-                    } else {
-                        setupPushAutomation(context)
+                    Log.i("DoorbellCompanion", "Push token sync via webhook: result=$result")
+                    when (result) {
+                        RegistrationUpdateResult.UPDATED ->
+                            p.edit().putString("ha_registered_push_token", newToken).apply()
+                        RegistrationUpdateResult.NOT_FOUND ->
+                            setupPushAutomation(context)
+                        RegistrationUpdateResult.FAILED -> Unit
                     }
                 } catch (e: Exception) {
                     Log.w("DoorbellCompanion", "Push token sync failed: ${e.message}")
@@ -581,18 +620,25 @@ object HomeAssistantAuth {
         if (candidates.isEmpty()) error("Home Assistant not configured")
         val p = prefs(context)
         var token = getAccessToken(context) ?: error("Could not authenticate with Home Assistant")
-        val endpoint = firstReachableEndpoint(candidates, token) ?: candidates.first()
+        var endpoint = firstReachableEndpoint(candidates, token)
+        var refreshed = false
+        if (endpoint == null) {
+            // A stale/revoked cached token returns 401 on reachable endpoints; refresh once and re-probe.
+            token = getAccessToken(context, forceRefresh = true) ?: error("Could not authenticate with Home Assistant")
+            refreshed = true
+            endpoint = firstReachableEndpoint(candidates, token) ?: error("Could not reach Home Assistant")
+        }
 
         var warmup = runWarmupSession(endpoint, token)
-        if (warmup == null) {
+        if (warmup == null && !refreshed) {
             // The cached access token was rejected. Refresh it and retry once.
             token = getAccessToken(context, forceRefresh = true) ?: error("Authentication rejected by Home Assistant")
             val retryEndpoint = firstReachableEndpoint(candidates, token) ?: endpoint
             warmup = runWarmupSession(retryEndpoint, token)
-                ?: error("Authentication rejected by Home Assistant")
         }
+        val finalWarmup = warmup ?: error("Authentication rejected by Home Assistant")
 
-        val doorbells = warmup.doorbells
+        val doorbells = finalWarmup.doorbells
         val arr = JSONArray()
         for (db in doorbells) {
             arr.put(
@@ -607,27 +653,30 @@ object HomeAssistantAuth {
         val editor = p.edit().putString("ha_doorbells", arr.toString())
         val baseUrl = getBaseUrl(context)?.trimEnd('/')
 
-        val configResult = warmup.config
-        configResult?.optString("internal_url")
-            ?.takeIf { it.isNotBlank() && it != "null" }
-            ?.let(::normalizeBaseUrl)
+        val configResult = finalWarmup.config
+        configResult?.optNonBlankString("internal_url")
+            ?.let(::validateBaseUrl)
             ?.takeIf { !it.equals(baseUrl, ignoreCase = true) }
             ?.let { advertised ->
                 val existingInternal = getInternalUrl(context)
-                val existingIsIp = existingInternal != null && !existingInternal.contains(".local", ignoreCase = true)
-                val advertisedIsLocal = advertised.contains(".local", ignoreCase = true)
+                val existingIsIp = existingInternal != null && !existingInternal.hasMdnsHost()
+                val advertisedIsLocal = advertised.hasMdnsHost()
                 if (!(existingIsIp && advertisedIsLocal)) {
                     editor.putString("ha_internal_url", advertised)
                 }
             }
 
-        configResult?.optString("external_url")
-            ?.takeIf { it.isNotBlank() && it != "null" }
-            ?.let(::normalizeBaseUrl)
-            ?.let { editor.putString("ha_external_url", it) }
+        if (configResult != null) {
+            val advertisedExternal = configResult.optNonBlankString("external_url")?.let(::validateBaseUrl)
+            if (advertisedExternal != null) {
+                editor.putString("ha_external_url", advertisedExternal)
+            } else {
+                editor.remove("ha_external_url")
+            }
+        }
 
         doorbells.firstNotNullOfOrNull { db ->
-            warmup.clientConfigResults[db.cameraEntityId]
+            finalWarmup.clientConfigResults[db.cameraEntityId]
                 ?.takeIf { it.optBoolean("success", false) }
                 ?.optJSONObject("result")
                 ?.optJSONObject("configuration")
@@ -638,7 +687,7 @@ object HomeAssistantAuth {
         }
         val twoWayCameras = mutableSetOf<String>()
         for (db in doorbells) {
-            val capMsg = warmup.capabilityResults[db.cameraEntityId]
+            val capMsg = finalWarmup.capabilityResults[db.cameraEntityId]
             val supportsTwoWay = if (capMsg?.optBoolean("success", false) == true) {
                 capMsg.optJSONObject("result")?.optBoolean("two_way_audio", false) == true
             } else {
@@ -651,13 +700,13 @@ object HomeAssistantAuth {
         val dataChannels = JSONObject()
         for (db in doorbells) {
             // Keep the previous label if this camera's config did not arrive before the warmup finished.
-            val configMsg = warmup.clientConfigResults[db.cameraEntityId]
+            val configMsg = finalWarmup.clientConfigResults[db.cameraEntityId]
             val label = if (configMsg?.optBoolean("success", false) == true) {
-                configMsg.optJSONObject("result")?.optString("dataChannel")
+                configMsg.optJSONObject("result")?.optNonBlankString("dataChannel")
             } else {
                 dataChannel(context, db.cameraEntityId)
             }
-            label?.takeIf { it.isNotBlank() && it != "null" }?.let { dataChannels.put(db.cameraEntityId, it) }
+            label?.let { dataChannels.put(db.cameraEntityId, it) }
         }
         editor.putString("ha_data_channels", dataChannels.toString())
         editor.apply()
@@ -761,6 +810,16 @@ object HomeAssistantAuth {
                 }
             }
 
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                if (!phase2Started.get()) errorRef.compareAndSet(null, "Home Assistant closed the connection")
+                latch.countDown()
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (!phase2Started.get()) errorRef.compareAndSet(null, "Home Assistant closed the connection")
+                latch.countDown()
+            }
+
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 errorRef.set(t.message ?: "WebSocket connection failed")
                 latch.countDown()
@@ -768,7 +827,7 @@ object HomeAssistantAuth {
         })
 
         val completed = latch.await(15, TimeUnit.SECONDS)
-        ws.close(1000, null)
+        if (completed) ws.close(1000, null) else ws.cancel()
         if (authRejected.get()) return null
         errorRef.get()?.let { error(it) }
         if (!completed && !phase2Started.get()) error("Timed out connecting to Home Assistant")
@@ -786,10 +845,9 @@ object HomeAssistantAuth {
         val deviceNames = mutableMapOf<String, String>()
         for (i in 0 until devices.length()) {
             val d = devices.optJSONObject(i) ?: continue
-            val id = d.optString("id")
-            val name = d.optString("name_by_user").takeIf { it.isNotBlank() && it != "null" }
-                ?: d.optString("name").takeIf { it.isNotBlank() && it != "null" }
-            if (id.isNotBlank() && name != null) deviceNames[id] = name
+            val id = d.optNonBlankString("id") ?: continue
+            val name = d.optNonBlankString("name_by_user") ?: d.optNonBlankString("name")
+            if (name != null) deviceNames[id] = name
         }
 
         val friendlyNames = mutableMapOf<String, String>()
@@ -797,11 +855,11 @@ object HomeAssistantAuth {
         val ringEvents = mutableSetOf<String>()
         for (i in 0 until states.length()) {
             val s = states.optJSONObject(i) ?: continue
-            val eid = s.optString("entity_id")
+            val eid = s.optNonBlankString("entity_id") ?: continue
             val attributes = s.optJSONObject("attributes")
-            val fn = attributes?.optString("friendly_name")
-            if (eid.isNotBlank() && !fn.isNullOrBlank()) friendlyNames[eid] = fn
-            if (attributes?.optString("device_class") == "doorbell") doorbellStates.add(eid)
+            val fn = attributes?.optNonBlankString("friendly_name")
+            if (fn != null) friendlyNames[eid] = fn
+            if (attributes?.optNonBlankString("device_class") == "doorbell") doorbellStates.add(eid)
             val eventTypes = attributes?.optJSONArray("event_types") ?: continue
             if ((0 until eventTypes.length()).any { eventTypes.optString(it) == "ring" }) ringEvents.add(eid)
         }
@@ -905,7 +963,7 @@ object HomeAssistantAuth {
     /** Data channel label Home Assistant asks for in this camera's WebRTC offer (Nest WebRTC cameras need one). */
     fun dataChannel(context: Context, cameraEntityId: String): String? = try {
         JSONObject(prefs(context).getString("ha_data_channels", null) ?: "{}")
-            .optString(cameraEntityId).takeIf { it.isNotBlank() }
+            .optNonBlankString(cameraEntityId)?.takeIf { it != "null" }
     } catch (_: Exception) {
         null
     }
@@ -917,7 +975,8 @@ object HomeAssistantAuth {
         } catch (_: Exception) {
             JSONObject()
         }
-        if (label.isNullOrBlank()) channels.remove(cameraEntityId) else channels.put(cameraEntityId, label)
+        val clean = label?.takeIf { it.isNotBlank() && it != "null" }
+        if (clean == null) channels.remove(cameraEntityId) else channels.put(cameraEntityId, clean)
         p.edit().putString("ha_data_channels", channels.toString()).apply()
     }
 
@@ -981,6 +1040,7 @@ object HomeAssistantAuth {
 
         if (!refreshTriggers &&
             !webhookId.isNullOrBlank() &&
+            !p.getString("ha_instance_id", null).isNullOrBlank() &&
             p.getString("ha_push_url", null) == pushUrl &&
             p.getString("ha_registered_push_token", null) == fcmToken &&
             p.getString("ha_notify_service", null) == notifyService &&
@@ -996,8 +1056,11 @@ object HomeAssistantAuth {
         val needsTokenUpdate = p.getString("ha_registered_push_token", null) != fcmToken ||
             p.getString("ha_push_url", null) != pushUrl
         if (!webhookId.isNullOrBlank() && (needsTokenUpdate || refreshTriggers)) {
-            val ok = updateRegistration(context, endpoint, webhookId, pushUrl, fcmToken)
-            if (!ok) webhookId = null
+            when (updateRegistration(context, endpoint, webhookId, pushUrl, fcmToken)) {
+                RegistrationUpdateResult.UPDATED -> Unit
+                RegistrationUpdateResult.NOT_FOUND -> webhookId = null
+                RegistrationUpdateResult.FAILED -> error("Could not update this phone's Home Assistant registration")
+            }
         }
 
         if (webhookId.isNullOrBlank()) {
@@ -1020,7 +1083,7 @@ object HomeAssistantAuth {
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) error("mobile_app registration failed (HTTP ${resp.code})")
                 val body = JSONObject(resp.body?.string() ?: "{}")
-                webhookId = body.optString("webhook_id").takeIf { it.isNotBlank() }
+                webhookId = body.optNonBlankString("webhook_id")
                     ?: error("Home Assistant did not return a webhook_id")
             }
             p.edit().putString("ha_webhook_id", webhookId).remove("ha_notify_service").apply()
@@ -1075,8 +1138,10 @@ object HomeAssistantAuth {
             .build()
         return try {
             httpClient.newCall(request).execute().use { response ->
-                val instanceId = JSONObject(response.body?.string().orEmpty()).optString("instance_id")
-                (response.isSuccessful && instanceId.isNotBlank()).also { saved ->
+                val instanceId = runCatching {
+                    JSONObject(response.body?.string().orEmpty()).optNonBlankString("instance_id")
+                }.getOrNull()
+                (response.isSuccessful && instanceId != null).also { saved ->
                     if (saved) {
                         prefs(context).edit().putString("ha_instance_id", instanceId).apply()
                         endpoints(context)
@@ -1098,7 +1163,8 @@ object HomeAssistantAuth {
             val data = resp.body?.string().orEmpty()
             when {
                 resp.isSuccessful -> JSONObject(data)
-                resp.code == 404 || (resp.code == 400 && JSONObject(data).optString("message") == "Resource not found") -> null
+                resp.code == 404 || (resp.code == 400 &&
+                    runCatching { JSONObject(data).optNonBlankString("message") }.getOrNull() == "Resource not found") -> null
                 else -> error("Could not read the shared Home Assistant automation (HTTP ${resp.code})")
             }
         }
@@ -1192,13 +1258,15 @@ object HomeAssistantAuth {
         }
     }
 
+    private enum class RegistrationUpdateResult { UPDATED, NOT_FOUND, FAILED }
+
     private fun updateRegistration(
         context: Context,
         baseUrl: String,
         webhookId: String,
         pushUrl: String,
         fcmToken: String,
-    ): Boolean {
+    ): RegistrationUpdateResult {
         val payload = JSONObject().put("type", "update_registration").put(
             "data",
             JSONObject()
@@ -1215,9 +1283,13 @@ object HomeAssistantAuth {
             .build()
         return httpClient.newCall(req).execute().use { resp ->
             val body = try { resp.body?.string().orEmpty() } catch (_: Exception) { "" }
-            val valid = resp.isSuccessful && body.trim().startsWith("{")
-            Log.i("DoorbellCompanion", "updateRegistration -> HTTP ${resp.code} len=${body.length} valid=$valid")
-            valid
+            val result = when {
+                resp.code == 404 || resp.code == 410 -> RegistrationUpdateResult.NOT_FOUND
+                resp.isSuccessful && body.trim().startsWith("{") -> RegistrationUpdateResult.UPDATED
+                else -> RegistrationUpdateResult.FAILED
+            }
+            Log.i("DoorbellCompanion", "updateRegistration -> HTTP ${resp.code} len=${body.length} result=$result")
+            result
         }
     }
 

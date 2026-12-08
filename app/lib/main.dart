@@ -109,9 +109,22 @@ class DoorbellCompanionController extends ChangeNotifier {
   bool refreshing = false;
   bool disconnecting = false;
   bool _discoveryActive = false;
+  bool _disposed = false;
 
   /// Camera whose test ring is scheduled, if any.
   String? testPushCamera;
+
+  @override
+  void notifyListeners() {
+    if (!_disposed) super.notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _channel.setMethodCallHandler(null);
+    super.dispose();
+  }
 
   void _applyStatus(Map<Object?, Object?> raw) {
     loaded = true;
@@ -154,6 +167,8 @@ class DoorbellCompanionController extends ChangeNotifier {
         }
       case 'onOAuthCancelled':
         oauthProgress = null;
+        _discoveryActive = false;
+        startDiscovery();
         notifyListeners();
       case 'onOAuthError':
         oauthProgress = null;
@@ -647,7 +662,7 @@ class _StatusHero extends StatelessWidget {
     final scheme = theme.colorScheme;
     final total = status.doorbells.length;
     final active = status.enabledCount;
-    final ready = active > 0 && status.pushReady;
+    final ready = active > 0 && status.pushReady && status.notificationsGranted;
     final String title;
     final String detail;
     if (total == 0) {
@@ -656,6 +671,9 @@ class _StatusHero extends StatelessWidget {
     } else if (active == 0) {
       title = 'Doorbell calls paused';
       detail = 'All doorbells are turned off in Settings';
+    } else if (!status.notificationsGranted) {
+      title = 'Doorbell calls paused';
+      detail = 'Allow notifications below to receive calls';
     } else if (!status.pushReady) {
       title = status.pushError != null ? 'Doorbell calls paused' : 'Setting up doorbell calls…';
       detail = '$active of $total ${total == 1 ? 'doorbell' : 'doorbells'} selected';
@@ -958,8 +976,10 @@ class SettingsScreen extends StatelessWidget {
       final st = controller.status;
       final isAndroid = theme.platform == TargetPlatform.android;
 
-      return Scaffold(
-        appBar: AppBar(
+      return PopScope(
+        canPop: !controller.disconnecting,
+        child: Scaffold(
+          appBar: AppBar(
           title: const Text('Settings'),
           actions: [
             IconButton(
@@ -1108,6 +1128,7 @@ class SettingsScreen extends StatelessWidget {
             ],
           ),
         ),
+      ),
       );
     },
   );

@@ -472,12 +472,6 @@ final class HomeAssistant {
           required: false
         ))
       }
-      let iceIndex = phase2Requests.count
-      phase2Requests.append((
-        type: "camera/webrtc/get_client_config",
-        fields: ["entity_id": discovered[0].camera],
-        required: false
-      ))
       let capStartIndex = phase2Requests.count
       for bell in discovered {
         phase2Requests.append((
@@ -496,14 +490,16 @@ final class HomeAssistant {
       }
 
       let phase2 = try await socket.pipeline(phase2Requests)
-      if let iceConfig = phase2[iceIndex] as? JSON,
-         let servers = (iceConfig["configuration"] as? JSON)?["iceServers"] as? [JSON] {
-        saveICEServers(servers)
-      }
+      var savedICE = false
       for index in discovered.indices {
         let cap = phase2[capStartIndex + index] as? JSON
         discovered[index].talkback = cap?["two_way_audio"] as? Bool == true
         let clientConfig = phase2[configStartIndex + index] as? JSON
+        if !savedICE,
+           let servers = (clientConfig?["configuration"] as? JSON)?["iceServers"] as? [JSON] {
+          saveICEServers(servers)
+          savedICE = true
+        }
         discovered[index].dataChannel = clientConfig?["dataChannel"] as? String
         discovered[index].enabled = !disabled.contains(discovered[index].camera)
       }

@@ -158,12 +158,12 @@ object HomeAssistantPrewarm {
 class HomeAssistantRemote(
     private val context: Context,
     val cameraEntityId: String,
-    @Volatile private var onVideo: (VideoTrack) -> Unit = {},
-    @Volatile private var status: (String) -> Unit = {},
-    @Volatile private var onMicState: (Boolean) -> Unit = {},
-    @Volatile private var onSnapshot: (Bitmap) -> Unit = {},
     @Volatile private var ringSnapshotListener: ((Bitmap) -> Unit)? = null,
 ) {
+    @Volatile private var onVideo: (VideoTrack) -> Unit = {}
+    @Volatile private var status: (String) -> Unit = {}
+    @Volatile private var onMicState: (Boolean) -> Unit = {}
+    @Volatile private var onSnapshot: (Bitmap) -> Unit = {}
     private val executor = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private val timing = CallTiming.current
@@ -341,13 +341,17 @@ class HomeAssistantRemote(
                 schedule { reportSignInRequired() }
                 return@execute
             }
-            if (token != null) fetchSnapshotAsync(endpoints, token)
+            if (token != null) {
+                if (forceRefresh && !snapshotDelivered.get()) {
+                    cancelSnapshotCalls()
+                    snapshotStarted.set(false)
+                }
+                fetchSnapshotAsync(endpoints, token)
+            }
             schedule {
                 when {
-                    !forceRefresh && racingSockets.isEmpty() ->
-                        reportFailure("Could not reach Home Assistant", retryable = true)
                     token == null -> reportFailure("Could not refresh Home Assistant sign-in", retryable = true)
-                    forceRefresh -> {
+                    forceRefresh || racingSockets.isEmpty() -> {
                         armConnectionTimeout()
                         currentToken = token
                         openRacingWebSockets(endpoints)
@@ -543,7 +547,7 @@ class HomeAssistantRemote(
                     if (id == configMsgId) {
                         msg.optJSONObject("result")?.let { result ->
                             // Applies to this call if the peer is not built yet, otherwise to the next call.
-                            HomeAssistantAuth.saveDataChannel(context, cameraEntityId, result.optString("dataChannel"))
+                            HomeAssistantAuth.saveDataChannel(context, cameraEntityId, result.optNonBlankString("dataChannel"))
                         }
                         val iceArr = msg.optJSONObject("result")
                             ?.optJSONObject("configuration")
@@ -568,16 +572,16 @@ class HomeAssistantRemote(
                     val ev = msg.optJSONObject("event") ?: return
                     when (ev.optString("type")) {
                         "session" -> {
-                            val sid = ev.optString("session_id")
-                            if (sid.isNotBlank()) {
+                            val sid = ev.optNonBlankString("session_id")
+                            if (sid != null) {
                                 sessionId = sid
                                 timing?.mark("ha_session")
                                 flushLocalCandidates()
                             }
                         }
                         "answer" -> {
-                            val sdp = ev.optString("answer")
-                            if (sdp.isNotBlank() && !remoteDescriptionSet) {
+                            val sdp = ev.optNonBlankString("answer")
+                            if (sdp != null && !remoteDescriptionSet) {
                                 timing?.mark("ha_answer")
                                 serverAcceptsMic = answerAcceptsClientAudio(sdp)
                                 peer?.setRemoteDescription(object : SimpleSdpObserver() {
@@ -598,9 +602,8 @@ class HomeAssistantRemote(
                         }
                         "candidate" -> {
                             val candObj = ev.optJSONObject("candidate") ?: return
-                            val candStr = candObj.optString("candidate")
-                            if (candStr.isBlank()) return
-                            val sdpMid = candObj.optString("sdpMid").takeIf { it.isNotBlank() && it != "null" } ?: "0"
+                            val candStr = candObj.optNonBlankString("candidate") ?: return
+                            val sdpMid = candObj.optNonBlankString("sdpMid") ?: "0"
                             val mLine = if (candObj.has("sdpMLineIndex") && !candObj.isNull("sdpMLineIndex")) {
                                 candObj.optInt("sdpMLineIndex", 0)
                             } else 0
@@ -678,22 +681,24 @@ class HomeAssistantRemote(
                         }
                         MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO -> {
                             (transceiver.receiver.track() as? VideoTrack)?.let { track ->
-                                val first = AtomicBoolean(false)
-                                val sink = object : VideoSink {
-                                    override fun onFrame(frame: VideoFrame) {
-                                        if (first.compareAndSet(false, true)) {
-                                            firstFrameDecoded = true
-                                            if (!needsSnapshot()) cancelSnapshotCalls()
-                                            timing?.mark("first_frame_decoded")
-                                            schedule {
-                                                try { track.removeSink(this) } catch (_: Exception) {}
+                                schedule {
+                                    val first = AtomicBoolean(false)
+                                    val sink = object : VideoSink {
+                                        override fun onFrame(frame: VideoFrame) {
+                                            if (first.compareAndSet(false, true)) {
+                                                firstFrameDecoded = true
+                                                if (!needsSnapshot()) cancelSnapshotCalls()
+                                                timing?.mark("first_frame_decoded")
+                                                schedule {
+                                                    try { track.removeSink(this) } catch (_: Exception) {}
+                                                }
                                             }
                                         }
                                     }
+                                    track.addSink(sink)
+                                    currentVideoTrack = track
+                                    onVideo(track)
                                 }
-                                track.addSink(sink)
-                                currentVideoTrack = track
-                                onVideo(track)
                             }
                         }
                         else -> {}
@@ -871,10 +876,15 @@ class HomeAssistantRemote(
             val transceiver = audioTransceiver ?: return
             val src = WebRtcEngine.factory.createAudioSource(MediaConstraints())
             val track = WebRtcEngine.factory.createAudioTrack("ha-talkback-mic", src)
-            audioSource = src
-            localAudio = track
             val attached = transceiver.sender.setTrack(track, true)
-            track.setEnabled(attached && !micMuted)
+            if (attached) {
+                audioSource = src
+                localAudio = track
+                track.setEnabled(!micMuted)
+            } else {
+                try { track.dispose() } catch (_: Exception) {}
+                try { src.dispose() } catch (_: Exception) {}
+            }
             micAttached = attached
             onMicState(attached)
             Log.i("DoorbellCompanion", "HA talkback microphone attached: $attached")

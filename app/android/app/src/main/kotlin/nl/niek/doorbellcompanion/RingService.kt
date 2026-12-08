@@ -56,6 +56,10 @@ class RingService : FirebaseMessagingService() {
         val resolved = HomeAssistantAuth.resolveCameraForPush(this, message.data)
         val camId = resolved.first
         val doorbellName = resolved.second
+        if (camId != null && camId in HomeAssistantAuth.getDisabledCameraIds(this)) {
+            Log.i("DoorbellCompanion", "Ignoring doorbell push for disabled camera $camId")
+            return
+        }
         val editor = HomeAssistantAuth.prefs(this).edit()
             .putString("last_doorbell_name", doorbellName)
         if (camId != null) {
@@ -150,7 +154,7 @@ object RingNotification {
             main.postDelayed(runnable, RING_TIMEOUT_MS)
         }
         existingActivity?.let { activity ->
-            main.post { activity.updateUnansweredRing(ringId, doorbellName) }
+            main.post { activity.updateUnansweredRing(ringId, doorbellName, cameraEntityId) }
         }
         try {
             context.startForegroundService(
@@ -218,32 +222,40 @@ object RingNotification {
         }
     }
 
-    fun stop(context: Context) {
-        synchronized(this) {
-            ringTimeoutRunnable?.let(main::removeCallbacks)
-            ringTimeoutRunnable = null
-            activeRingId = 0L
-            activeCameraEntityId = null
-            activeSnapshot = null
-        }
+    fun hasAttachedActivityFor(cameraEntityId: String): Boolean = synchronized(this) {
+        val activity = activeCallActivity?.get()
+        activity != null && !activity.isFinishing && !activity.isDestroyed &&
+            activity.isShowingCamera(cameraEntityId)
+    }
+
+    private fun clearActiveRingLocked() {
+        ringTimeoutRunnable?.let(main::removeCallbacks)
+        ringTimeoutRunnable = null
+        activeRingId = 0L
+        activeCameraEntityId = null
+        activeSnapshot = null
+    }
+
+    private fun stopRingingUi(context: Context, cancelPrewarm: Boolean) {
+        if (cancelPrewarm) HomeAssistantPrewarm.cancel()
         context.stopService(Intent(context, RingtoneService::class.java))
         context.getSystemService(NotificationManager::class.java).cancel(ID)
+    }
+
+    fun stop(context: Context) {
+        synchronized(this) { clearActiveRingLocked() }
+        stopRingingUi(context, cancelPrewarm = false)
     }
 
     fun stopIfCurrent(context: Context, ringId: Long): Boolean {
         if (ringId == 0L) return false
         val stopped = synchronized(this) {
             if (activeRingId != ringId) return@synchronized false
-            ringTimeoutRunnable?.let(main::removeCallbacks)
-            ringTimeoutRunnable = null
-            activeRingId = 0L
-            activeCameraEntityId = null
-            activeSnapshot = null
+            clearActiveRingLocked()
             true
         }
         if (!stopped) return false
-        context.stopService(Intent(context, RingtoneService::class.java))
-        context.getSystemService(NotificationManager::class.java).cancel(ID)
+        stopRingingUi(context, cancelPrewarm = false)
         return true
     }
 
@@ -255,20 +267,14 @@ object RingNotification {
             if (!matchesAttached && !matchesRingId) {
                 return@synchronized false
             }
-            ringTimeoutRunnable?.let(main::removeCallbacks)
-            ringTimeoutRunnable = null
-            activeRingId = 0L
-            activeCameraEntityId = null
-            activeSnapshot = null
+            clearActiveRingLocked()
             activityToDismiss = activeCallActivity?.get()
             activeCallActivity = null
             activeCallActivityRingId = 0L
             true
         }
         if (!shouldStop) return
-        HomeAssistantPrewarm.cancel()
-        context.stopService(Intent(context, RingtoneService::class.java))
-        context.getSystemService(NotificationManager::class.java).cancel(ID)
+        stopRingingUi(context, cancelPrewarm = true)
         activityToDismiss?.let { target ->
             if (target !== activity) {
                 main.post { target.finishFromRingEnd() }
@@ -285,19 +291,14 @@ object RingNotification {
             doorbellName = activeDoorbellName
             snapshot = activeSnapshot
             activityToDismiss = if (activeCallActivityRingId == ringId) activeCallActivity?.get() else null
-            ringTimeoutRunnable = null
-            activeRingId = 0L
-            activeCameraEntityId = null
-            activeSnapshot = null
+            clearActiveRingLocked()
             if (activeCallActivityRingId == ringId) {
                 activeCallActivity = null
                 activeCallActivityRingId = 0L
             }
         }
         Log.i("DoorbellCompanion", "Doorbell ring timed out unanswered")
-        HomeAssistantPrewarm.cancel()
-        context.stopService(Intent(context, RingtoneService::class.java))
-        context.getSystemService(NotificationManager::class.java).cancel(ID)
+        stopRingingUi(context, cancelPrewarm = true)
         activityToDismiss?.finishFromRingEnd()
         showMissedCall(context, doorbellName, snapshot)
     }
@@ -470,7 +471,6 @@ object RingNotification {
             .setContentTitle("$doorbellName ringing")
             .setContentText("Someone is at the door")
             .setCategory(Notification.CATEGORY_CALL)
-            .setPriority(Notification.PRIORITY_MAX)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setContentIntent(pending)
             .setFullScreenIntent(pending, true)
@@ -516,7 +516,7 @@ class RingtoneService : Service() {
         val ringId = intent?.getLongExtra(RingNotification.EXTRA_RING_ID, 0L) ?: 0L
         val notification = RingNotification.build(this, true, doorbellName, cameraEntityId, ringId = ringId)
         ringingStartId = startId
-        if (cameraEntityId != null) {
+        if (cameraEntityId != null && !RingNotification.hasAttachedActivityFor(cameraEntityId)) {
             HomeAssistantPrewarm.start(this, cameraEntityId) { snapshot ->
                 RingNotification.recordSnapshot(ringId, snapshot)
                 val thumbnail = ThumbnailUtils.extractThumbnail(
