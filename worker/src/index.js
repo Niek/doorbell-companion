@@ -1,10 +1,14 @@
 const APP_ID = 'nl.niek.doorbellcompanion';
 const CAMERA_ENTITY_RE = /^camera\.[a-z0-9_]+$/;
 const APNS_TOKEN_RE = /^(sandbox|production):((?:[a-fA-F0-9]{2}){16,128})$/;
+const ANDROID_TOKEN_RE = /^\S{16,4096}$/;
+const EVENT_MS_RE = /^\d{1,16}$/;
+const UPSTREAM_TIMEOUT_MS = 10_000;
 const encoder = new TextEncoder();
 
 let cachedToken = '';
 let tokenExpiresAt = 0;
+let pendingTokenPromise = null;
 const apnsTokens = new Map();
 
 const b64url = (data) =>
@@ -34,10 +38,11 @@ function validateDoorbellPush(body, expectedAppId) {
   ) {
     return { error: Response.json({ error: 'Invalid doorbell call payload' }, { status: 400 }) };
   }
+  const rawEventMs = data.event_ms !== undefined && data.event_ms !== null ? String(data.event_ms) : '';
   return {
     cameraEntityId: data.camera_entity_id,
     doorbellName: String(data.doorbell_name || body.title || 'Doorbell').slice(0, 100),
-    eventMs: data.event_ms ? String(data.event_ms) : undefined,
+    eventMs: EVENT_MS_RE.test(rawEventMs) ? rawEventMs : undefined,
   };
 }
 
@@ -45,42 +50,54 @@ async function getAccessToken({ client_email, private_key }) {
   if (cachedToken && Date.now() < tokenExpiresAt - 60_000) {
     return { token: cachedToken, cacheHit: true };
   }
+  if (pendingTokenPromise) {
+    return { token: await pendingTokenPromise, cacheHit: true };
+  }
 
-  const now = Math.floor(Date.now() / 1000);
-  const unsigned = [
-    { alg: 'RS256', typ: 'JWT' },
-    {
-      iss: client_email,
-      scope: 'https://www.googleapis.com/auth/firebase.messaging',
-      aud: 'https://oauth2.googleapis.com/token',
-      iat: now,
-      exp: now + 3600,
-    },
-  ].map((part) => b64url(JSON.stringify(part))).join('.');
+  pendingTokenPromise = (async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const unsigned = [
+      { alg: 'RS256', typ: 'JWT' },
+      {
+        iss: client_email,
+        scope: 'https://www.googleapis.com/auth/firebase.messaging',
+        aud: 'https://oauth2.googleapis.com/token',
+        iat: now,
+        exp: now + 3600,
+      },
+    ].map((part) => b64url(JSON.stringify(part))).join('.');
 
-  const pem = private_key.replace(/-----[^-]+-----|\s/g, '');
-  const key = await crypto.subtle.importKey(
-    'pkcs8',
-    Uint8Array.from(atob(pem), (c) => c.charCodeAt(0)),
-    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
-    false,
-    ['sign'],
-  );
-  const signature = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, encoder.encode(unsigned));
+    const pem = private_key.replace(/-----[^-]+-----|\s/g, '');
+    const key = await crypto.subtle.importKey(
+      'pkcs8',
+      Uint8Array.from(atob(pem), (c) => c.charCodeAt(0)),
+      { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+      false,
+      ['sign'],
+    );
+    const signature = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, encoder.encode(unsigned));
 
-  const res = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    body: new URLSearchParams({
-      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
-      assertion: `${unsigned}.${b64url(signature)}`,
-    }),
-  });
-  if (!res.ok) throw new Error(`Google authentication failed: ${res.status}`);
+    const res = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      body: new URLSearchParams({
+        grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+        assertion: `${unsigned}.${b64url(signature)}`,
+      }),
+    });
+    if (!res.ok) throw new Error(`Google authentication failed: ${res.status}`);
 
-  const { access_token, expires_in } = await res.json();
-  cachedToken = access_token;
-  tokenExpiresAt = Date.now() + expires_in * 1000;
-  return { token: cachedToken, cacheHit: false };
+    const { access_token, expires_in } = await res.json();
+    cachedToken = access_token;
+    tokenExpiresAt = Date.now() + expires_in * 1000;
+    return cachedToken;
+  })();
+
+  try {
+    return { token: await pendingTokenPromise, cacheHit: false };
+  } finally {
+    pendingTokenPromise = null;
+  }
 }
 
 async function getAPNSToken({ team_id, key_id, private_key }) {
@@ -132,12 +149,14 @@ async function sendIOS(body, pushToken, env, receivedAt) {
   });
 
   try {
-    const auth = await getAPNSToken(JSON.parse(config));
+    const apnsConfig = JSON.parse(config);
+    const auth = await getAPNSToken(apnsConfig);
     cacheHit = auth.cacheHit;
     sendStart = performance.now();
     const host = sandbox ? 'api.sandbox.push.apple.com' : 'api.push.apple.com';
     const response = await fetch(`https://${host}/3/device/${token[2]}`, {
       method: 'POST',
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
       headers: {
         authorization: `bearer ${auth.token}`,
         'content-type': 'application/json',
@@ -156,6 +175,9 @@ async function sendIOS(body, pushToken, env, receivedAt) {
       }),
     });
     if (response.ok) return pushResponse({ success: true }, 200);
+    if (response.status === 401 || response.status === 403) {
+      apnsTokens.delete(`${apnsConfig.team_id}:${apnsConfig.key_id}`);
+    }
     const reason = (await response.json().catch(() => null))?.reason;
     console.error('APNs VoIP send failed', response.status, reason);
   } catch (error) {
@@ -167,6 +189,9 @@ async function sendIOS(body, pushToken, env, receivedAt) {
 async function sendAndroid(body, pushToken, env, receivedAt) {
   const validated = validateDoorbellPush(body, env.APP_ID || APP_ID);
   if (validated.error) return validated.error;
+  if (!ANDROID_TOKEN_RE.test(pushToken)) {
+    return Response.json({ error: 'Invalid Android push_token' }, { status: 400 });
+  }
   if (!env.FIREBASE_SERVICE_ACCOUNT) {
     return Response.json({ error: 'Firebase is not configured' }, { status: 503 });
   }
@@ -196,6 +221,7 @@ async function sendAndroid(body, pushToken, env, receivedAt) {
       `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(serviceAccount.project_id)}/messages:send`,
       {
         method: 'POST',
+        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
         headers: { Authorization: `Bearer ${auth.token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({
           message: {
@@ -207,6 +233,10 @@ async function sendAndroid(body, pushToken, env, receivedAt) {
       },
     );
     if (!res.ok) {
+      if (res.status === 401 || res.status === 403) {
+        cachedToken = '';
+        tokenExpiresAt = 0;
+      }
       console.error('FCM /push send failed', res.status, await res.text());
       return pushResponse({ error: 'Firebase send failed' }, 502);
     }

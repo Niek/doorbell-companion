@@ -61,7 +61,7 @@ function checkFlutter() {
 // --- Artifact version validators ---
 
 export function readAabManifest(aabPath) {
-  if (!fs.existsSync(aabPath)) die(`Missing ${aabPath}`);
+  if (!fs.existsSync(aabPath)) throw new Error(`Missing ${aabPath}`);
   const buf = execFileSync('unzip', ['-p', aabPath, 'base/manifest/AndroidManifest.xml'], { maxBuffer: 16 * 1024 * 1024 });
   const readVarint = (b, o) => {
     let v = 0n, s = 0n;
@@ -241,14 +241,37 @@ export function createAscClient(cfg = loadAscConfig(), baseUrl = ASC_BASE) {
     return `${unsigned}.${sig.toString('base64url')}`;
   };
   const req = async (method, p, body) => {
-    const res = await fetch(p.startsWith('http') ? p : `${baseUrl}${p}`, {
-      method,
-      headers: { Authorization: `Bearer ${jwt()}`, 'Content-Type': 'application/json' },
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
-    const text = await res.text();
-    if (!res.ok) throw new Error(`ASC ${method} ${p} -> HTTP ${res.status}: ${text}`);
-    return text ? JSON.parse(text) : null;
+    const maxAttempts = method === 'GET' ? 3 : 1;
+    let lastError;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const res = await fetch(p.startsWith('http') ? p : `${baseUrl}${p}`, {
+          method,
+          signal: AbortSignal.timeout(30_000),
+          headers: { Authorization: `Bearer ${jwt()}`, 'Content-Type': 'application/json' },
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+        });
+        const text = await res.text();
+        if (!res.ok) {
+          const err = new Error(`ASC ${method} ${p} -> HTTP ${res.status}: ${text}`);
+          if (attempt < maxAttempts && res.status >= 500) {
+            lastError = err;
+            await sleep(attempt * 1_500);
+            continue;
+          }
+          throw err;
+        }
+        return text ? JSON.parse(text) : null;
+      } catch (err) {
+        if (attempt < maxAttempts && !String(err?.message).startsWith('ASC ')) {
+          lastError = err;
+          await sleep(attempt * 1_500);
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastError;
   };
   const paginate = async (p) => {
     const items = [];
@@ -473,7 +496,7 @@ async function releaseIos({ version, build }, opts) {
 // --- CLI ---
 
 async function main() {
-  const opts = { android: true, ios: true, check: false, skipBuild: false, noWait: false, retryIosUpload: false, allowDirty: false, notes: '' };
+  const opts = { android: false, ios: false, check: false, skipBuild: false, noWait: false, retryIosUpload: false, allowDirty: false, notes: '' };
   for (const arg of process.argv.slice(2)) {
     if (arg === '-h' || arg === '--help') {
       const lines = fs.readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1);
@@ -481,8 +504,8 @@ async function main() {
       console.log(header.map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
       return;
     }
-    if (arg === '--android') { opts.android = true; opts.ios = false; }
-    else if (arg === '--ios') { opts.android = false; opts.ios = true; }
+    if (arg === '--android') opts.android = true;
+    else if (arg === '--ios') opts.ios = true;
     else if (arg === '--check') opts.check = true;
     else if (arg === '--skip-build') opts.skipBuild = true;
     else if (arg === '--no-wait') opts.noWait = true;
@@ -491,6 +514,10 @@ async function main() {
     else if (arg.startsWith('-')) die(`Unknown option: ${arg}`, 2);
     else if (opts.notes) die(`Unexpected extra argument: ${arg}`, 2);
     else opts.notes = arg;
+  }
+  if (!opts.android && !opts.ios) {
+    opts.android = true;
+    opts.ios = true;
   }
 
   const target = parsePubspec();
@@ -518,6 +545,9 @@ async function main() {
   }
   checkFlutter();
   if (opts.android) {
+    if (process.env.RELAY_BASE_URL) {
+      die(`Refusing to release to Google Play with RELAY_BASE_URL set (${process.env.RELAY_BASE_URL}). Unset it first.`);
+    }
     if (!capture('gplay', ['auth', 'status', '--account', GPLAY_ACCOUNT]).includes('keyring')) {
       console.error(`Warning: gplay account ${GPLAY_ACCOUNT} is not using keyring backend.`);
     }

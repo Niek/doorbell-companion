@@ -1,5 +1,6 @@
 import worker from './src/index.js';
 
-const port = Number(Deno.env.get('PORT') || 8787);
+const env = Deno.env.toObject();
+const port = Number(env.PORT || 8787);
 
-Deno.serve({ port }, (request) => worker.fetch(request, Deno.env.toObject()));
+Deno.serve({ port }, (request) => worker.fetch(request, env));

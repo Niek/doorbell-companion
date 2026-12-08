@@ -1,7 +1,3 @@
 .DS_Store
 /.env
 /.codex-attachments/
-app/android/local.properties
-worker/.env
-worker/.dev.vars
-worker/.wrangler/

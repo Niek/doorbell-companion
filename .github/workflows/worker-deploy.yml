@@ -3,17 +3,45 @@ name: Deploy Worker
 on:
   push:
     branches: [main]
+    paths:
+      - 'worker/**'
+      - '.github/workflows/worker-deploy.yml'
+  pull_request:
+    paths:
+      - 'worker/**'
+      - '.github/workflows/worker-deploy.yml'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: doorbell-companion-worker-production
-  cancel-in-progress: false
+  group: doorbell-companion-worker-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  check:
+    name: Test and dry-run Worker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run Worker tests
+        working-directory: worker
+        run: node --test index.test.mjs
+
+      - name: Dry-run Worker bundle
+        working-directory: worker
+        run: npx --yes wrangler@4.169.1 deploy --dry-run
+
   deploy:
     name: Deploy doorbell-companion
+    needs: check
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 

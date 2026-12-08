@@ -11,3 +11,6 @@ http:
     - 66.241.125.76 # Fly appends this app's shared IPv4 to X-Forwarded-For.
 
 automation: !include automations.yaml
+
+go2rtc:
+  url: http://127.0.0.1:1984
