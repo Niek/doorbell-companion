@@ -35,7 +35,7 @@ Doorbell Companion rings your phone like a real call instead—a full-screen cal
 ### Requirements
 
 - **Phone:** Android 8.1+ with Google Play Services, or iOS 15+.
-- **Home Assistant:** A WebRTC-compatible camera stream and a doorbell press entity Home Assistant can detect.
+- **Home Assistant:** A camera and a doorbell press entity on the same device. Live video requires a WebRTC-compatible stream. See [doorbell compatibility](#doorbell-compatibility).
 - **Away from home:** An external Home Assistant URL configured for remote calls.
 
 ### Quick start
@@ -59,22 +59,23 @@ Before uninstalling, use **Settings → Home Assistant → Disconnect** and wait
 
 ## Doorbell compatibility
 
-Based on Home Assistant Core [2026.11.3](https://github.com/home-assistant/core/tree/2026.11.3/homeassistant/components) and [2026.12.0b2](https://github.com/home-assistant/core/tree/2026.12.0b2/homeassistant/components) (not every model has been hardware-tested):
+Checked against Home Assistant Core [2026.12.2](https://github.com/home-assistant/core/tree/2026.12.2/homeassistant/components). Support varies by model. We haven't tested every doorbell on hardware.
 
 | Home Assistant integration | Audio | Setup and notes |
 | --- | --- | --- |
-| [Reolink](https://www.home-assistant.io/integrations/reolink/) | Two-way (supported models) | Keep the default RTSP protocol. |
-| [Tapo (Marketplace)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=JurajNyiri&repository=HomeAssistant-Tapo-Control&category=integration) | Two-way (preview) | Enable **Native WebRTC (experimental)** ([setup guide](https://github.com/JurajNyiri/HomeAssistant-Tapo-Control#two-way-audio-preview)). |
-| [Matter](https://www.home-assistant.io/integrations/matter/) | Two-way (supported models) | Requires Matter 1.5 and Matter Server 9.3.0+. Snapshots, WebRTC, and talkback work, but rings aren't auto-detected yet ([Core #175875](https://github.com/home-assistant/core/pull/175875)): rename the `event.*` button entity to end in `_doorbell`, or pair a [separate button](#camera-and-a-separate-button). |
-| [UniFi Protect](https://www.home-assistant.io/integrations/unifiprotect/) | Listen only | Set up with a local user (not API key only), or rings won't be detected. Talkback tracked in go2rtc [#2798](https://github.com/AlexxIT/go2rtc/pull/2798). |
-| [Ring](https://www.home-assistant.io/integrations/ring/) | Listen only / Two-way (beta) | Keep **Last recording** disabled. Two-way audio added in [Core #190763](https://github.com/home-assistant/core/pull/190763). |
-| [Google Nest](https://www.home-assistant.io/integrations/nest/) | Listen only | Newer WebRTC models (such as the battery doorbell) are untested and show a placeholder until video starts ([snapshots proposed](https://github.com/home-assistant/core/pull/194637)). |
-| [Axis I8116-E](https://www.home-assistant.io/integrations/axis/) | Listen only | Enable audio in the stream profile. |
-| [DoorBird](https://www.home-assistant.io/integrations/doorbird/) | None | Ring and live video; DoorBird's video stream has no audio ([Architecture #1573](https://github.com/home-assistant/architecture/discussions/1573)). |
-| [HomeKit Device](https://www.home-assistant.io/integrations/homekit_controller/) | None | Ring and snapshots; live video and talkback proposed in [Core #194068](https://github.com/home-assistant/core/pull/194068). |
+| [Reolink](https://www.home-assistant.io/integrations/reolink/) | Two-way | Use a live stream such as **Fluent** and set **Protocol** to **RTSP** for talkback. The **Visitor** sensor detects rings. |
+| [Ring](https://www.home-assistant.io/integrations/ring/) | Two-way | Use **Live view** and leave **Last recording** disabled. Talkback requires a model that supports it in the Ring app. |
+| [Tapo (Marketplace)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=JurajNyiri&repository=HomeAssistant-Tapo-Control&category=integration) | Two-way (preview) | Set **Live view mode** to **Native WebRTC (experimental)** and configure the **Cloud Password** for [talkback](https://github.com/JurajNyiri/HomeAssistant-Tapo-Control#two-way-audio-preview). Press the doorbell once to discover its sensor. |
+| [Matter](https://www.home-assistant.io/integrations/matter/) | Two-way | Requires Matter 1.5+ and Matter Server app 9.3.0+ (container 1.5.0+). For [ring detection](https://github.com/home-assistant/core/pull/197906), change the button's `event.*` ID on the same device to end in `_doorbell` and tap refresh. If unavailable, pair a [separate button](#camera-and-a-separate-button). |
+| [UniFi Protect](https://www.home-assistant.io/integrations/unifiprotect/) | Listen only | Choose **API key and local user** for ring detection. Enable an RTSPS stream in Protect. [Talkback proposal](https://github.com/AlexxIT/go2rtc/pull/2798). |
+| [Google Nest](https://www.home-assistant.io/integrations/nest/) | Listen only | WebRTC models such as the battery doorbell are untested in Doorbell Companion. Home Assistant shows a [placeholder](https://github.com/home-assistant/core/pull/194637) until video starts. |
+| [Axis I8116-E](https://www.home-assistant.io/integrations/axis/) | Listen only | Enable audio in the selected stream profile. |
+| [DoorBird](https://www.home-assistant.io/integrations/doorbird/) | None | Use the **Live** camera. DoorBird provides [audio separately](https://github.com/home-assistant/architecture/discussions/1573) from its video stream. |
+| [HomeKit Device](https://www.home-assistant.io/integrations/homekit_controller/) | None | **Snapshot only.** Ring events are supported. [Live video and talkback proposal](https://github.com/home-assistant/core/pull/194068). |
+| [August](https://www.home-assistant.io/integrations/august/) and [Yale Home](https://www.home-assistant.io/integrations/yale/) | None | **Snapshot only.** Video doorbells report rings, but the latest saved image may predate the ring. |
 
 > [!NOTE]
-> For two-way audio, enable **Settings → System → Labs → Two-way audio** in Home Assistant.
+> For [two-way audio](https://www.home-assistant.io/integrations/camera/#two-way-audio), enable **Settings → System → Labs → Two-way audio** in Home Assistant. Then open **Settings** in Doorbell Companion and tap refresh.
 
 <details>
 <summary>Custom or unlisted doorbells: how auto-discovery matches entities</summary>
@@ -98,6 +99,20 @@ Doorbell Companion pairs a camera with a button on the same Home Assistant devic
 2. In Doorbell Companion, open **Settings** and tap refresh.
 
 **Button only fires events (no on/off sensor)?** Create a [Toggle helper](https://www.home-assistant.io/integrations/input_boolean/), add an automation that turns it on and back off when the button is pressed, and use that `input_boolean.*` entity in **State** above.
+
+## Troubleshooting
+
+### The snapshot loads, but live video times out away from home
+
+Tap **View** on your home Wi-Fi, then try again on mobile data. If video only works at home, the network may be blocking the direct WebRTC connection. A Cloudflare Tunnel can carry the snapshot, but live audio and video use a separate connection.
+
+A TURN relay gives WebRTC a fallback when a direct connection fails. To use Cloudflare, [create a TURN key](https://developers.cloudflare.com/realtime/turn/generate-credentials/) and install [Cloudflare TURN](https://github.com/luiscast84/ha-cloudflare-turn) from the Home Assistant Marketplace. Add the integration under **Settings → Devices & services** and enter the key ID and secret. The integration renews credentials automatically.
+
+Tap **View** again on the network where it failed. No changes are needed in Doorbell Companion.
+
+### I can't talk back
+
+Check the **Audio** column and setup notes in the [doorbell compatibility table](#doorbell-compatibility). If your model supports talkback, enable **Settings → System → Labs → Two-way audio** in Home Assistant. In Doorbell Companion, open **Settings**, allow microphone access and tap refresh.
 
 ## How it works
 
