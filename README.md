@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="https://play.google.com/apps/testing/nl.niek.doorbellcompanion"><img src="docs/badges/google-play.svg" height="44" alt="Join the Google Play open test for Android"></a>
+  <a href="https://play.google.com/store/apps/details?id=nl.niek.doorbellcompanion"><img src="docs/badges/google-play.svg" height="44" alt="Get Doorbell Companion on Google Play"></a>
   <a href="https://testflight.apple.com/join/tQCjCUU6"><img src="docs/badges/testflight.svg" height="44" alt="Join the TestFlight beta for iPhone and iPad"></a>
 </p>
 
