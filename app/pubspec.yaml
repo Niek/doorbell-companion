@@ -1,7 +1,7 @@
 name: doorbell_companion
 description: "Doorbell calls for Home Assistant on Android and iOS."
 publish_to: 'none'
-version: 1.0.15+18
+version: 1.0.16+19
 
 environment:
   sdk: ^3.14.0
