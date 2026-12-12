@@ -93,6 +93,9 @@ import UserNotifications
           result(status())
         } catch { result(flutterError(error)) }
       }
+    case "setFollowMotion":
+      UserDefaults.standard.set(arguments["enabled"] as? Bool == true, forKey: "followMotion")
+      result(status())
     case "setDoorbellEnabled":
       if let camera = arguments["cameraEntityId"] as? String, let enabled = arguments["enabled"] as? Bool {
         home.setEnabled(camera, enabled)
@@ -195,6 +198,7 @@ import UserNotifications
     var value: JSON = [
       "haConnected": home.url != nil, "haUrl": home.url?.absoluteString ?? "",
       "doorbells": home.doorbells.map(\.flutterValue),
+      "followMotion": UserDefaults.standard.bool(forKey: "followMotion"),
       "microphoneGranted": AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
       "pushReady": pushReady,
     ]

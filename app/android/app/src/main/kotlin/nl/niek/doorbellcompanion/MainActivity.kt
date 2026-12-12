@@ -167,6 +167,12 @@ class MainActivity : FlutterActivity() {
                     }
                 }
 
+                "setFollowMotion" -> {
+                    val enabled = call.argument<Boolean>("enabled") == true
+                    HomeAssistantAuth.prefs(this).edit().putBoolean("followMotion", enabled).apply()
+                    result.success(buildStatusMap())
+                }
+
                 "setDoorbellEnabled" -> {
                     val entityId = call.argument<String>("cameraEntityId")
                     val enabled = call.argument<Boolean>("enabled") ?: true
@@ -360,6 +366,7 @@ class MainActivity : FlutterActivity() {
             "haConnected" to haConnected,
             "haUrl" to haUrl,
             "doorbells" to doorbellMaps,
+            "followMotion" to prefs.getBoolean("followMotion", false),
             "notificationsGranted" to notifGranted,
             "microphoneGranted" to micGranted,
             "fullScreenGranted" to fullScreenGranted,

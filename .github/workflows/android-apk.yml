@@ -61,6 +61,12 @@ jobs:
       - name: Analyze Dart code
         run: flutter analyze
 
+      - name: Test Flutter UI and shared motion tracker
+        run: |
+          flutter test --no-pub
+          cc -std=c11 -Wall -Wextra -Werror motion/MotionTrackerTest.c -lm -o "$RUNNER_TEMP/motion-test"
+          "$RUNNER_TEMP/motion-test"
+
       - name: Build APK
         run: |
           install -D ../.github/gradle/maven-central-mirror.init.gradle \

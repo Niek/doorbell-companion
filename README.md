@@ -24,6 +24,7 @@ Doorbell Companion rings your phone like a real call instead—a full-screen cal
 
 - **Rings like a real call.** High-priority FCM and APNs VoIP pushes break through immediately instead of landing as a quiet notification.
 - **Instant video.** Displays a snapshot right away, pre-warms WebRTC while ringing so live video takes over at the first frame, and races your local and external Home Assistant addresses in parallel.
+- **Follow motion.** Turn on **Settings → Video → Follow motion** to pan toward nearby movement without changing the zoom. Processing stays on your phone. Tap the video to see the full frame and pause tracking.
 - **Two-way audio.** Hear visitors immediately, and talk back when your camera supports two-way audio.
 - **Zero-config onboarding.** Finds Home Assistant on your Wi-Fi, signs in via Home Assistant's own login page, and creates one shared ring automation for every phone in your household.
 - **Per-phone doorbell toggles.** Choose which doorbells ring each phone independently in **Settings**.

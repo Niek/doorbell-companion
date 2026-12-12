@@ -29,6 +29,12 @@ android {
     compileSdk = 37
     ndkVersion = flutter.ndkVersion
 
+    externalNativeBuild {
+        ndkBuild {
+            path = file("src/main/jni/Android.mk")
+        }
+    }
+
     buildFeatures {
         buildConfig = true
     }

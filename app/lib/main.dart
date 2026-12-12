@@ -49,6 +49,7 @@ class AppStatus {
     this.notificationsGranted = true,
     this.microphoneGranted = false,
     this.fullScreenGranted = true,
+    this.followMotion = false,
     this.pushReady = false,
     this.pushError,
     this.snapshotNotifications,
@@ -61,6 +62,7 @@ class AppStatus {
   final bool notificationsGranted;
   final bool microphoneGranted;
   final bool fullScreenGranted;
+  final bool followMotion;
   final bool pushReady;
   final String? pushError;
 
@@ -85,6 +87,7 @@ class AppStatus {
       notificationsGranted: map['notificationsGranted'] != false,
       microphoneGranted: map['microphoneGranted'] == true,
       fullScreenGranted: map['fullScreenGranted'] != false,
+      followMotion: map['followMotion'] == true,
       pushReady: map['pushReady'] == true,
       pushError: map['pushError'] as String?,
       snapshotNotifications: map['snapshotNotifications'] as String?,
@@ -233,6 +236,16 @@ class DoorbellCompanionController extends ChangeNotifier {
       return null;
     } on PlatformException catch (e) {
       return e.message ?? 'Could not update the doorbell';
+    }
+  }
+
+  Future<String?> setFollowMotion(bool enabled) async {
+    try {
+      final raw = await _channel.invokeMapMethod<Object?, Object?>('setFollowMotion', {'enabled': enabled});
+      if (raw != null) _applyStatus(raw);
+      return null;
+    } on PlatformException catch (e) {
+      return e.message ?? 'Could not update video settings';
     }
   }
 
@@ -1042,6 +1055,22 @@ class SettingsScreen extends StatelessWidget {
                   'Doorbells that are on ring this phone through a Home Assistant automation.',
                   style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
                 ),
+              ),
+              const SizedBox(height: 28),
+              const _SectionHeader('Video'),
+              _DividedCard(
+                children: [
+                  SwitchListTile(
+                    secondary: const Icon(Icons.center_focus_strong),
+                    title: const Text('Follow motion'),
+                    subtitle: const Text('Keep nearby movement in view when video fills the screen.'),
+                    value: st.followMotion,
+                    onChanged: (enabled) async {
+                      final err = await controller.setFollowMotion(enabled);
+                      if (err != null && context.mounted) _showMessage(context, err);
+                    },
+                  ),
+                ],
               ),
               if (st.ringtone != null) ...[
                 const SizedBox(height: 28),

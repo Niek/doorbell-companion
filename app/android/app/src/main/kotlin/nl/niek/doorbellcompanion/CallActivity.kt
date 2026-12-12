@@ -64,6 +64,7 @@ class CallActivity : Activity() {
 
     private var haRemote: HomeAssistantRemote? = null
     private var remoteTrack: VideoTrack? = null
+    private var motion: MotionSink? = null
     private var audioFocusRequest: AudioFocusRequest? = null
     private var activeCameraEntityId: String = ""
     private var rendererInitialized = false
@@ -147,6 +148,15 @@ class CallActivity : Activity() {
         }
         remoteVideo.setScalingType(videoScale)
         snapshotView.scaleType = imageScale
+        updateMotion()
+    }
+
+    private fun updateMotion() {
+        motion?.close()
+        motion = null
+        if (fillScreen && firstFrameRendered && HomeAssistantAuth.prefs(this).getBoolean("followMotion", false)) {
+            motion = remoteTrack?.let { MotionSink(it, remoteVideo) }
+        }
     }
 
     private fun dismissCall() {
@@ -455,6 +465,7 @@ class CallActivity : Activity() {
 
     private fun closeCameraConnection() {
         firstFrameRendered = false
+        updateMotion()
         val previous = haRemote
         haRemote = null
         remoteTrack?.removeSink(remoteVideo)
@@ -524,6 +535,7 @@ class CallActivity : Activity() {
                     if (isCurrent()) {
                         firstFrameRendered = true
                         snapshotView.visibility = View.GONE
+                        updateMotion()
                         setStatus(String.format("Live · %.1f s", ms / 1000.0), live = true)
                     }
                 }
@@ -543,6 +555,7 @@ class CallActivity : Activity() {
                         remoteTrack?.removeSink(remoteVideo)
                         remoteTrack = track
                         track.addSink(remoteVideo)
+                        updateMotion()
                         if (!firstFrameRendered && snapshotView.visibility != View.VISIBLE) {
                             setStatus("Starting live video…")
                         }

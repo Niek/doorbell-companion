@@ -520,6 +520,56 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
   nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {}
 }
 
+/// Samples the full track independently of the Metal renderer. Never queue stale frames.
+private final class MotionSink: NSObject, RTCVideoRenderer {
+  private let available = DispatchSemaphore(value: 1)
+  private var nextSample: Int64 = 0
+  private var tracker = MotionTracker()
+  var onFocus: (@MainActor (MotionSink, CGPoint) -> Void)?
+
+  func setSize(_ size: CGSize) {}
+
+  func renderFrame(_ frame: RTCVideoFrame?) {
+    guard let frame, available.wait(timeout: .now()) == .success else { return }
+    let ms = Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000)
+    guard ms >= nextSample else {
+      available.signal()
+      return
+    }
+    nextSample = ms + 190
+    DispatchQueue.global(qos: .userInitiated).async { [self] in
+      defer { available.signal() }
+      sample(frame, ms: ms)
+      let point = CGPoint(x: CGFloat(tracker.x), y: CGFloat(tracker.y))
+      DispatchQueue.main.async { [self] in onFocus?(self, point) }
+    }
+  }
+
+  private func sample(_ frame: RTCVideoFrame, ms: Int64) {
+    let rotation = Int32(frame.rotation.rawValue)
+    if let buffer = frame.buffer as? RTCCVPixelBuffer, CVPixelBufferIsPlanar(buffer.pixelBuffer) {
+      // Read only luma on hardware-decoded frames, respecting any decoder crop.
+      let pixels = buffer.pixelBuffer
+      guard CVPixelBufferLockBaseAddress(pixels, .readOnly) == kCVReturnSuccess else { return }
+      defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
+      guard let base = CVPixelBufferGetBaseAddressOfPlane(pixels, 0),
+            buffer.cropX >= 0, buffer.cropY >= 0, buffer.cropWidth > 0, buffer.cropHeight > 0,
+            Int(buffer.cropX) + Int(buffer.cropWidth) <= CVPixelBufferGetWidthOfPlane(pixels, 0),
+            Int(buffer.cropY) + Int(buffer.cropHeight) <= CVPixelBufferGetHeightOfPlane(pixels, 0)
+      else { return }
+      let stride = CVPixelBufferGetBytesPerRowOfPlane(pixels, 0)
+      let offset = Int(buffer.cropY) * stride + Int(buffer.cropX)
+      motionSample(&tracker, base.advanced(by: offset).assumingMemoryBound(to: UInt8.self),
+                   Int32(stride), buffer.cropWidth, buffer.cropHeight, rotation, ms)
+    } else {
+      let buffer = frame.buffer.toI420()
+      withExtendedLifetime(buffer) {
+        motionSample(&tracker, buffer.dataY, buffer.strideY, buffer.width, buffer.height, rotation, ms)
+      }
+    }
+  }
+}
+
 @MainActor
 final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
   private let call: CameraCall
@@ -534,6 +584,13 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
   private let topShade = GradientView(colors: [UIColor(white: 0, alpha: 0.7), .clear])
   private let bottomShade = GradientView(colors: [.clear, UIColor(white: 0, alpha: 0.75)])
   private var track: RTCVideoTrack?
+  private var motion: MotionSink?
+  private var videoSize = CGSize.zero
+  private var focus = CGPoint(x: 0.5, y: 0.5)
+  private var pan = MotionPan()
+  private var panViewport = CGSize.zero
+  private var displayLink: CADisplayLink?
+  private var lastFrame: CFTimeInterval = 0
   private var fillsScreen = true
   private var live = false
 
@@ -638,6 +695,8 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
   }
 
   func detach() {
+    stopMotion()
+    videoSize = .zero
     if let video {
       track?.remove(video)
       video.removeFromSuperview()
@@ -657,12 +716,88 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
 
   @objc private func toggleContentMode() {
     fillsScreen.toggle()
+    updateMotion()
     UIView.animate(withDuration: 0.2) { self.applyContentMode() }
+  }
+
+  private func stopMotion() {
+    displayLink?.invalidate()
+    displayLink = nil
+    pan = MotionPan()
+    panViewport = .zero
+    if let motion { track?.remove(motion) }
+    motion = nil
+    focus = CGPoint(x: 0.5, y: 0.5)
+  }
+
+  private func updateMotion() {
+    stopMotion()
+    guard fillsScreen, let track, videoSize != .zero,
+          UserDefaults.standard.bool(forKey: "followMotion") else { return }
+    let sink = MotionSink()
+    sink.onFocus = { [weak self] source, point in
+      guard let self, self.motion === source, point != self.focus else { return }
+      self.focus = point
+      if self.displayLink == nil {
+        let link = CADisplayLink(target: self, selector: #selector(self.advancePan(_:)))
+        self.displayLink = link
+        self.lastFrame = CACurrentMediaTime()
+        link.add(to: .main, forMode: .common)
+      }
+    }
+    motion = sink
+    track.add(sink)
+  }
+
+  override func viewDidLayoutSubviews() {
+    super.viewDidLayoutSubviews()
+    positionVideo()
+  }
+
+  private func targetOffset(_ size: CGSize) -> (Float, Float) {
+    guard size.width > 0, size.height > 0 else { return (0, 0) }
+    let dx = max(0, (size.width - view.bounds.width) / (2 * size.width))
+    let dy = max(0, (size.height - view.bounds.height) / (2 * size.height))
+    return (Float(max(-dx, min(dx, 0.5 - focus.x))), Float(max(-dy, min(dy, 0.5 - focus.y))))
+  }
+
+  @objc private func advancePan(_ link: CADisplayLink) {
+    guard let video else { return }
+    let size = video.bounds.size
+    let (x, y) = targetOffset(size)
+    let dt = max(0, link.targetTimestamp - lastFrame)
+    lastFrame = link.targetTimestamp
+    if !motionPanStep(&pan, x, y, Float(dt)) {
+      link.invalidate()
+      displayLink = nil
+    }
+    video.center = CGPoint(x: view.bounds.midX + CGFloat(pan.x) * size.width,
+                           y: view.bounds.midY + CGFloat(pan.y) * size.height)
+  }
+
+  private func positionVideo() {
+    let bounds = view.bounds
+    guard motion != nil else {
+      video?.frame = bounds
+      return
+    }
+    let scale = max(bounds.width / videoSize.width, bounds.height / videoSize.height)
+    let width = max(bounds.width, videoSize.width * scale)
+    let height = max(bounds.height, videoSize.height * scale)
+    let size = CGSize(width: width, height: height)
+    guard panViewport != bounds.size || video?.bounds.size != size else { return }
+    panViewport = bounds.size
+    let (x, y) = targetOffset(size)
+    pan = MotionPan(x: x, y: y, vx: 0, vy: 0)
+    video?.frame = CGRect(x: bounds.midX - width / 2 + CGFloat(x) * width,
+                          y: bounds.midY - height / 2 + CGFloat(y) * height,
+                          width: width, height: height)
   }
 
   private func applyContentMode() {
     video?.videoContentMode = fillsScreen ? .scaleAspectFill : .scaleAspectFit
     snapshot.contentMode = fillsScreen ? .scaleAspectFill : .scaleAspectFit
+    positionVideo()
   }
 
   private func update() {
@@ -683,8 +818,6 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
         self.track = track
         video.delegate = self
         view.insertSubview(video, belowSubview: snapshot)
-        video.translatesAutoresizingMaskIntoConstraints = false
-        pin(video, to: view)
         applyContentMode()
         track.add(video)
       }
@@ -699,6 +832,9 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
       self.snapshot.isHidden = true
       self.snapshot.image = nil
       self.call.renderedFirstFrame()
+      self.videoSize = size
+      self.updateMotion()
+      self.positionVideo()
     }
   }
 }
