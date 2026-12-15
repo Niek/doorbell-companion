@@ -2,6 +2,7 @@ package nl.niek.doorbellcompanion
 
 import android.Manifest
 import android.app.Activity
+import android.app.KeyguardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
@@ -171,6 +172,18 @@ class CallActivity : Activity() {
     private fun openGate() {
         val camera = activeCameraEntityId
         if (camera.isEmpty()) return
+        // The call shows over the lock screen, so opening the gate requires unlocking the phone first.
+        val keyguard = getSystemService(KeyguardManager::class.java)
+        if (keyguard.isKeyguardLocked) {
+            keyguard.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {
+                override fun onDismissSucceeded() = sendOpenGate(camera)
+            })
+            return
+        }
+        sendOpenGate(camera)
+    }
+
+    private fun sendOpenGate(camera: String) {
         Toast.makeText(this, "Opening gate…", Toast.LENGTH_SHORT).show()
         val appContext = applicationContext
         HomeAssistantAuth.ioExecutor.execute {
