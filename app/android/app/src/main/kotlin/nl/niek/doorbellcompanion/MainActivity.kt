@@ -185,10 +185,15 @@ class MainActivity : FlutterActivity() {
                     result.success(buildStatusMap())
                 }
 
-                "setActionIcon" -> {
+                "setActionOptions" -> {
                     val entityId = call.argument<String>("entityId")
                     if (!entityId.isNullOrBlank()) {
-                        HomeAssistantAuth.setActionIcon(this, entityId, call.argument<String>("icon"))
+                        HomeAssistantAuth.setActionOptions(
+                            this,
+                            entityId,
+                            call.argument<String>("icon"),
+                            call.argument<Boolean>("lockScreen") == true,
+                        )
                     }
                     result.success(buildStatusMap())
                 }
@@ -392,6 +397,7 @@ class MainActivity : FlutterActivity() {
                 "name" to action.name,
                 "domain" to action.domain,
                 "icon" to HomeAssistantAuth.getActionIcon(this, action.entityId),
+                "lockScreen" to HomeAssistantAuth.allowsLockScreen(this, action.entityId),
             )
         }
         val notifGranted = getSystemService(NotificationManager::class.java).areNotificationsEnabled()

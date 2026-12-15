@@ -40,9 +40,6 @@ internal fun String.hasMdnsHost(): Boolean =
 /** A Home Assistant entity that can be triggered with one tap from the call screen. */
 data class ActionInfo(val entityId: String, val name: String, val supportsOpen: Boolean = false) {
     val domain: String get() = entityId.substringBefore('.')
-
-    /** Opening doors, gates and covers must not happen from a locked phone. */
-    val sensitive: Boolean get() = domain == "lock" || domain == "cover"
 }
 
 data class DoorbellInfo(
@@ -239,6 +236,7 @@ object HomeAssistantAuth {
                 .remove("ha_actions_available")
                 .remove("ha_actions")
                 .remove("ha_action_icons")
+                .remove("ha_action_lock_screen")
                 .remove("ha_ice_servers")
                 .remove("ha_ice_servers_time")
                 .remove("ha_notify_service")
@@ -466,6 +464,7 @@ object HomeAssistantAuth {
                 .remove("ha_actions_available")
                 .remove("ha_actions")
                 .remove("ha_action_icons")
+                .remove("ha_action_lock_screen")
                                 .remove("ha_two_way_cameras")
                                 .remove("ha_data_channels")
                                 .remove("ha_legacy_device")
@@ -1017,10 +1016,20 @@ object HomeAssistantAuth {
     fun getActionIcon(context: Context, entityId: String): String? =
         iconMap(context).optNonBlankString(entityId)?.takeIf { it != "null" }
 
-    fun setActionIcon(context: Context, entityId: String, icon: String?) {
+    /** Whether this action may run from the lock screen. Off by default: the phone must be unlocked first. */
+    fun allowsLockScreen(context: Context, entityId: String): Boolean =
+        entityId in (prefs(context).getStringSet("ha_action_lock_screen", emptySet()) ?: emptySet())
+
+    /** Saves the user's icon and lock-screen choice for one action. A null icon restores the default. */
+    fun setActionOptions(context: Context, entityId: String, icon: String?, lockScreen: Boolean) {
         val map = iconMap(context)
         if (icon.isNullOrBlank()) map.remove(entityId) else map.put(entityId, icon)
-        prefs(context).edit().putString("ha_action_icons", map.toString()).apply()
+        val allowed = HashSet(prefs(context).getStringSet("ha_action_lock_screen", emptySet()) ?: emptySet())
+        if (lockScreen) allowed.add(entityId) else allowed.remove(entityId)
+        prefs(context).edit()
+            .putString("ha_action_icons", map.toString())
+            .putStringSet("ha_action_lock_screen", allowed)
+            .apply()
     }
 
     fun setActionIds(context: Context, scope: String, entityIds: List<String>) {

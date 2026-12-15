@@ -39,12 +39,18 @@ import org.webrtc.SurfaceViewRenderer
 import org.webrtc.VideoTrack
 
 class CallActivity : Activity() {
+    private companion object {
+        /** Shared by every instance, so a recreated call screen still knows what is in flight. */
+        val pendingActions = PendingActions()
+    }
+
     private lateinit var title: TextView
     private lateinit var subtitle: TextView
     private lateinit var answer: CallButton
     private lateinit var muteBtn: CallButton
     private lateinit var dismiss: CallButton
     private lateinit var actionsRow: LinearLayout
+    private val actionButtons = mutableMapOf<String, CallButton>()
     private lateinit var remoteVideo: SurfaceViewRenderer
     private lateinit var snapshotView: ImageView
     private var backCallback: OnBackInvokedCallback? = null
@@ -124,14 +130,12 @@ class CallActivity : Activity() {
         private val baseLabel = label
         private var busy = false
 
-        /** Dims the button and shows progress; returns false if an earlier tap is still running. */
-        fun setBusy(value: Boolean): Boolean {
-            if (value && busy) return false
+        /** Dims and disables the button while its request is in flight. */
+        fun setBusy(value: Boolean) {
             busy = value
             icon.isEnabled = !value
             view.alpha = if (value) 0.6f else 1f
             if (value) caption.text = "Sending…"
-            return true
         }
 
         /** Shows the outcome briefly, then restores the label. */
@@ -214,14 +218,17 @@ class CallActivity : Activity() {
     private fun refreshActions() {
         if (!::actionsRow.isInitialized) return
         actionsRow.removeAllViews()
+        actionButtons.clear()
         val actions = if (activeCameraEntityId.isEmpty()) emptyList()
         else HomeAssistantAuth.actionsForCamera(this, activeCameraEntityId)
         (actionsRow.parent as? View)?.visibility = if (actions.isEmpty()) View.GONE else View.VISIBLE
         for (action in actions) {
-            lateinit var button: CallButton
-            button = CallButton(iconFor(action), action.name, Color.argb(110, 255, 255, 255)) {
-                runAction(action, button)
+            val button = CallButton(iconFor(action), action.name, Color.argb(110, 255, 255, 255)) {
+                runAction(action)
             }
+            // A reconnect rebuilds the buttons: one whose request is still in flight stays disabled.
+            if (pendingActions.isPending(action.entityId)) button.setBusy(true)
+            actionButtons[action.entityId] = button
             actionsRow.addView(
                 button.view,
                 LinearLayout.LayoutParams(88.dp(), LinearLayout.LayoutParams.WRAP_CONTENT)
@@ -230,20 +237,23 @@ class CallActivity : Activity() {
         }
     }
 
-    private fun runAction(action: ActionInfo, button: CallButton) {
-        // The call shows over the lock screen, so sensitive actions need the phone to be unlocked first.
+    private fun runAction(action: ActionInfo) {
+        if (pendingActions.isPending(action.entityId)) return
+        // The call shows over the lock screen, so every action needs the phone to be unlocked first,
+        // unless the user allowed that action on the lock screen in Settings.
         val keyguard = getSystemService(KeyguardManager::class.java)
-        if (action.sensitive && keyguard.isKeyguardLocked) {
+        if (keyguard.isKeyguardLocked && !HomeAssistantAuth.allowsLockScreen(this, action.entityId)) {
             keyguard.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {
-                override fun onDismissSucceeded() = sendAction(action, button)
+                override fun onDismissSucceeded() = sendAction(action)
             })
             return
         }
-        sendAction(action, button)
+        sendAction(action)
     }
 
-    private fun sendAction(action: ActionInfo, button: CallButton) {
-        if (!button.setBusy(true)) return
+    private fun sendAction(action: ActionInfo) {
+        if (!pendingActions.tryStart(action.entityId)) return
+        actionButtons[action.entityId]?.setBusy(true)
         val appContext = applicationContext
         HomeAssistantAuth.ioExecutor.execute {
             val error = try {
@@ -253,9 +263,11 @@ class CallActivity : Activity() {
                 Log.w("DoorbellCompanion", "Action ${action.entityId} failed: ${e.message}")
                 e.message ?: "Action failed"
             }
+            pendingActions.finish(action.entityId)
             main.post {
                 if (isDestroyed) return@post
-                button.showResult(error == null)
+                // Look the button up now: a reconnect may have replaced the one that was tapped.
+                actionButtons[action.entityId]?.showResult(error == null)
                 if (error != null) Toast.makeText(this, error, Toast.LENGTH_LONG).show()
             }
         }

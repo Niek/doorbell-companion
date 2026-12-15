@@ -590,6 +590,9 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
   private let statusDot = UIView()
   private let muteButton = CallControl(symbol: "mic.fill", title: "Mute", color: UIColor(white: 1, alpha: 0.22))
   private let retryButton = UIButton(type: .system)
+  /// Shows why an action failed, inline: an alert could be left on screen when CallKit ends the call.
+  private let actionMessage = UILabel()
+  private var actionMessageTask: Task<Void, Never>?
   private let topShade = GradientView(colors: [UIColor(white: 0, alpha: 0.7), .clear])
   private let bottomShade = GradientView(colors: [.clear, UIColor(white: 0, alpha: 0.75)])
   private var track: RTCVideoTrack?
@@ -697,7 +700,14 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
     actionRow.translatesAutoresizingMaskIntoConstraints = false
     actionScroll.addSubview(actionRow)
 
-    for child in [header, actionScroll, buttons] {
+    actionMessage.font = .preferredFont(forTextStyle: .footnote)
+    actionMessage.adjustsFontForContentSizeCategory = true
+    actionMessage.textColor = .white
+    actionMessage.textAlignment = .center
+    actionMessage.numberOfLines = 3
+    actionMessage.isHidden = true
+
+    for child in [header, actionScroll, buttons, actionMessage] {
       view.addSubview(child)
       child.translatesAutoresizingMaskIntoConstraints = false
     }
@@ -718,6 +728,9 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
       actionScroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
       actionScroll.bottomAnchor.constraint(equalTo: buttons.topAnchor, constant: -24),
       actionScroll.heightAnchor.constraint(equalToConstant: 110),
+      actionMessage.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 20),
+      actionMessage.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -20),
+      actionMessage.bottomAnchor.constraint(equalTo: actionScroll.topAnchor, constant: -8),
       topShade.topAnchor.constraint(equalTo: view.topAnchor),
       topShade.leadingAnchor.constraint(equalTo: view.leadingAnchor),
       topShade.trailingAnchor.constraint(equalTo: view.trailingAnchor),
@@ -747,13 +760,24 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
     case "home": return "house.fill"
     default: break
     }
-    switch action.domain {
+    return switch action.domain {
     case "lock": "lock.open.fill"
     case "cover": "arrow.up.to.line"
     case "light": "lightbulb.fill"
     case "switch": "power"
     case "script": "play.fill"
     default: "hand.tap.fill"
+    }
+  }
+
+  private func showActionMessage(_ text: String) {
+    actionMessage.text = text
+    actionMessage.isHidden = false
+    actionMessageTask?.cancel()
+    actionMessageTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: 5_000_000_000)
+      guard !Task.isCancelled else { return }
+      self?.actionMessage.isHidden = true
     }
   }
 
@@ -771,11 +795,7 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
       guard let control else { return }
       control.update(symbol: failure == nil ? "checkmark" : "xmark",
                      title: failure == nil ? "Done" : "Failed")
-      if let failure {
-        let alert = UIAlertController(title: "Could not run \(title)", message: failure, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "OK", style: .default))
-        present(alert, animated: true)
-      }
+      if let failure { showActionMessage("\(title): \(failure)") }
       try? await Task.sleep(nanoseconds: 2_000_000_000)
       control.update(symbol: symbol, title: title)
       control.isEnabled = true

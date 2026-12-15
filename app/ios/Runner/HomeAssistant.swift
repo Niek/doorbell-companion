@@ -508,8 +508,6 @@ final class HomeAssistant {
     let config = phase1[3] as? JSON ?? [:]
 
     let disabled = Set(doorbells.filter { !$0.enabled }.map(\.camera))
-    let chosenActions = Dictionary(doorbells.compactMap { bell in bell.actions.map { (bell.camera, $0) } },
-                                   uniquingKeysWith: { first, _ in first })
     var discovered = Self.discoverDoorbells(devices: devices, entities: entities, states: states,
                                             version: config["version"] as? String)
 
@@ -556,6 +554,10 @@ final class HomeAssistant {
       }
     }
 
+    // Read the selections now, not before the awaits above: an edit saved while the refresh was
+    // running must not be undone by it.
+    let chosenActions = Dictionary(doorbells.compactMap { bell in bell.actions.map { (bell.camera, $0) } },
+                                   uniquingKeysWith: { first, _ in first })
     for index in discovered.indices {
       discovered[index].actions = chosenActions[discovered[index].camera]
     }

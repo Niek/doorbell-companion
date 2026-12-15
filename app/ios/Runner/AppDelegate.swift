@@ -107,7 +107,8 @@ import UserNotifications
         }
       }
       result(status())
-    case "setActionIcon":
+    case "setActionOptions":
+      // The lock-screen option is Android only: the iOS call view appears only while the phone is unlocked.
       if let entity = arguments["entityId"] as? String {
         home.setActionIcon(entity, arguments["icon"] as? String)
       }

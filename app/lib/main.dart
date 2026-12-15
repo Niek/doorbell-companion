@@ -32,13 +32,25 @@ class DoorbellItem {
 
 /// A Home Assistant entity that can be triggered from the call screen.
 class ActionItem {
-  const ActionItem({required this.entityId, required this.name, this.icon});
+  const ActionItem({
+    required this.entityId,
+    required this.name,
+    this.icon,
+    this.lockScreen = false,
+    this.missing = false,
+  });
 
   final String entityId;
   final String name;
 
   /// Icon key chosen by the user, or null for the default of the entity's type.
   final String? icon;
+
+  /// Android only: whether this action may run while the phone is locked. Off by default.
+  final bool lockScreen;
+
+  /// The entity is selected but Home Assistant no longer reports it.
+  final bool missing;
 
   String get domain => entityId.split('.').first;
 
@@ -49,6 +61,7 @@ class ActionItem {
     entityId: (map['entityId'] as String?) ?? '',
     name: (map['name'] as String?) ?? (map['entityId'] as String?) ?? '',
     icon: map['icon'] as String?,
+    lockScreen: map['lockScreen'] == true,
   );
 }
 
@@ -382,16 +395,17 @@ class DoorbellCompanionController extends ChangeNotifier {
     }
   }
 
-  Future<String?> setActionIcon(String entityId, String? icon) async {
+  Future<String?> setActionOptions(String entityId, {String? icon, bool lockScreen = false}) async {
     try {
-      final raw = await _channel.invokeMethod<Map<Object?, Object?>>('setActionIcon', {
+      final raw = await _channel.invokeMethod<Map<Object?, Object?>>('setActionOptions', {
         'entityId': entityId,
         'icon': icon,
+        'lockScreen': lockScreen,
       });
       if (raw != null) _applyStatus(raw);
       return null;
     } on PlatformException catch (e) {
-      return e.message ?? 'Could not change the icon';
+      return e.message ?? 'Could not save the action settings';
     }
   }
 
@@ -1140,25 +1154,60 @@ class _CameraPreview extends StatelessWidget {
   }
 }
 
-class SettingsScreen extends StatelessWidget {
-  const SettingsScreen({super.key, required this.controller});
+/// What the user chose in [ActionPickerPage]. Nothing is saved until the page is confirmed.
+class ActionPickerResult {
+  const ActionPickerResult({required this.ids, required this.icons, required this.lockScreen});
 
-  final DoorbellCompanionController controller;
+  final List<String> ids;
+  final Map<String, String?> icons;
+  final Set<String> lockScreen;
+}
 
-  static String _actionSummary(AppStatus st, List<String> ids) {
-    final names = [
-      for (final id in ids)
-        st.actions.where((a) => a.entityId == id).map((a) => a.name).firstOrNull ?? id,
-    ];
-    return names.isEmpty ? 'No actions' : names.join(', ');
-  }
+/// Full-screen picker for the call-screen actions, so search results stay usable with the keyboard open.
+class ActionPickerPage extends StatefulWidget {
+  const ActionPickerPage({
+    super.key,
+    required this.title,
+    required this.actions,
+    required this.selected,
+    this.showLockScreen = false,
+  });
 
-  /// Returns the chosen icon key, an empty string for the default icon, or null if dismissed.
-  Future<String?> _pickIcon(BuildContext context, String name, String? current) {
+  final String title;
+  final List<ActionItem> actions;
+  final List<String> selected;
+
+  /// Android only: offer the per-action "allow on lock screen" switch.
+  final bool showLockScreen;
+
+  @override
+  State<ActionPickerPage> createState() => _ActionPickerPageState();
+}
+
+class _ActionPickerPageState extends State<ActionPickerPage> {
+  late final Set<String> _selected = {...widget.selected};
+  late final Map<String, String?> _icons = {for (final a in widget.actions) a.entityId: a.icon};
+  late final Set<String> _lockScreen = {
+    for (final a in widget.actions)
+      if (a.lockScreen) a.entityId,
+  };
+  late final List<ActionItem> _all = [
+    ...widget.actions,
+    // A saved choice Home Assistant no longer reports stays visible, so it can be removed on purpose.
+    for (final id in widget.selected)
+      if (!widget.actions.any((a) => a.entityId == id)) ActionItem(entityId: id, name: id, missing: true),
+  ];
+  late final List<String> _domains = ({for (final a in _all) a.domain}.toList()..sort());
+  String _query = '';
+  String? _domain; // null shows every type
+  bool _onlySelected = false;
+
+  Future<String?> _chooseIcon(ActionItem action) {
+    final current = _icons[action.entityId];
     return showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text('Icon for $name'),
+        title: Text('Icon for ${action.name}'),
         content: SizedBox(
           width: double.maxFinite,
           child: Wrap(
@@ -1183,126 +1232,183 @@ class SettingsScreen extends StatelessWidget {
     );
   }
 
-  Future<void> _pickActions(BuildContext context, DoorbellItem? db, String title) async {
-    final actions = controller.status.actions;
-    final selected = <String>{...(db?.actionEntityIds ?? controller.status.globalActionEntityIds)};
-    var query = '';
-    String? domain; // null shows every type
-    var onlySelected = false;
-    final icons = {for (final a in actions) a.entityId: a.icon};
-    final domains = {for (final a in actions) a.domain}.toList()..sort();
-    final saved = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setState) {
-          final needle = query.trim().toLowerCase();
-          final visible = [
-            for (final a in actions)
-              if ((domain == null || a.domain == domain) &&
-                  (!onlySelected || selected.contains(a.entityId)) &&
-                  (needle.isEmpty ||
-                      a.name.toLowerCase().contains(needle) ||
-                      a.entityId.toLowerCase().contains(needle)))
-                a,
-          ];
-          return AlertDialog(
-            title: Text('Actions for $title'),
-            content: SizedBox(
-              width: double.maxFinite,
-              height: 420,
-              child: actions.isEmpty
-                  ? const Text('No lock, cover, light, switch, button or script entities found in Home Assistant. Pull down on the home screen to refresh.')
-                  : Column(
+  void _save() {
+    Navigator.of(context).pop(
+      ActionPickerResult(
+        // Keep the order of the entity list so buttons always appear in the same place.
+        ids: [for (final a in _all) if (_selected.contains(a.entityId)) a.entityId],
+        icons: Map.of(_icons),
+        lockScreen: _lockScreen.intersection(_selected),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final needle = _query.trim().toLowerCase();
+    final visible = [
+      for (final a in _all)
+        if ((_domain == null || a.domain == _domain) &&
+            (!_onlySelected || _selected.contains(a.entityId)) &&
+            (needle.isEmpty || a.name.toLowerCase().contains(needle) || a.entityId.toLowerCase().contains(needle)))
+          a,
+    ];
+    final theme = Theme.of(context);
+    return Scaffold(
+      appBar: AppBar(
+        leading: const CloseButton(),
+        title: Text('Actions for ${widget.title}'),
+        actions: [TextButton(onPressed: _save, child: const Text('Save'))],
+      ),
+      body: SafeArea(
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+              child: TextField(
+                decoration: const InputDecoration(
+                  prefixIcon: Icon(Icons.search),
+                  hintText: 'Search name or entity ID',
+                  isDense: true,
+                ),
+                onChanged: (value) => setState(() => _query = value),
+              ),
+            ),
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Row(
+                children: [
+                  FilterChip(
+                    label: Text('Selected (${_selected.length})'),
+                    selected: _onlySelected,
+                    onSelected: (on) => setState(() => _onlySelected = on),
+                  ),
+                  for (final d in _domains) ...[
+                    const SizedBox(width: 6),
+                    ChoiceChip(
+                      label: Text(d),
+                      selected: _domain == d,
+                      onSelected: (on) => setState(() => _domain = on ? d : null),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            Expanded(
+              child: widget.actions.isEmpty && _all.isEmpty
+                  ? const Center(
+                      child: Padding(
+                        padding: EdgeInsets.all(24),
+                        child: Text(
+                          'No lock, cover, light, switch, button or script entities found in Home Assistant. Pull down on the home screen to refresh.',
+                        ),
+                      ),
+                    )
+                  : visible.isEmpty
+                  ? const Center(child: Text('No matching entities'))
+                  : ListView(
                       children: [
-                        TextField(
-                          decoration: const InputDecoration(
-                            prefixIcon: Icon(Icons.search),
-                            hintText: 'Search name or entity ID',
-                            isDense: true,
-                          ),
-                          onChanged: (value) => setState(() => query = value),
-                        ),
-                        const SizedBox(height: 8),
-                        SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          child: Row(
-                            children: [
-                              FilterChip(
-                                label: Text('Selected (${selected.length})'),
-                                selected: onlySelected,
-                                onSelected: (on) => setState(() => onlySelected = on),
+                        for (final action in visible) ...[
+                          ListTile(
+                            onTap: () => setState(() {
+                              if (!_selected.remove(action.entityId)) _selected.add(action.entityId);
+                            }),
+                            // The icon button and the row toggle are separate tap targets.
+                            leading: IconButton(
+                              tooltip: 'Choose icon',
+                              icon: Icon(
+                                ActionItem(
+                                  entityId: action.entityId,
+                                  name: action.name,
+                                  icon: _icons[action.entityId],
+                                ).iconData,
                               ),
-                              for (final d in domains) ...[
-                                const SizedBox(width: 6),
-                                ChoiceChip(
-                                  label: Text(d),
-                                  selected: domain == d,
-                                  onSelected: (on) => setState(() => domain = on ? d : null),
-                                ),
-                              ],
-                            ],
+                              onPressed: () async {
+                                final picked = await _chooseIcon(action);
+                                if (picked == null) return;
+                                setState(() => _icons[action.entityId] = picked.isEmpty ? null : picked);
+                              },
+                            ),
+                            title: Text(action.name),
+                            subtitle: Text(
+                              action.missing ? '${action.entityId} · not found in Home Assistant' : action.entityId,
+                              style: action.missing ? TextStyle(color: theme.colorScheme.error) : null,
+                            ),
+                            trailing: Checkbox(
+                              value: _selected.contains(action.entityId),
+                              onChanged: (on) => setState(() {
+                                if (on == true) {
+                                  _selected.add(action.entityId);
+                                } else {
+                                  _selected.remove(action.entityId);
+                                }
+                              }),
+                            ),
                           ),
-                        ),
-                        Expanded(
-                          child: visible.isEmpty
-                              ? const Center(child: Text('No matching entities'))
-                              : ListView(
-                                  children: [
-                                    for (final action in visible)
-                                      ListTile(
-                                        onTap: () => setState(() {
-                                          if (!selected.remove(action.entityId)) selected.add(action.entityId);
-                                        }),
-                                        // The icon button and the row toggle are separate tap targets.
-                                        leading: IconButton(
-                                          tooltip: 'Choose icon',
-                                          icon: Icon(
-                                            ActionItem(
-                                              entityId: action.entityId,
-                                              name: action.name,
-                                              icon: icons[action.entityId],
-                                            ).iconData,
-                                          ),
-                                          onPressed: () async {
-                                            final picked = await _pickIcon(ctx, action.name, icons[action.entityId]);
-                                            if (picked == null) return;
-                                            final key = picked.isEmpty ? null : picked;
-                                            setState(() => icons[action.entityId] = key);
-                                            final err = await controller.setActionIcon(action.entityId, key);
-                                            if (err != null && context.mounted) _showMessage(context, err);
-                                          },
-                                        ),
-                                        title: Text(action.name),
-                                        subtitle: Text(action.entityId),
-                                        trailing: Checkbox(
-                                          value: selected.contains(action.entityId),
-                                          onChanged: (on) => setState(() {
-                                            if (on == true) {
-                                              selected.add(action.entityId);
-                                            } else {
-                                              selected.remove(action.entityId);
-                                            }
-                                          }),
-                                        ),
-                                      ),
-                                  ],
-                                ),
-                        ),
+                          if (widget.showLockScreen && _selected.contains(action.entityId))
+                            SwitchListTile(
+                              dense: true,
+                              contentPadding: const EdgeInsets.only(left: 72, right: 16),
+                              title: const Text('Allow on lock screen'),
+                              subtitle: const Text('Otherwise the phone must be unlocked first.'),
+                              value: _lockScreen.contains(action.entityId),
+                              onChanged: (on) => setState(() {
+                                if (on) {
+                                  _lockScreen.add(action.entityId);
+                                } else {
+                                  _lockScreen.remove(action.entityId);
+                                }
+                              }),
+                            ),
+                        ],
                       ],
                     ),
             ),
-            actions: [
-              TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('Cancel')),
-              TextButton(onPressed: () => Navigator.of(ctx).pop(true), child: const Text('Save')),
-            ],
-          );
-        },
+          ],
+        ),
       ),
     );
-    if (saved != true) return;
-    // Keep the order of the entity list so buttons always appear in the same place.
-    final ordered = [for (final a in actions) if (selected.contains(a.entityId)) a.entityId];
-    final err = await controller.setDoorbellActions(db?.cameraEntityId, ordered);
+  }
+}
+
+class SettingsScreen extends StatelessWidget {
+  const SettingsScreen({super.key, required this.controller});
+
+  final DoorbellCompanionController controller;
+
+  static String _actionSummary(AppStatus st, List<String> ids) {
+    final names = [
+      for (final id in ids)
+        st.actions.where((a) => a.entityId == id).map((a) => a.name).firstOrNull ?? id,
+    ];
+    return names.isEmpty ? 'No actions' : names.join(', ');
+  }
+
+  Future<void> _pickActions(BuildContext context, DoorbellItem? db, String title) async {
+    final st = controller.status;
+    final before = db?.actionEntityIds ?? st.globalActionEntityIds;
+    final result = await Navigator.of(context).push<ActionPickerResult>(
+      MaterialPageRoute(
+        fullscreenDialog: true,
+        builder: (_) => ActionPickerPage(
+          title: title,
+          actions: st.actions,
+          selected: before,
+          showLockScreen: Theme.of(context).platform == TargetPlatform.android,
+        ),
+      ),
+    );
+    if (result == null) return;
+    String? err = await controller.setDoorbellActions(db?.cameraEntityId, result.ids);
+    // Icons and lock-screen choices are saved only now, so cancelling the picker changes nothing.
+    for (final action in st.actions) {
+      final icon = result.icons[action.entityId];
+      final lockScreen = result.lockScreen.contains(action.entityId);
+      if (icon != action.icon || lockScreen != action.lockScreen) {
+        err ??= await controller.setActionOptions(action.entityId, icon: icon, lockScreen: lockScreen);
+      }
+    }
     if (err != null && context.mounted) _showMessage(context, err);
   }
 
