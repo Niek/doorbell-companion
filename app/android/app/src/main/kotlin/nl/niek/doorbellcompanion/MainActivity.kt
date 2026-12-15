@@ -228,6 +228,18 @@ class MainActivity : FlutterActivity() {
                     result.success(null)
                 }
 
+                "getDoorbellPreview" -> {
+                    val camera = call.argument<String>("camera").orEmpty()
+                    HomeAssistantAuth.ioExecutor.execute {
+                        val bytes = try {
+                            HomeAssistantAuth.doorbellPreview(applicationContext, camera)
+                        } catch (_: Exception) {
+                            null
+                        }
+                        main.post { if (!isDestroyed) result.success(bytes) }
+                    }
+                }
+
                 "testCall" -> {
                     CallTiming.start(System.currentTimeMillis().toString())
                     val camera = call.argument<String>("camera").orEmpty()

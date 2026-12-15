@@ -882,6 +882,16 @@ final class HomeAssistant {
     return winner
   }
 
+  func doorbellPreview(camera: String) async throws -> Data? {
+    guard !pendingDisconnect, doorbells.contains(where: { $0.camera == camera && $0.enabled }) else {
+      return nil
+    }
+    let token = try await accessToken()
+    let candidates = endpoints
+    let endpoint = candidates.count == 1 ? candidates[0] : try await reachableEndpoint(token: token)
+    return try await snapshot(at: endpoint, camera: camera, token: token)
+  }
+
   func snapshot(at endpoint: URL, camera: String, token: String) async throws -> Data {
     try await request(at: endpoint, path: "api/camera_proxy/\(camera)", token: token)
   }

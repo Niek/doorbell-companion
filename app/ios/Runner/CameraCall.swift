@@ -696,6 +696,8 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
 
   func detach() {
     stopMotion()
+    snapshot.layer.removeAllAnimations()
+    snapshot.alpha = 1
     videoSize = .zero
     if let video {
       track?.remove(video)
@@ -828,13 +830,27 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
   nonisolated func videoView(_ videoView: RTCVideoRenderer, didChangeVideoSize size: CGSize) {
     guard size.width > 0, size.height > 0 else { return }
     Task { @MainActor [weak self] in
-      guard let self, self.video === videoView else { return }
-      self.snapshot.isHidden = true
-      self.snapshot.image = nil
-      self.call.renderedFirstFrame()
+      guard let self, let video = self.video, video === videoView else { return }
+      let firstSize = self.videoSize == .zero
       self.videoSize = size
       self.updateMotion()
       self.positionVideo()
+      guard firstSize else { return }
+      self.call.renderedFirstFrame()
+      guard self.snapshot.image != nil else {
+        self.snapshot.isHidden = true
+        return
+      }
+      // The size callback can precede Metal's first draw. Keep the still over
+      // the initial layout, then blend it away without blocking playback.
+      UIView.animate(withDuration: 0.12, delay: 1.0 / 30, options: [.allowUserInteraction]) {
+        self.snapshot.alpha = 0
+      } completion: { [weak self, weak video] finished in
+        guard finished, let self, let video, self.video === video else { return }
+        self.snapshot.isHidden = true
+        self.snapshot.image = nil
+        self.snapshot.alpha = 1
+      }
     }
   }
 }

@@ -464,6 +464,8 @@ class CallActivity : Activity() {
     }
 
     private fun closeCameraConnection() {
+        snapshotView.animate().cancel()
+        snapshotView.alpha = 1f
         firstFrameRendered = false
         updateMotion()
         val previous = haRemote
@@ -526,24 +528,26 @@ class CallActivity : Activity() {
         haRemote = connection
         fun isCurrent() = !isDestroyed && !isFinishing && haRemote === connection
 
-        remoteVideo.init(WebRtcEngine.egl.eglBaseContext, object : RendererCommon.RendererEvents {
-            override fun onFirstFrameRendered() {
-                val ms = SystemClock.elapsedRealtime() - callStart
+        remoteVideo.init(WebRtcEngine.egl.eglBaseContext, null)
+        // SurfaceEglRenderer reports onFirstFrameRendered before queuing the draw.
+        // A zero-scale listener runs once after the buffer swap without reading back a bitmap.
+        remoteVideo.addFrameListener({
+            remoteVideo.postOnAnimation {
+                if (!isCurrent()) return@postOnAnimation
+                firstFrameRendered = true
                 timing?.mark("first_frame_rendered")
+                val ms = SystemClock.elapsedRealtime() - callStart
                 Log.i("DoorbellCompanion", "HA video first frame after $ms ms")
-                runOnUiThread {
-                    if (isCurrent()) {
-                        firstFrameRendered = true
+                if (snapshotView.visibility == View.VISIBLE) {
+                    snapshotView.animate().alpha(0f).setDuration(120).withEndAction {
                         snapshotView.visibility = View.GONE
-                        updateMotion()
-                        setStatus(String.format("Live · %.1f s", ms / 1000.0), live = true)
-                    }
+                        snapshotView.alpha = 1f
+                    }.start()
                 }
+                updateMotion()
+                setStatus(String.format("Live · %.1f s", ms / 1000.0), live = true)
             }
-            override fun onFrameResolutionChanged(width: Int, height: Int, rotation: Int) {
-                Log.i("DoorbellCompanion", "HA video resolution: ${width}x${height} rot=$rotation")
-            }
-        })
+        }, 0f)
         rendererInitialized = true
         applyScalingMode()
 

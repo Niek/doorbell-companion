@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -96,6 +98,35 @@ class AppStatus {
   }
 }
 
+class _Preview {
+  ({ImageProvider image, DateTime fetchedAt})? snapshot;
+  Future<void>? pending;
+  bool refreshFailed = false;
+
+  // Resolve the same provider the card will paint. Keep the last good frame
+  // and its timestamp until the replacement is decoded and ready to display.
+  Future<bool> update(Uint8List bytes) async {
+    final image = ResizeImage(MemoryImage(bytes), width: 1024);
+    final stream = image.resolve(ImageConfiguration.empty);
+    final ready = Completer<bool>();
+    final listener = ImageStreamListener(
+      (info, _) {
+        info.dispose();
+        ready.complete(true);
+      },
+      onError: (_, _) => ready.complete(false),
+    );
+    stream.addListener(listener);
+    try {
+      if (!await ready.future) return false;
+      snapshot = (image: image, fetchedAt: DateTime.now());
+      return true;
+    } finally {
+      stream.removeListener(listener);
+    }
+  }
+}
+
 class DoorbellCompanionController extends ChangeNotifier {
   DoorbellCompanionController() {
     _channel.setMethodCallHandler(_handleNativeCall);
@@ -113,9 +144,12 @@ class DoorbellCompanionController extends ChangeNotifier {
   bool disconnecting = false;
   bool _discoveryActive = false;
   bool _disposed = false;
+  final _previews = <String, _Preview>{};
+  bool get loadingPreviews => _previews.values.any((p) => p.pending != null);
 
   /// Camera whose test ring is scheduled, if any.
   String? testPushCamera;
+  int testSeconds = 0;
 
   @override
   void notifyListeners() {
@@ -125,19 +159,63 @@ class DoorbellCompanionController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _previews.clear();
     _channel.setMethodCallHandler(null);
     super.dispose();
   }
 
   void _applyStatus(Map<Object?, Object?> raw) {
     loaded = true;
+    final previousUrl = status.haUrl;
     status = AppStatus.fromMap(raw);
+    if (!status.haConnected || previousUrl != status.haUrl) _previews.clear();
     if (status.haConnected) {
       _discoveryActive = false;
+      final enabled = {for (final db in status.doorbells) if (db.enabled) db.cameraEntityId};
+      _previews.removeWhere((camera, _) => !enabled.contains(camera));
+      // Status updates also arrive on permission and push changes. Only load new cameras.
+      if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+        for (final camera in enabled.where((id) => !_previews.containsKey(id))) {
+          _loadPreview(camera);
+        }
+      }
     } else if (!_discoveryActive) {
       startDiscovery();
     }
     notifyListeners();
+  }
+
+  Future<void> refreshPreviews() async {
+    if (!status.haConnected || disconnecting) return;
+    final requests = [
+      for (final db in status.doorbells)
+        if (db.enabled) _loadPreview(db.cameraEntityId),
+    ];
+    notifyListeners();
+    await Future.wait(requests);
+  }
+
+  Future<void> _loadPreview(String camera) {
+    final preview = _previews.putIfAbsent(camera, _Preview.new);
+    return preview.pending ??= _fetchPreview(camera, preview);
+  }
+
+  Future<void> _fetchPreview(String camera, _Preview preview) async {
+    var updated = false;
+    try {
+      final bytes = await _channel.invokeMethod<Uint8List>('getDoorbellPreview', {'camera': camera});
+      if (bytes != null && bytes.isNotEmpty && _previews[camera] == preview) {
+        updated = await preview.update(bytes);
+      }
+    } on PlatformException {
+      // A missed snapshot must not affect live viewing or call registration.
+    } finally {
+      if (_previews[camera] == preview) {
+        preview.pending = null;
+        preview.refreshFailed = !updated;
+        notifyListeners();
+      }
+    }
   }
 
   Future<dynamic> _handleNativeCall(MethodCall call) async {
@@ -301,6 +379,13 @@ class DoorbellCompanionController extends ChangeNotifier {
   Future<String?> testRemotePush(String camera) async {
     if (testPushCamera != null) return null;
     testPushCamera = camera;
+    // Both native platforms schedule the push after three seconds, even when locked.
+    testSeconds = 3;
+    final countdown = Timer.periodic(const Duration(seconds: 1), (timer) {
+      testSeconds = (3 - timer.tick).clamp(0, 3);
+      if (testSeconds == 0) timer.cancel();
+      notifyListeners();
+    });
     notifyListeners();
     try {
       await _channel.invokeMethod('testRemotePush', {'camera': camera});
@@ -308,6 +393,7 @@ class DoorbellCompanionController extends ChangeNotifier {
     } on PlatformException catch (e) {
       return e.message ?? 'Could not send the test ring';
     } finally {
+      countdown.cancel();
       testPushCamera = null;
       notifyListeners();
     }
@@ -400,9 +486,17 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   final _urlController = TextEditingController();
+  late final AppLifecycleListener _lifecycle;
+
+  @override
+  void initState() {
+    super.initState();
+    _lifecycle = AppLifecycleListener(onResume: widget.controller.refreshPreviews);
+  }
 
   @override
   void dispose() {
+    _lifecycle.dispose();
     _urlController.dispose();
     super.dispose();
   }
@@ -418,8 +512,14 @@ class _HomeScreenState extends State<HomeScreen> {
       return Scaffold(
         appBar: st.haConnected
             ? AppBar(
-                title: const Text(_appName),
+                title: const Text('Doorbells'),
                 actions: [
+                  if (st.enabledCount > 0)
+                    IconButton(
+                      icon: const Icon(Icons.refresh),
+                      tooltip: 'Refresh previews',
+                      onPressed: widget.controller.loadingPreviews ? null : widget.controller.refreshPreviews,
+                    ),
                   IconButton(
                     icon: const Icon(Icons.settings_outlined),
                     tooltip: 'Settings',
@@ -664,59 +764,32 @@ class _OnboardingBody extends StatelessWidget {
   }
 }
 
-class _StatusHero extends StatelessWidget {
-  const _StatusHero({required this.status});
+class _CallStatus extends StatelessWidget {
+  const _CallStatus(this.status);
 
   final AppStatus status;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final total = status.doorbells.length;
-    final active = status.enabledCount;
-    final ready = active > 0 && status.pushReady && status.notificationsGranted;
-    final String title;
-    final String detail;
-    if (total == 0) {
-      title = 'Doorbell calls paused';
-      detail = 'No doorbells found yet';
-    } else if (active == 0) {
-      title = 'Doorbell calls paused';
-      detail = 'All doorbells are turned off in Settings';
-    } else if (!status.notificationsGranted) {
-      title = 'Doorbell calls paused';
-      detail = 'Allow notifications below to receive calls';
-    } else if (!status.pushReady) {
-      title = status.pushError != null ? 'Doorbell calls paused' : 'Setting up doorbell calls…';
-      detail = '$active of $total ${total == 1 ? 'doorbell' : 'doorbells'} selected';
-    } else {
-      title = 'Ready for doorbell calls';
-      detail = '$active of $total ${total == 1 ? 'doorbell' : 'doorbells'} will ring this phone';
-    }
-    final fg = ready ? scheme.onPrimaryContainer : scheme.onSurfaceVariant;
-
-    return Card(
-      color: ready ? scheme.primaryContainer : scheme.surfaceContainerHigh,
-      child: Padding(
-        padding: const EdgeInsets.all(20),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Icon(ready ? Icons.doorbell : Icons.notifications_paused_outlined, size: 36, color: fg),
-            const SizedBox(height: 16),
-            Text(title, style: theme.textTheme.titleLarge?.copyWith(color: fg)),
-            const SizedBox(height: 4),
-            Text(detail, style: theme.textTheme.bodyMedium?.copyWith(color: fg)),
-            const SizedBox(height: 4),
-            Text(
-              _displayUrl(status.haUrl),
-              style: theme.textTheme.bodySmall?.copyWith(color: fg.withValues(alpha: 0.8)),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
+    final ready = status.pushReady && status.notificationsGranted;
+    final settingUp = !status.pushReady && status.pushError == null && status.notificationsGranted;
+    final message = settingUp ? 'Setting up calls…' : 'Calls paused';
+    final color = ready ? theme.colorScheme.primary : theme.colorScheme.onSurfaceVariant;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(4, 0, 4, 16),
+      child: Row(
+        children: [
+          Icon(ready ? Icons.notifications_active_outlined : Icons.notifications_paused_outlined,
+              size: 20, color: color),
+          const SizedBox(width: 8),
+          Flexible(
+            child: Text(
+              ready ? 'Ready for calls' : message,
+              style: theme.textTheme.titleSmall?.copyWith(color: color),
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
@@ -728,7 +801,9 @@ class _ConnectedBody extends StatelessWidget {
   final DoorbellCompanionController controller;
 
   Future<void> _refresh(BuildContext context) async {
+    final previews = controller.refreshPreviews();
     final err = await controller.refreshDoorbells();
+    await previews;
     if (err != null && context.mounted) _showMessage(context, err);
   }
 
@@ -744,9 +819,8 @@ class _ConnectedBody extends StatelessWidget {
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(20, 8, 20, 32),
         children: [
-          _StatusHero(status: st),
+          if (enabled.isNotEmpty) _CallStatus(st),
           if (!st.notificationsGranted) ...[
-            const SizedBox(height: 12),
             _Banner(
               icon: Icons.notifications_off_outlined,
               title: 'Allow notifications',
@@ -754,27 +828,27 @@ class _ConnectedBody extends StatelessWidget {
               error: true,
               onTap: () => controller.requestPermission('notifications'),
             ),
+            const SizedBox(height: 12),
           ],
           if (st.snapshotNotifications == 'undecided') ...[
-            const SizedBox(height: 12),
             _Banner(
               icon: Icons.photo_camera_outlined,
               title: 'See who is at the door',
               message: 'Allow notifications to get a camera snapshot when the doorbell rings.',
               onTap: () => controller.requestPermission('notifications'),
             ),
+            const SizedBox(height: 12),
           ],
           if (!st.fullScreenGranted) ...[
-            const SizedBox(height: 12),
             _Banner(
               icon: Icons.screen_lock_portrait_outlined,
               title: 'Allow full-screen calls',
               message: 'Needed to show the call over your lock screen.',
               onTap: () => controller.requestPermission('fullScreen'),
             ),
+            const SizedBox(height: 12),
           ],
           if (!st.pushReady) ...[
-            const SizedBox(height: 12),
             _Banner(
               icon: Icons.phonelink_ring_outlined,
               title: st.pushError != null ? 'Call registration failed' : 'Registering for calls…',
@@ -782,9 +856,8 @@ class _ConnectedBody extends StatelessWidget {
               error: st.pushError != null,
               onTap: st.pushError != null ? () => _refresh(context) : null,
             ),
+            const SizedBox(height: 12),
           ],
-          const SizedBox(height: 28),
-          const _SectionHeader('Doorbells'),
           if (enabled.isEmpty)
             Card(
               child: ListTile(
@@ -801,7 +874,8 @@ class _ConnectedBody extends StatelessWidget {
             for (final db in enabled) ...[
               _DoorbellCard(
                 doorbell: db,
-                ringing: controller.testPushCamera == db.cameraEntityId,
+                preview: controller._previews[db.cameraEntityId],
+                countdown: controller.testPushCamera == db.cameraEntityId ? controller.testSeconds : null,
                 canRing: canRing,
                 onView: () async {
                   final err = await controller.testCall(db.cameraEntityId);
@@ -812,18 +886,8 @@ class _ConnectedBody extends StatelessWidget {
                   if (err != null && context.mounted) _showMessage(context, err);
                 },
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 16),
             ],
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 4),
-              child: Text(
-                'Test ring calls this phone through Home Assistant after 3 seconds. '
-                'Lock your phone to see it the way a real ring arrives.',
-                style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                  color: Theme.of(context).colorScheme.onSurfaceVariant,
-                ),
-              ),
-            ),
           ],
         ],
       ),
@@ -834,69 +898,150 @@ class _ConnectedBody extends StatelessWidget {
 class _DoorbellCard extends StatelessWidget {
   const _DoorbellCard({
     required this.doorbell,
-    required this.ringing,
+    required this.preview,
+    required this.countdown,
     required this.canRing,
     required this.onView,
     required this.onTestRing,
   });
 
   final DoorbellItem doorbell;
-  final bool ringing;
+  final _Preview? preview;
+  final int? countdown;
   final bool canRing;
   final VoidCallback onView;
   final VoidCallback onTestRing;
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
+    final view = FilledButton.icon(
+      onPressed: onView,
+      icon: const Icon(Icons.videocam_outlined),
+      label: const Text('View live'),
+    );
+    final ring = TextButton.icon(
+      onPressed: canRing ? onTestRing : null,
+      icon: const Icon(Icons.notifications_active_outlined),
+      label: Text(switch (countdown) {
+        null => 'Test ring',
+        0 => 'Sending…',
+        _ => 'Ring in ${countdown}s',
+      }),
+    );
     return Card(
-      child: Padding(
-        padding: const EdgeInsets.only(bottom: 12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.doorbell_outlined),
-              title: Text(doorbell.name),
-              subtitle: Text(
-                ringing
-                    ? 'Ringing in 3 seconds…'
-                    : doorbell.cameraEntityId.replaceFirst('camera.', ''),
-                maxLines: 1,
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _CameraPreview(name: doorbell.name, preview: preview, onView: onView),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final labelSize = Theme.of(context).textTheme.labelLarge!.fontSize!;
+                final scale = MediaQuery.textScalerOf(context).scale(labelSize) / labelSize;
+                if (constraints.maxWidth < 280 * scale) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [view, const SizedBox(height: 8), ring],
+                  );
+                }
+                return Row(children: [Expanded(child: view), const SizedBox(width: 8), ring]);
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _CameraPreview extends StatelessWidget {
+  const _CameraPreview({required this.name, required this.preview, required this.onView});
+
+  final String name;
+  final _Preview? preview;
+  final VoidCallback onView;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final snapshot = preview?.snapshot;
+    final loading = preview == null || preview!.pending != null;
+
+    Widget frame(String detail, [Widget? image]) => Stack(
+      fit: StackFit.passthrough,
+      children: [
+        if (image != null) Positioned.fill(child: image),
+        Container(
+          alignment: Alignment.bottomLeft,
+          padding: const EdgeInsets.all(16),
+          decoration: image == null
+              ? BoxDecoration(color: scheme.surfaceContainerHigh)
+              : const BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [Colors.transparent, Colors.black54, Colors.black87],
+                    stops: [0.25, 0.72, 1],
+                  ),
+                ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (image == null) ...[
+                Icon(Icons.image_outlined, color: scheme.onSurfaceVariant),
+                const SizedBox(height: 8),
+              ],
+              Text(
+                name,
+                maxLines: 2,
                 overflow: TextOverflow.ellipsis,
-                style: ringing
-                    ? null
-                    : theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                style: theme.textTheme.titleLarge?.copyWith(color: image == null ? scheme.onSurface : Colors.white),
               ),
-            ),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: OverflowBar(
-                alignment: MainAxisAlignment.end,
-                spacing: 8,
-                overflowSpacing: 8,
-                overflowAlignment: OverflowBarAlignment.end,
-                children: [
-                  OutlinedButton.icon(
-                    onPressed: canRing ? onTestRing : null,
-                    icon: ringing
-                        ? const SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.notifications_active_outlined),
-                    label: const Text('Test ring'),
-                  ),
-                  FilledButton.tonalIcon(
-                    onPressed: onView,
-                    icon: const Icon(Icons.videocam_outlined),
-                    label: const Text('View'),
-                  ),
-                ],
+              const SizedBox(height: 2),
+              Text(
+                detail,
+                style: theme.textTheme.bodySmall?.copyWith(color: image == null ? scheme.onSurfaceVariant : Colors.white),
               ),
-            ),
-          ],
+            ],
+          ),
+        ),
+        if (loading && snapshot == null)
+          const Positioned(top: 0, left: 0, right: 0, child: LinearProgressIndicator()),
+        Positioned.fill(
+          child: Material(
+            type: MaterialType.transparency,
+            child: InkWell(onTap: onView, excludeFromSemantics: true),
+          ),
+        ),
+      ],
+    );
+
+    return Semantics(
+      button: true,
+      onTap: onView,
+      label: 'View live',
+      child: LayoutBuilder(
+        builder: (context, constraints) => ConstrainedBox(
+          constraints: BoxConstraints(minHeight: (constraints.maxWidth * 9 / 16).clamp(0.0, 360.0)),
+          child: snapshot == null
+              ? frame(loading ? 'Loading preview…' : 'Preview unavailable')
+              : Image(
+                  key: ObjectKey(preview),
+                  image: snapshot.image,
+                  fit: BoxFit.cover,
+                  gaplessPlayback: true,
+                  excludeFromSemantics: true,
+                  errorBuilder: (_, _, _) => frame('Preview unavailable'),
+                  frameBuilder: (context, image, _, _) {
+                    final time = TimeOfDay.fromDateTime(snapshot.fetchedAt).format(context);
+                    final label = preview!.refreshFailed ? 'Refresh failed · Last updated' : 'Updated';
+                    return frame('$label at $time', image);
+                  },
+                ),
         ),
       ),
     );

@@ -23,6 +23,7 @@ Doorbell Companion rings your phone like a real call instead—a full-screen cal
 ## Features
 
 - **Rings like a real call.** High-priority FCM and APNs VoIP pushes break through immediately instead of landing as a quiet notification.
+- **Doorbell previews.** See a snapshot from each enabled doorbell when you open or return to the app. Tap refresh for new snapshots or tap a preview to watch live. The time shows when the phone fetched the image from Home Assistant.
 - **Instant video.** Displays a snapshot right away, pre-warms WebRTC while ringing so live video takes over at the first frame, and races your local and external Home Assistant addresses in parallel.
 - **Follow motion.** Turn on **Settings → Video → Follow motion** to pan toward nearby movement without changing the zoom. Processing stays on your phone. Tap the video to see the full frame and pause tracking.
 - **Two-way audio.** Hear visitors immediately, and talk back when your camera supports two-way audio.
@@ -43,7 +44,7 @@ Doorbell Companion rings your phone like a real call instead—a full-screen cal
 1. Open the app on your home Wi-Fi and tap your Home Assistant instance (or enter its URL).
 2. Sign in. Doorbell Companion discovers your doorbells and sets up one shared Home Assistant automation.
 3. Allow **Notifications** (plus **Full-screen calls** on Android) and **Microphone** for talkback.
-4. Under a doorbell, tap **View** to verify video and audio, then tap **Test ring** and lock your phone during the 3-second countdown.
+4. Tap a doorbell preview or **View live** to verify video and audio, then tap **Test ring** and lock your phone during the 3-second countdown.
 
 **Android ringing options:**
 
@@ -104,11 +105,11 @@ Doorbell Companion pairs a camera with a button on the same Home Assistant devic
 
 ### The snapshot loads, but live video times out away from home
 
-Tap **View** on your home Wi-Fi, then try again on mobile data. If video only works at home, the network may be blocking the direct WebRTC connection. A Cloudflare Tunnel can carry the snapshot, but live audio and video use a separate connection.
+Tap **View live** on your home Wi-Fi, then try again on mobile data. If video only works at home, the network may be blocking the direct WebRTC connection. A Cloudflare Tunnel can carry the snapshot, but live audio and video use a separate connection.
 
 A TURN relay gives WebRTC a fallback when a direct connection fails. To use Cloudflare, [create a TURN key](https://developers.cloudflare.com/realtime/turn/generate-credentials/) and install [Cloudflare TURN](https://github.com/luiscast84/ha-cloudflare-turn) from the Home Assistant Marketplace. Add the integration under **Settings → Devices & services** and enter the key ID and secret. The integration renews credentials automatically.
 
-Tap **View** again on the network where it failed. No changes are needed in Doorbell Companion.
+Tap **View live** again on the network where it failed. No changes are needed in Doorbell Companion.
 
 ### I can't talk back
 

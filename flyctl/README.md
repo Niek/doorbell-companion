@@ -18,7 +18,7 @@ Use `https://doorbell-companion-review.fly.dev` as the Home Assistant URL in the
 security find-generic-password -a doorbell-reviewer -s doorbell-companion-review -w
 ```
 
-Tap **View** on **Demo Doorbell** to see the silent sample video. Allow notifications, then use **Test ring** and lock the phone during the three-second countdown. The test ring is sent to the phone running the test. If the machine has stopped while idle, give the first connection time to wake it.
+Tap **View live** on **Demo Doorbell** to see the silent sample video. Allow notifications, then use **Test ring** and lock the phone during the three-second countdown. The test ring is sent to the phone running the test. If the machine has stopped while idle, give the first connection time to wake it.
 
 ## Camera fixture
 

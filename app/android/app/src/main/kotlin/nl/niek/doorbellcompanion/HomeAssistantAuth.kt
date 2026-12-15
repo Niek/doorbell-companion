@@ -1211,6 +1211,19 @@ object HomeAssistantAuth {
         else -> a == b
     }
 
+    fun doorbellPreview(context: Context, camera: String): ByteArray? {
+        if (isPendingDisconnect(context) || camera in getDisabledCameraIds(context) ||
+            getSavedDoorbells(context).none { it.cameraEntityId == camera }
+        ) return null
+        val token = getAccessToken(context) ?: return null
+        val urls = endpoints(context)
+        val endpoint = urls.singleOrNull() ?: firstReachableEndpoint(urls, token) ?: return null
+        val request = haRequest(endpoint, token, "/api/camera_proxy/$camera").build()
+        return httpClient.newCall(request).execute().use { response ->
+            if (response.isSuccessful) response.body?.bytes() else null
+        }
+    }
+
     fun sendTestPushViaHa(context: Context, camera: String? = null) {
         val candidates = endpoints(context)
         if (candidates.isEmpty()) error("Home Assistant not configured")

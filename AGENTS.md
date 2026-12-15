@@ -15,7 +15,7 @@ The Android application ID and iOS bundle ID are both `nl.niek.doorbellcompanion
 
 - From `app/`, run `flutter pub get` and `flutter analyze`. Match the Flutter version in the Android workflow when reproducing CI.
 - From `app/`, run `flutter build apk --release` for Android or `flutter build ios --simulator` on macOS for an iOS compile check. Use a signed iPhone build to verify APNs VoIP delivery and CallKit.
-- In the app, use **View** on a doorbell for camera and audio, then **Test ring** with the phone locked to verify the Home Assistant push path.
+- In the app, use **View live** on a doorbell for camera and audio, then **Test ring** with the phone locked to verify the Home Assistant push path.
 - From `worker/`, run `node --test index.test.mjs` and `npx wrangler deploy --dry-run` to test and check the relay bundle locally.
 - From the repository root, run `node --test tool/release.test.mjs` to test the release tooling offline.
 
@@ -24,7 +24,7 @@ The Android application ID and iOS bundle ID are both `nl.niek.doorbellcompanion
 Use the isolated Fly Home Assistant instance for sign-in, camera playback, and push checks. The Git-ignored `.env` at the repository root contains `REVIEW_HA_URL`, `REVIEW_HA_USERNAME`, and `REVIEW_HA_PASSWORD`. Use these values for the app's Home Assistant sign-in and keep the password out of logs, screenshots, and shared notes. The password is also stored in macOS Keychain under service `doorbell-companion-review` and account `doorbell-reviewer`.
 
 1. On a test device, connect to `REVIEW_HA_URL` and sign in with the demo credentials. If the first connection times out, allow up to a minute for Fly to start and retry.
-2. Open **View** on **Demo Doorbell** and check that the snapshot loads and the silent video loop plays.
+2. Open **View live** on **Demo Doorbell** and check that the snapshot loads and the silent video loop plays.
 3. On a physical phone, allow notifications, tap **Test ring**, and lock the phone during the three-second countdown. Confirm that the incoming call appears on the locked screen. Use a signed iPhone build for the APNs VoIP and CallKit check.
 
 ## GitHub Actions

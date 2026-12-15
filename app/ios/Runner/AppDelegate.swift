@@ -134,6 +134,15 @@ import UserNotifications
           result(flutterError(error))
         }
       }
+    case "getDoorbellPreview":
+      guard !disconnecting, let camera = arguments["camera"] as? String else {
+        result(nil)
+        return
+      }
+      Task {
+        let data = try? await home.doorbellPreview(camera: camera)
+        result(data.map { FlutterStandardTypedData(bytes: $0) })
+      }
     case "testCall":
       guard let bell = home.selectedDoorbell(camera: arguments["camera"] as? String) else {
         result(flutterError(DoorbellCompanionError("This doorbell is no longer available")))
