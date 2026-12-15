@@ -114,6 +114,8 @@ class AppStatus {
     this.doorbells = const [],
     this.actions = const [],
     this.globalActionEntityIds = const [],
+    this.actionIcons = const {},
+    this.lockScreenEntityIds = const {},
     this.notificationsGranted = true,
     this.microphoneGranted = false,
     this.fullScreenGranted = true,
@@ -131,6 +133,12 @@ class AppStatus {
 
   /// Actions shown on every doorbell's call screen.
   final List<String> globalActionEntityIds;
+
+  /// Saved icon choices by entity ID, including entities Home Assistant no longer reports.
+  final Map<String, String> actionIcons;
+
+  /// Android only: entity IDs allowed to run from the lock screen, including ones Home Assistant no longer reports.
+  final Set<String> lockScreenEntityIds;
   final bool notificationsGranted;
   final bool microphoneGranted;
   final bool fullScreenGranted;
@@ -164,6 +172,11 @@ class AppStatus {
       globalActionEntityIds: ((map['globalActionEntityIds'] as List<Object?>?) ?? const [])
           .whereType<String>()
           .toList(),
+      actionIcons: {
+        for (final entry in ((map['actionIcons'] as Map<Object?, Object?>?) ?? const {}).entries)
+          if (entry.key is String && entry.value is String) entry.key as String: entry.value as String,
+      },
+      lockScreenEntityIds: ((map['lockScreenEntityIds'] as List<Object?>?) ?? const []).whereType<String>().toSet(),
       notificationsGranted: map['notificationsGranted'] != false,
       microphoneGranted: map['microphoneGranted'] == true,
       fullScreenGranted: map['fullScreenGranted'] != false,
@@ -1154,13 +1167,32 @@ class _CameraPreview extends StatelessWidget {
   }
 }
 
+/// Icon and lock-screen choice for one action.
+class ActionOptions {
+  const ActionOptions({this.icon, this.lockScreen = false});
+
+  final String? icon;
+  final bool lockScreen;
+
+  @override
+  bool operator ==(Object other) => other is ActionOptions && other.icon == icon && other.lockScreen == lockScreen;
+
+  @override
+  int get hashCode => Object.hash(icon, lockScreen);
+
+  @override
+  String toString() => 'ActionOptions(icon: $icon, lockScreen: $lockScreen)';
+}
+
 /// What the user chose in [ActionPickerPage]. Nothing is saved until the page is confirmed.
 class ActionPickerResult {
-  const ActionPickerResult({required this.ids, required this.icons, required this.lockScreen});
+  const ActionPickerResult({required this.ids, required this.options});
 
   final List<String> ids;
-  final Map<String, String?> icons;
-  final Set<String> lockScreen;
+
+  /// Only the actions whose icon or lock-screen choice the user changed, so saving one scope
+  /// never overwrites choices made for another.
+  final Map<String, ActionOptions> options;
 }
 
 /// Full-screen picker for the call-screen actions, so search results stay usable with the keyboard open.
@@ -1171,11 +1203,17 @@ class ActionPickerPage extends StatefulWidget {
     required this.actions,
     required this.selected,
     this.showLockScreen = false,
+    this.savedIcons = const {},
+    this.savedLockScreen = const {},
   });
 
   final String title;
   final List<ActionItem> actions;
   final List<String> selected;
+
+  /// Saved options, used for selected entities that Home Assistant no longer reports.
+  final Map<String, String> savedIcons;
+  final Set<String> savedLockScreen;
 
   /// Android only: offer the per-action "allow on lock screen" switch.
   final bool showLockScreen;
@@ -1186,17 +1224,24 @@ class ActionPickerPage extends StatefulWidget {
 
 class _ActionPickerPageState extends State<ActionPickerPage> {
   late final Set<String> _selected = {...widget.selected};
-  late final Map<String, String?> _icons = {for (final a in widget.actions) a.entityId: a.icon};
-  late final Set<String> _lockScreen = {
-    for (final a in widget.actions)
-      if (a.lockScreen) a.entityId,
-  };
   late final List<ActionItem> _all = [
     ...widget.actions,
-    // A saved choice Home Assistant no longer reports stays visible, so it can be removed on purpose.
+    // A saved choice Home Assistant no longer reports stays visible with its options, so it can be removed on purpose.
     for (final id in widget.selected)
-      if (!widget.actions.any((a) => a.entityId == id)) ActionItem(entityId: id, name: id, missing: true),
+      if (!widget.actions.any((a) => a.entityId == id))
+        ActionItem(
+          entityId: id,
+          name: id,
+          icon: widget.savedIcons[id],
+          lockScreen: widget.savedLockScreen.contains(id),
+          missing: true,
+        ),
   ];
+  late final Map<String, String?> _icons = {for (final a in _all) a.entityId: a.icon};
+  late final Set<String> _lockScreen = {
+    for (final a in _all)
+      if (a.lockScreen) a.entityId,
+  };
   late final List<String> _domains = ({for (final a in _all) a.domain}.toList()..sort());
   String _query = '';
   String? _domain; // null shows every type
@@ -1232,13 +1277,21 @@ class _ActionPickerPageState extends State<ActionPickerPage> {
     );
   }
 
+  ActionOptions _optionsFor(ActionItem a) => ActionOptions(
+    icon: _icons[a.entityId],
+    // The switch is only shown for selected actions on Android: anything else keeps its saved value.
+    lockScreen: widget.showLockScreen && _selected.contains(a.entityId) ? _lockScreen.contains(a.entityId) : a.lockScreen,
+  );
+
   void _save() {
     Navigator.of(context).pop(
       ActionPickerResult(
         // Keep the order of the entity list so buttons always appear in the same place.
         ids: [for (final a in _all) if (_selected.contains(a.entityId)) a.entityId],
-        icons: Map.of(_icons),
-        lockScreen: _lockScreen.intersection(_selected),
+        options: {
+          for (final a in _all)
+            if (_optionsFor(a) != ActionOptions(icon: a.icon, lockScreen: a.lockScreen)) a.entityId: _optionsFor(a),
+        },
       ),
     );
   }
@@ -1351,7 +1404,7 @@ class _ActionPickerPageState extends State<ActionPickerPage> {
                               dense: true,
                               contentPadding: const EdgeInsets.only(left: 72, right: 16),
                               title: const Text('Allow on lock screen'),
-                              subtitle: const Text('Otherwise the phone must be unlocked first.'),
+                              subtitle: const Text('Otherwise the phone must be unlocked first. Applies to every doorbell.'),
                               value: _lockScreen.contains(action.entityId),
                               onChanged: (on) => setState(() {
                                 if (on) {
@@ -1396,18 +1449,17 @@ class SettingsScreen extends StatelessWidget {
           actions: st.actions,
           selected: before,
           showLockScreen: Theme.of(context).platform == TargetPlatform.android,
+          savedIcons: st.actionIcons,
+          savedLockScreen: st.lockScreenEntityIds,
         ),
       ),
     );
     if (result == null) return;
     String? err = await controller.setDoorbellActions(db?.cameraEntityId, result.ids);
     // Icons and lock-screen choices are saved only now, so cancelling the picker changes nothing.
-    for (final action in st.actions) {
-      final icon = result.icons[action.entityId];
-      final lockScreen = result.lockScreen.contains(action.entityId);
-      if (icon != action.icon || lockScreen != action.lockScreen) {
-        err ??= await controller.setActionOptions(action.entityId, icon: icon, lockScreen: lockScreen);
-      }
+    // Only the ones the user changed are written, including for entities Home Assistant no longer reports.
+    for (final MapEntry(key: entityId, value: options) in result.options.entries) {
+      err ??= await controller.setActionOptions(entityId, icon: options.icon, lockScreen: options.lockScreen);
     }
     if (err != null && context.mounted) _showMessage(context, err);
   }
@@ -1591,7 +1643,9 @@ class SettingsScreen extends StatelessWidget {
                 Padding(
                   padding: const EdgeInsets.fromLTRB(4, 8, 4, 0),
                   child: Text(
-                    'Choose locks, covers, lights, switches, buttons and scripts to show as buttons on the call screen. Opening locks and covers asks you to unlock the phone first.',
+                    theme.platform == TargetPlatform.android
+                        ? 'Choose locks, covers, lights, switches, buttons and scripts to show as buttons on the call screen. By default, every action asks you to unlock the phone first. To skip this for a specific action, turn on Allow on lock screen for it.'
+                        : 'Choose locks, covers, lights, switches, buttons and scripts to show as buttons on the call screen.',
                     style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
                   ),
                 ),

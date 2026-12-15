@@ -224,6 +224,7 @@ import UserNotifications
         return value
       },
       "globalActionEntityIds": home.globalActions,
+      "actionIcons": home.actionIcons,
       "followMotion": UserDefaults.standard.bool(forKey: "followMotion"),
       "microphoneGranted": AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
       "pushReady": pushReady,

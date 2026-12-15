@@ -1016,6 +1016,18 @@ object HomeAssistantAuth {
     fun getActionIcon(context: Context, entityId: String): String? =
         iconMap(context).optNonBlankString(entityId)?.takeIf { it != "null" }
 
+    /** Every saved icon choice, including for entities Home Assistant no longer reports. */
+    fun getActionIcons(context: Context): Map<String, String> {
+        val map = iconMap(context)
+        return map.keys().asSequence()
+            .mapNotNull { id -> map.optNonBlankString(id)?.takeIf { it != "null" }?.let { id to it } }
+            .toMap()
+    }
+
+    /** Every entity allowed to run from the lock screen, including ones Home Assistant no longer reports. */
+    fun getLockScreenEntityIds(context: Context): Set<String> =
+        prefs(context).getStringSet("ha_action_lock_screen", emptySet())?.toSet() ?: emptySet()
+
     /** Whether this action may run from the lock screen. Off by default: the phone must be unlocked first. */
     fun allowsLockScreen(context: Context, entityId: String): Boolean =
         entityId in (prefs(context).getStringSet("ha_action_lock_screen", emptySet()) ?: emptySet())

@@ -15,6 +15,8 @@ void main() {
     List<ActionItem> actions = const [_gate, _porch],
     List<String> selected = const [],
     bool showLockScreen = false,
+    Map<String, String> savedIcons = const {},
+    Set<String> savedLockScreen = const {},
     Size size = const Size(390, 850),
   }) async {
     result = null;
@@ -36,6 +38,8 @@ void main() {
                       actions: actions,
                       selected: selected,
                       showLockScreen: showLockScreen,
+                      savedIcons: savedIcons,
+                      savedLockScreen: savedLockScreen,
                     ),
                   ),
                 );
@@ -89,7 +93,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Save'));
     await tester.pumpAndSettle();
-    expect(result!.icons['lock.gate'], 'key');
+    expect(result!.options, {'lock.gate': const ActionOptions(icon: 'key')});
   });
 
   testWidgets('search, type and selected filters narrow the list while keeping selections', (tester) async {
@@ -128,14 +132,95 @@ void main() {
     expect(find.text('Allow on lock screen'), findsOneWidget);
     await tester.tap(find.text('Save'));
     await tester.pumpAndSettle();
-    expect(result!.lockScreen, isEmpty);
+    expect(result!.options, isEmpty);
 
     await open(tester, selected: ['lock.gate'], showLockScreen: true);
     await tester.tap(find.text('Allow on lock screen'));
     await tester.pump();
     await tester.tap(find.text('Save'));
     await tester.pumpAndSettle();
-    expect(result!.lockScreen, {'lock.gate'});
+    expect(result!.options, {'lock.gate': const ActionOptions(lockScreen: true)});
+  });
+
+  testWidgets('saving one scope never rewrites lock-screen access chosen in another', (tester) async {
+    // The gate was allowed on the lock screen from Front, and is not one of the actions for all doorbells.
+    const allowedGate = ActionItem(entityId: 'lock.gate', name: 'Gate', lockScreen: true);
+
+    // All doorbells: saved without changes.
+    await open(tester, actions: const [allowedGate, _porch], selected: ['light.porch'], showLockScreen: true);
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(result!.ids, ['light.porch']);
+    expect(result!.options, isEmpty);
+
+    // All doorbells: selecting and deselecting the gate is not an edit of its permission either.
+    await open(tester, actions: const [allowedGate, _porch], selected: ['light.porch'], showLockScreen: true);
+    await tester.tap(find.text('Gate'));
+    await tester.pump();
+    await tester.tap(find.text('Gate'));
+    await tester.pump();
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(result!.options, isEmpty);
+
+    // Front: saved without changes keeps it, and only an explicit switch off revokes it.
+    await open(tester, actions: const [allowedGate, _porch], selected: ['lock.gate'], showLockScreen: true);
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(result!.options, isEmpty);
+
+    await open(tester, actions: const [allowedGate, _porch], selected: ['lock.gate'], showLockScreen: true);
+    await tester.tap(find.text('Allow on lock screen'));
+    await tester.pump();
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(result!.options, {'lock.gate': const ActionOptions()});
+  });
+
+  testWidgets('options of an action missing from Home Assistant are loaded and saved', (tester) async {
+    await open(
+      tester,
+      selected: ['script.gone'],
+      showLockScreen: true,
+      savedIcons: {'script.gone': 'garage'},
+      savedLockScreen: {'script.gone'},
+    );
+    expect(find.byIcon(actionIcons['garage']!), findsOneWidget);
+    final allowed = tester.widget<SwitchListTile>(find.widgetWithText(SwitchListTile, 'Allow on lock screen'));
+    expect(allowed.value, isTrue);
+
+    // Unchanged options are not rewritten.
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(result!.options, isEmpty);
+
+    // Edits are returned for the missing entity like for any other.
+    await open(
+      tester,
+      selected: ['script.gone'],
+      showLockScreen: true,
+      savedIcons: {'script.gone': 'garage'},
+      savedLockScreen: {'script.gone'},
+    );
+    // The missing entity is listed after the ones Home Assistant reports.
+    await tester.tap(find.byTooltip('Choose icon').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('key'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Allow on lock screen'));
+    await tester.pump();
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(result!.options, {'script.gone': const ActionOptions(icon: 'key')});
+  });
+
+  test('saved options are read for every entity, including missing ones', () {
+    final status = AppStatus.fromMap({
+      'actionIcons': {'script.gone': 'garage'},
+      'lockScreenEntityIds': ['script.gone'],
+    });
+    expect(status.actionIcons, {'script.gone': 'garage'});
+    expect(status.lockScreenEntityIds, {'script.gone'});
   });
 
   testWidgets('results stay visible on a small screen with the keyboard open', (tester) async {

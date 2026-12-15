@@ -51,6 +51,19 @@ class CallActivity : Activity() {
     private lateinit var dismiss: CallButton
     private lateinit var actionsRow: LinearLayout
     private val actionButtons = mutableMapOf<String, CallButton>()
+
+    /**
+     * Shows the outcome on this screen's button, whichever call screen started the request:
+     * reopening the call while a request is in flight must not leave the new button on "Sending…".
+     */
+    private val actionFinished = PendingActions.Listener { entityId, error ->
+        main.post {
+            // A screen that is closing leaves the result to the one replacing it, so an error is shown once.
+            if (isFinishing || isDestroyed) return@post
+            actionButtons[entityId]?.showResult(error == null)
+            if (error != null) Toast.makeText(this, error, Toast.LENGTH_LONG).show()
+        }
+    }
     private lateinit var remoteVideo: SurfaceViewRenderer
     private lateinit var snapshotView: ImageView
     private var backCallback: OnBackInvokedCallback? = null
@@ -263,13 +276,8 @@ class CallActivity : Activity() {
                 Log.w("DoorbellCompanion", "Action ${action.entityId} failed: ${e.message}")
                 e.message ?: "Action failed"
             }
-            pendingActions.finish(action.entityId)
-            main.post {
-                if (isDestroyed) return@post
-                // Look the button up now: a reconnect may have replaced the one that was tapped.
-                actionButtons[action.entityId]?.showResult(error == null)
-                if (error != null) Toast.makeText(this, error, Toast.LENGTH_LONG).show()
-            }
+            // Every open call screen listening on the shared tracker shows the result, see [actionFinished].
+            pendingActions.finish(action.entityId, error)
         }
     }
 
@@ -320,6 +328,7 @@ class CallActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingActions.addListener(actionFinished)
         val sameProcessState = savedInstanceState?.takeIf { it.getInt("pid", -1) == Process.myPid() }
         val adoptedRing = if (savedInstanceState != null && sameProcessState == null) {
             RingNotification.currentRing() ?: run {
@@ -855,6 +864,7 @@ class CallActivity : Activity() {
     }
 
     override fun onDestroy() {
+        pendingActions.removeListener(actionFinished)
         timing?.mark("activity_destroyed")
         if (Build.VERSION.SDK_INT >= 33) {
             backCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }

@@ -412,6 +412,8 @@ class MainActivity : FlutterActivity() {
             "doorbells" to doorbellMaps,
             "actions" to actionMaps,
             "globalActionEntityIds" to HomeAssistantAuth.getActionIds(this, HomeAssistantAuth.GLOBAL_ACTIONS),
+            "actionIcons" to HomeAssistantAuth.getActionIcons(this),
+            "lockScreenEntityIds" to HomeAssistantAuth.getLockScreenEntityIds(this).toList(),
             "followMotion" to prefs.getBoolean("followMotion", false),
             "notificationsGranted" to notifGranted,
             "microphoneGranted" to micGranted,
