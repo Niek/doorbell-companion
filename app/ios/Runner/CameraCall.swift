@@ -383,6 +383,8 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
   /// Buttons shown on the call screen for this doorbell.
   var actions: [HAAction] { home.actions(for: bell.camera) }
 
+  func iconKey(for action: HAAction) -> String? { home.actionIcons[action.entityId] }
+
   func run(_ action: HAAction) async throws {
     try await home.runAction(action)
   }
@@ -681,7 +683,7 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
     actionRow.spacing = 20
     actionRow.alignment = .top
     for action in call.actions {
-      let control = CallControl(symbol: Self.symbol(for: action), title: action.name,
+      let control = CallControl(symbol: Self.symbol(for: action, call: call), title: action.name,
                                 color: UIColor(white: 1, alpha: 0.22))
       control.addAction(UIAction { [weak self, weak control] _ in
         guard let self, let control else { return }
@@ -729,7 +731,22 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
     update()
   }
 
-  private static func symbol(for action: HAAction) -> String {
+  private static func symbol(for action: HAAction, call: CameraCall) -> String {
+    switch call.iconKey(for: action) {
+    case "lock_open": return "lock.open.fill"
+    case "lock": return "lock.fill"
+    case "key": return "key.fill"
+    case "door": return "door.left.hand.open"
+    case "garage": return "car.fill"
+    case "gate": return "arrow.up.to.line"
+    case "light": return "lightbulb.fill"
+    case "power": return "power"
+    case "play": return "play.fill"
+    case "touch": return "hand.tap.fill"
+    case "bell": return "bell.fill"
+    case "home": return "house.fill"
+    default: break
+    }
     switch action.domain {
     case "lock": "lock.open.fill"
     case "cover": "arrow.up.to.line"
@@ -745,7 +762,7 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
     guard control.isEnabled else { return }
     control.isEnabled = false
     let title = action.name
-    let symbol = Self.symbol(for: action)
+    let symbol = Self.symbol(for: action, call: call)
     control.update(symbol: "ellipsis", title: "Sending…")
     Task { @MainActor [weak self, weak control] in
       guard let self else { return }

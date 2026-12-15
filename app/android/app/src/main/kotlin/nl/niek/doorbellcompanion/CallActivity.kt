@@ -184,13 +184,30 @@ class CallActivity : Activity() {
         }
     }
 
-    private fun iconFor(action: ActionInfo): Int = when (action.domain) {
-        "lock" -> R.drawable.ic_lock_open
-        "cover" -> R.drawable.ic_cover_open
-        "light" -> R.drawable.ic_light
-        "switch" -> R.drawable.ic_power
-        "script" -> R.drawable.ic_play
-        else -> R.drawable.ic_touch
+    private fun iconFor(action: ActionInfo): Int {
+        val chosen = when (HomeAssistantAuth.getActionIcon(this, action.entityId)) {
+            "lock_open" -> R.drawable.ic_lock_open
+            "lock" -> R.drawable.ic_lock
+            "key" -> R.drawable.ic_key
+            "door" -> R.drawable.ic_door
+            "garage" -> R.drawable.ic_garage
+            "gate" -> R.drawable.ic_cover_open
+            "light" -> R.drawable.ic_light
+            "power" -> R.drawable.ic_power
+            "play" -> R.drawable.ic_play
+            "touch" -> R.drawable.ic_touch
+            "bell" -> R.drawable.ic_bell
+            "home" -> R.drawable.ic_home
+            else -> null
+        }
+        return chosen ?: when (action.domain) {
+            "lock" -> R.drawable.ic_lock_open
+            "cover" -> R.drawable.ic_cover_open
+            "light" -> R.drawable.ic_light
+            "switch" -> R.drawable.ic_power
+            "script" -> R.drawable.ic_play
+            else -> R.drawable.ic_touch
+        }
     }
 
     /** Rebuilds the extra action buttons for the doorbell being shown. */

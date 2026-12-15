@@ -185,6 +185,14 @@ class MainActivity : FlutterActivity() {
                     result.success(buildStatusMap())
                 }
 
+                "setActionIcon" -> {
+                    val entityId = call.argument<String>("entityId")
+                    if (!entityId.isNullOrBlank()) {
+                        HomeAssistantAuth.setActionIcon(this, entityId, call.argument<String>("icon"))
+                    }
+                    result.success(buildStatusMap())
+                }
+
                 "setDoorbellActions" -> {
                     // An empty or missing camera ID means the actions shown for every doorbell.
                     val scope = call.argument<String>("cameraEntityId")?.takeIf { it.isNotBlank() }
@@ -379,7 +387,12 @@ class MainActivity : FlutterActivity() {
             )
         }
         val actionMaps = HomeAssistantAuth.getAvailableActions(this).map { action ->
-            mapOf("entityId" to action.entityId, "name" to action.name, "domain" to action.domain)
+            mapOf(
+                "entityId" to action.entityId,
+                "name" to action.name,
+                "domain" to action.domain,
+                "icon" to HomeAssistantAuth.getActionIcon(this, action.entityId),
+            )
         }
         val notifGranted = getSystemService(NotificationManager::class.java).areNotificationsEnabled()
         val micGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED

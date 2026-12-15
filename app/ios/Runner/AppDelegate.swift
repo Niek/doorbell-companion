@@ -107,6 +107,11 @@ import UserNotifications
         }
       }
       result(status())
+    case "setActionIcon":
+      if let entity = arguments["entityId"] as? String {
+        home.setActionIcon(entity, arguments["icon"] as? String)
+      }
+      result(status())
     case "setDoorbellActions":
       // An empty camera ID means the actions shown for every doorbell.
       home.setActions(camera: arguments["cameraEntityId"] as? String,
@@ -212,7 +217,11 @@ import UserNotifications
     var value: JSON = [
       "haConnected": home.url != nil, "haUrl": home.url?.absoluteString ?? "",
       "doorbells": home.doorbells.map(\.flutterValue),
-      "actions": home.availableActions.map(\.flutterValue),
+      "actions": home.availableActions.map { action -> JSON in
+        var value = action.flutterValue
+        value["icon"] = home.actionIcons[action.entityId] ?? NSNull()
+        return value
+      },
       "globalActionEntityIds": home.globalActions,
       "followMotion": UserDefaults.standard.bool(forKey: "followMotion"),
       "microphoneGranted": AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,

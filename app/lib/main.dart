@@ -32,18 +32,49 @@ class DoorbellItem {
 
 /// A Home Assistant entity that can be triggered from the call screen.
 class ActionItem {
-  const ActionItem({required this.entityId, required this.name});
+  const ActionItem({required this.entityId, required this.name, this.icon});
 
   final String entityId;
   final String name;
 
+  /// Icon key chosen by the user, or null for the default of the entity's type.
+  final String? icon;
+
   String get domain => entityId.split('.').first;
+
+  /// The icon shown for this action: the chosen one, else the default for its type.
+  IconData get iconData => actionIcons[icon] ?? actionIcons[_defaultActionIcons[domain] ?? 'touch']!;
 
   factory ActionItem.fromMap(Map<Object?, Object?> map) => ActionItem(
     entityId: (map['entityId'] as String?) ?? '',
     name: (map['name'] as String?) ?? (map['entityId'] as String?) ?? '',
+    icon: map['icon'] as String?,
   );
 }
+
+/// Icons offered for call-screen actions. Keys match the native Android and iOS icon sets.
+const actionIcons = <String, IconData>{
+  'lock_open': Icons.lock_open,
+  'lock': Icons.lock_outline,
+  'key': Icons.vpn_key_outlined,
+  'door': Icons.door_front_door_outlined,
+  'garage': Icons.garage_outlined,
+  'gate': Icons.vertical_align_top,
+  'light': Icons.lightbulb_outline,
+  'power': Icons.power_settings_new,
+  'play': Icons.play_arrow,
+  'touch': Icons.touch_app_outlined,
+  'bell': Icons.notifications_outlined,
+  'home': Icons.home_outlined,
+};
+
+const _defaultActionIcons = <String, String>{
+  'lock': 'lock_open',
+  'cover': 'gate',
+  'light': 'light',
+  'switch': 'power',
+  'script': 'play',
+};
 
 class DiscoveredInstance {
   const DiscoveredInstance({
@@ -348,6 +379,19 @@ class DoorbellCompanionController extends ChangeNotifier {
       return null;
     } on PlatformException catch (e) {
       return e.message ?? 'Could not update the doorbell';
+    }
+  }
+
+  Future<String?> setActionIcon(String entityId, String? icon) async {
+    try {
+      final raw = await _channel.invokeMethod<Map<Object?, Object?>>('setActionIcon', {
+        'entityId': entityId,
+        'icon': icon,
+      });
+      if (raw != null) _applyStatus(raw);
+      return null;
+    } on PlatformException catch (e) {
+      return e.message ?? 'Could not change the icon';
     }
   }
 
@@ -1109,12 +1153,43 @@ class SettingsScreen extends StatelessWidget {
     return names.isEmpty ? 'No actions' : names.join(', ');
   }
 
+  /// Returns the chosen icon key, an empty string for the default icon, or null if dismissed.
+  Future<String?> _pickIcon(BuildContext context, String name, String? current) {
+    return showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Icon for $name'),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final entry in actionIcons.entries)
+                IconButton.filledTonal(
+                  tooltip: entry.key.replaceAll('_', ' '),
+                  isSelected: entry.key == current,
+                  icon: Icon(entry.value),
+                  onPressed: () => Navigator.of(ctx).pop(entry.key),
+                ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(''), child: const Text('Default')),
+          TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('Cancel')),
+        ],
+      ),
+    );
+  }
+
   Future<void> _pickActions(BuildContext context, DoorbellItem? db, String title) async {
     final actions = controller.status.actions;
     final selected = <String>{...(db?.actionEntityIds ?? controller.status.globalActionEntityIds)};
     var query = '';
     String? domain; // null shows every type
     var onlySelected = false;
+    final icons = {for (final a in actions) a.entityId: a.icon};
     final domains = {for (final a in actions) a.domain}.toList()..sort();
     final saved = await showDialog<bool>(
       context: context,
@@ -1185,6 +1260,24 @@ class SettingsScreen extends StatelessWidget {
                                         }),
                                         title: Text(action.name),
                                         subtitle: Text(action.entityId),
+                                        secondary: IconButton(
+                                          tooltip: 'Choose icon',
+                                          icon: Icon(
+                                            ActionItem(
+                                              entityId: action.entityId,
+                                              name: action.name,
+                                              icon: icons[action.entityId],
+                                            ).iconData,
+                                          ),
+                                          onPressed: () async {
+                                            final picked = await _pickIcon(ctx, action.name, icons[action.entityId]);
+                                            if (picked == null) return;
+                                            final key = picked.isEmpty ? null : picked;
+                                            setState(() => icons[action.entityId] = key);
+                                            final err = await controller.setActionIcon(action.entityId, key);
+                                            if (err != null && context.mounted) _showMessage(context, err);
+                                          },
+                                        ),
                                       ),
                                   ],
                                 ),

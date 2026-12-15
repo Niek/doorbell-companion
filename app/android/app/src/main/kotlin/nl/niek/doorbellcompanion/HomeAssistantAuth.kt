@@ -238,6 +238,7 @@ object HomeAssistantAuth {
                 .remove("ha_disabled_cameras")
                 .remove("ha_actions_available")
                 .remove("ha_actions")
+                .remove("ha_action_icons")
                 .remove("ha_ice_servers")
                 .remove("ha_ice_servers_time")
                 .remove("ha_notify_service")
@@ -464,6 +465,7 @@ object HomeAssistantAuth {
                                 .remove("ha_disabled_cameras")
                 .remove("ha_actions_available")
                 .remove("ha_actions")
+                .remove("ha_action_icons")
                                 .remove("ha_two_way_cameras")
                                 .remove("ha_data_channels")
                                 .remove("ha_legacy_device")
@@ -1003,6 +1005,22 @@ object HomeAssistantAuth {
     fun getActionIds(context: Context, scope: String): List<String> {
         val arr = actionMap(context).optJSONArray(scope) ?: return emptyList()
         return (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotBlank() }
+    }
+
+    private fun iconMap(context: Context): JSONObject = try {
+        JSONObject(prefs(context).getString("ha_action_icons", null) ?: "{}")
+    } catch (_: Exception) {
+        JSONObject()
+    }
+
+    /** The icon key the user picked for this entity, or null for the default of its type. */
+    fun getActionIcon(context: Context, entityId: String): String? =
+        iconMap(context).optNonBlankString(entityId)?.takeIf { it != "null" }
+
+    fun setActionIcon(context: Context, entityId: String, icon: String?) {
+        val map = iconMap(context)
+        if (icon.isNullOrBlank()) map.remove(entityId) else map.put(entityId, icon)
+        prefs(context).edit().putString("ha_action_icons", map.toString()).apply()
     }
 
     fun setActionIds(context: Context, scope: String, entityIds: List<String>) {

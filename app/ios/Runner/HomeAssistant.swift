@@ -138,6 +138,8 @@ final class HomeAssistant {
   private(set) var availableActions: [HAAction]
   /// Entities shown on the call screen of every doorbell.
   private(set) var globalActions: [String]
+  /// Icon keys the user picked per action entity; missing entries use the default for the entity type.
+  private(set) var actionIcons: [String: String]
   private(set) var localURL: URL?
   private(set) var externalURL: URL?
   private var instanceID: String?
@@ -197,6 +199,7 @@ final class HomeAssistant {
       try? JSONDecoder().decode([HAAction].self, from: $0)
     } ?? []
     globalActions = defaults.stringArray(forKey: "global_actions") ?? []
+    actionIcons = defaults.dictionary(forKey: "action_icons") as? [String: String] ?? [:]
     localURL = defaults.url(forKey: "local_url")
     externalURL = defaults.url(forKey: "external_url")
     instanceID = defaults.string(forKey: "instance_id")
@@ -678,6 +681,11 @@ final class HomeAssistant {
     }
   }
 
+  func setActionIcon(_ entity: String, _ icon: String?) {
+    if let icon, !icon.isEmpty { actionIcons[entity] = icon } else { actionIcons[entity] = nil }
+    defaults.set(actionIcons, forKey: "action_icons")
+  }
+
   /// Actions for a call: the ones for every doorbell first, then this doorbell's own.
   func actions(for camera: String) -> [HAAction] {
     let own = doorbells.first { $0.camera == camera }?.actions ?? []
@@ -860,6 +868,7 @@ final class HomeAssistant {
     doorbells = []
     availableActions = []
     globalActions = []
+    actionIcons = [:]
     localURL = nil
     externalURL = nil
     instanceID = nil
@@ -867,7 +876,7 @@ final class HomeAssistant {
     deviceRegistration = nil
     registeredPushToken = nil
     registrationServer = nil
-    for key in ["doorbells", "available_actions", "global_actions", "local_url", "external_url", "instance_id", "ice_servers", "ice_servers_time",
+    for key in ["doorbells", "available_actions", "global_actions", "action_icons", "local_url", "external_url", "instance_id", "ice_servers", "ice_servers_time",
                 "synced_doorbell_subscription", "registration", "registered_push_token",
                 "registration_server"] {
       defaults.removeObject(forKey: key)
