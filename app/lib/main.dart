@@ -1249,18 +1249,12 @@ class SettingsScreen extends StatelessWidget {
                               : ListView(
                                   children: [
                                     for (final action in visible)
-                                      CheckboxListTile(
-                                        value: selected.contains(action.entityId),
-                                        onChanged: (on) => setState(() {
-                                          if (on == true) {
-                                            selected.add(action.entityId);
-                                          } else {
-                                            selected.remove(action.entityId);
-                                          }
+                                      ListTile(
+                                        onTap: () => setState(() {
+                                          if (!selected.remove(action.entityId)) selected.add(action.entityId);
                                         }),
-                                        title: Text(action.name),
-                                        subtitle: Text(action.entityId),
-                                        secondary: IconButton(
+                                        // The icon button and the row toggle are separate tap targets.
+                                        leading: IconButton(
                                           tooltip: 'Choose icon',
                                           icon: Icon(
                                             ActionItem(
@@ -1277,6 +1271,18 @@ class SettingsScreen extends StatelessWidget {
                                             final err = await controller.setActionIcon(action.entityId, key);
                                             if (err != null && context.mounted) _showMessage(context, err);
                                           },
+                                        ),
+                                        title: Text(action.name),
+                                        subtitle: Text(action.entityId),
+                                        trailing: Checkbox(
+                                          value: selected.contains(action.entityId),
+                                          onChanged: (on) => setState(() {
+                                            if (on == true) {
+                                              selected.add(action.entityId);
+                                            } else {
+                                              selected.remove(action.entityId);
+                                            }
+                                          }),
                                         ),
                                       ),
                                   ],
