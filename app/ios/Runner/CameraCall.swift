@@ -380,11 +380,11 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
     return false
   }
 
-  /// Whether a gate lock is selected for this doorbell.
-  var canOpenGate: Bool { home.selectedDoorbell(camera: bell.camera)?.lock != nil }
+  /// Buttons shown on the call screen for this doorbell.
+  var actions: [HAAction] { home.actions(for: bell.camera) }
 
-  func openGate() async throws {
-    try await home.openGate(camera: bell.camera)
+  func run(_ action: HAAction) async throws {
+    try await home.runAction(action)
   }
 
   func answer() {
@@ -581,7 +581,6 @@ private final class MotionSink: NSObject, RTCVideoRenderer {
 final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
   private let call: CameraCall
   private let toggleMuteAction: () -> Void
-  private let openGateButton = CallControl(symbol: "lock.open.fill", title: "Open gate", color: UIColor(white: 1, alpha: 0.22))
   private let endCall: () -> Void
   private var video: RTCMTLVideoView?
   private let snapshot = UIImageView()
@@ -673,13 +672,30 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
     }, for: .touchUpInside)
     let endButton = CallControl(symbol: "phone.down.fill", title: "End", color: .systemRed)
     endButton.addAction(UIAction { [weak self] _ in self?.endCall() }, for: .touchUpInside)
-    openGateButton.isHidden = !call.canOpenGate
-    openGateButton.addAction(UIAction { [weak self] _ in self?.openGate() }, for: .touchUpInside)
-    let buttons = UIStackView(arrangedSubviews: [muteButton, openGateButton, endButton])
-    buttons.spacing = 36
+    let buttons = UIStackView(arrangedSubviews: [muteButton, endButton])
+    buttons.spacing = 56
     buttons.alignment = .top
 
-    for child in [header, buttons] {
+    // Extra actions scroll sideways above the call controls, so Mute and End stay in place.
+    let actionRow = UIStackView()
+    actionRow.spacing = 20
+    actionRow.alignment = .top
+    for action in call.actions {
+      let control = CallControl(symbol: Self.symbol(for: action), title: action.name,
+                                color: UIColor(white: 1, alpha: 0.22))
+      control.addAction(UIAction { [weak self, weak control] _ in
+        guard let self, let control else { return }
+        self.run(action, from: control)
+      }, for: .touchUpInside)
+      actionRow.addArrangedSubview(control)
+    }
+    let actionScroll = UIScrollView()
+    actionScroll.showsHorizontalScrollIndicator = false
+    actionScroll.isHidden = call.actions.isEmpty
+    actionRow.translatesAutoresizingMaskIntoConstraints = false
+    actionScroll.addSubview(actionRow)
+
+    for child in [header, actionScroll, buttons] {
       view.addSubview(child)
       child.translatesAutoresizingMaskIntoConstraints = false
     }
@@ -691,11 +707,20 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
       header.centerXAnchor.constraint(equalTo: guide.centerXAnchor),
       buttons.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -24),
       buttons.centerXAnchor.constraint(equalTo: guide.centerXAnchor),
+      actionRow.leadingAnchor.constraint(equalTo: actionScroll.contentLayoutGuide.leadingAnchor, constant: 20),
+      actionRow.trailingAnchor.constraint(equalTo: actionScroll.contentLayoutGuide.trailingAnchor, constant: -20),
+      actionRow.topAnchor.constraint(equalTo: actionScroll.contentLayoutGuide.topAnchor),
+      actionRow.bottomAnchor.constraint(equalTo: actionScroll.contentLayoutGuide.bottomAnchor),
+      actionRow.heightAnchor.constraint(equalTo: actionScroll.frameLayoutGuide.heightAnchor),
+      actionScroll.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+      actionScroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+      actionScroll.bottomAnchor.constraint(equalTo: buttons.topAnchor, constant: -24),
+      actionScroll.heightAnchor.constraint(equalToConstant: 110),
       topShade.topAnchor.constraint(equalTo: view.topAnchor),
       topShade.leadingAnchor.constraint(equalTo: view.leadingAnchor),
       topShade.trailingAnchor.constraint(equalTo: view.trailingAnchor),
       topShade.bottomAnchor.constraint(equalTo: header.bottomAnchor, constant: 40),
-      bottomShade.topAnchor.constraint(equalTo: buttons.topAnchor, constant: -56),
+      bottomShade.topAnchor.constraint(equalTo: actionScroll.topAnchor, constant: -56),
       bottomShade.leadingAnchor.constraint(equalTo: view.leadingAnchor),
       bottomShade.trailingAnchor.constraint(equalTo: view.trailingAnchor),
       bottomShade.bottomAnchor.constraint(equalTo: view.bottomAnchor),
@@ -704,22 +729,39 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
     update()
   }
 
-  private func openGate() {
-    openGateButton.isEnabled = false
-    Task { @MainActor [weak self] in
+  private static func symbol(for action: HAAction) -> String {
+    switch action.domain {
+    case "lock": "lock.open.fill"
+    case "cover": "arrow.up.to.line"
+    case "light": "lightbulb.fill"
+    case "switch": "power"
+    case "script": "play.fill"
+    default: "hand.tap.fill"
+    }
+  }
+
+  /// Runs an action with pending, success and failure feedback on its button.
+  private func run(_ action: HAAction, from control: CallControl) {
+    guard control.isEnabled else { return }
+    control.isEnabled = false
+    let title = action.name
+    let symbol = Self.symbol(for: action)
+    control.update(symbol: "ellipsis", title: "Sending…")
+    Task { @MainActor [weak self, weak control] in
       guard let self else { return }
-      let failure: String?
-      do {
-        try await call.openGate()
-        failure = nil
-      } catch {
-        failure = error.localizedDescription
+      var failure: String?
+      do { try await call.run(action) } catch { failure = error.localizedDescription }
+      guard let control else { return }
+      control.update(symbol: failure == nil ? "checkmark" : "xmark",
+                     title: failure == nil ? "Done" : "Failed")
+      if let failure {
+        let alert = UIAlertController(title: "Could not run \(title)", message: failure, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default))
+        present(alert, animated: true)
       }
-      openGateButton.isEnabled = true
-      let alert = UIAlertController(title: failure == nil ? "Gate opened" : "Could not open the gate",
-                                    message: failure, preferredStyle: .alert)
-      alert.addAction(UIAlertAction(title: "OK", style: .default))
-      present(alert, animated: true)
+      try? await Task.sleep(nanoseconds: 2_000_000_000)
+      control.update(symbol: symbol, title: title)
+      control.isEnabled = true
     }
   }
 

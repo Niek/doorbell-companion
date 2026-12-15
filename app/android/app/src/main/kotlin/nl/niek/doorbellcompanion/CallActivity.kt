@@ -44,7 +44,7 @@ class CallActivity : Activity() {
     private lateinit var answer: CallButton
     private lateinit var muteBtn: CallButton
     private lateinit var dismiss: CallButton
-    private lateinit var openGateBtn: CallButton
+    private lateinit var actionsRow: LinearLayout
     private lateinit var remoteVideo: SurfaceViewRenderer
     private lateinit var snapshotView: ImageView
     private var backCallback: OnBackInvokedCallback? = null
@@ -121,6 +121,28 @@ class CallActivity : Activity() {
             get() = view.visibility
             set(value) { view.visibility = value }
 
+        private val baseLabel = label
+        private var busy = false
+
+        /** Dims the button and shows progress; returns false if an earlier tap is still running. */
+        fun setBusy(value: Boolean): Boolean {
+            if (value && busy) return false
+            busy = value
+            icon.isEnabled = !value
+            view.alpha = if (value) 0.6f else 1f
+            if (value) caption.text = "Sending…"
+            return true
+        }
+
+        /** Shows the outcome briefly, then restores the label. */
+        fun showResult(success: Boolean) {
+            busy = false
+            icon.isEnabled = true
+            view.alpha = 1f
+            caption.text = if (success) "Done ✓" else "Failed ✕"
+            view.postDelayed({ caption.text = baseLabel }, 2000)
+        }
+
         fun update(iconRes: Int, label: String) {
             icon.setImageResource(iconRes)
             icon.contentDescription = label
@@ -162,40 +184,62 @@ class CallActivity : Activity() {
         }
     }
 
-    private fun refreshGateButton() {
-        if (!::openGateBtn.isInitialized) return
-        val hasGate = activeCameraEntityId.isNotEmpty() &&
-            HomeAssistantAuth.getGateLock(this, activeCameraEntityId) != null
-        openGateBtn.visibility = if (hasGate) View.VISIBLE else View.GONE
+    private fun iconFor(action: ActionInfo): Int = when (action.domain) {
+        "lock" -> R.drawable.ic_lock_open
+        "cover" -> R.drawable.ic_cover_open
+        "light" -> R.drawable.ic_light
+        "switch" -> R.drawable.ic_power
+        "script" -> R.drawable.ic_play
+        else -> R.drawable.ic_touch
     }
 
-    private fun openGate() {
-        val camera = activeCameraEntityId
-        if (camera.isEmpty()) return
-        // The call shows over the lock screen, so opening the gate requires unlocking the phone first.
+    /** Rebuilds the extra action buttons for the doorbell being shown. */
+    private fun refreshActions() {
+        if (!::actionsRow.isInitialized) return
+        actionsRow.removeAllViews()
+        val actions = if (activeCameraEntityId.isEmpty()) emptyList()
+        else HomeAssistantAuth.actionsForCamera(this, activeCameraEntityId)
+        (actionsRow.parent as? View)?.visibility = if (actions.isEmpty()) View.GONE else View.VISIBLE
+        for (action in actions) {
+            lateinit var button: CallButton
+            button = CallButton(iconFor(action), action.name, Color.argb(110, 255, 255, 255)) {
+                runAction(action, button)
+            }
+            actionsRow.addView(
+                button.view,
+                LinearLayout.LayoutParams(88.dp(), LinearLayout.LayoutParams.WRAP_CONTENT)
+                    .apply { marginStart = 6.dp(); marginEnd = 6.dp() },
+            )
+        }
+    }
+
+    private fun runAction(action: ActionInfo, button: CallButton) {
+        // The call shows over the lock screen, so sensitive actions need the phone to be unlocked first.
         val keyguard = getSystemService(KeyguardManager::class.java)
-        if (keyguard.isKeyguardLocked) {
+        if (action.sensitive && keyguard.isKeyguardLocked) {
             keyguard.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {
-                override fun onDismissSucceeded() = sendOpenGate(camera)
+                override fun onDismissSucceeded() = sendAction(action, button)
             })
             return
         }
-        sendOpenGate(camera)
+        sendAction(action, button)
     }
 
-    private fun sendOpenGate(camera: String) {
-        Toast.makeText(this, "Opening gate…", Toast.LENGTH_SHORT).show()
+    private fun sendAction(action: ActionInfo, button: CallButton) {
+        if (!button.setBusy(true)) return
         val appContext = applicationContext
         HomeAssistantAuth.ioExecutor.execute {
             val error = try {
-                HomeAssistantAuth.openGate(appContext, camera)
+                HomeAssistantAuth.runAction(appContext, action.entityId)
                 null
             } catch (e: Exception) {
-                Log.w("DoorbellCompanion", "Open gate failed: ${e.message}")
-                e.message ?: "Could not open the gate"
+                Log.w("DoorbellCompanion", "Action ${action.entityId} failed: ${e.message}")
+                e.message ?: "Action failed"
             }
             main.post {
-                Toast.makeText(appContext, error ?: "Gate opened", Toast.LENGTH_SHORT).show()
+                if (isDestroyed) return@post
+                button.showResult(error == null)
+                if (error != null) Toast.makeText(this, error, Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -389,9 +433,6 @@ class CallActivity : Activity() {
         muteBtn = CallButton(R.drawable.ic_mic, "Mute", Color.argb(110, 255, 255, 255)) { toggleMute() }.apply {
             visibility = View.GONE
         }
-        openGateBtn = CallButton(R.drawable.ic_lock_open, "Open gate", Color.argb(110, 255, 255, 255)) { openGate() }.apply {
-            visibility = View.GONE
-        }
         answer = CallButton(R.drawable.ic_call, "Answer", Color.parseColor("#2DB84D")) { answerCall() }
 
         // Equal-weight slots keep Decline on the left and Answer on the right, like the system dialer.
@@ -402,8 +443,26 @@ class CallActivity : Activity() {
             gravity = Gravity.CENTER
             addView(dismiss.view, slot())
             addView(muteBtn.view, slot())
-            addView(openGateBtn.view, slot())
             addView(answer.view, slot())
+        }
+
+        actionsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        // Extra actions scroll sideways above the call controls, so Answer and Decline stay in place.
+        val actionsScroll = android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            visibility = View.GONE
+            addView(
+                actionsRow,
+                android.widget.FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.CENTER_HORIZONTAL,
+                ),
+            )
+            isFillViewport = true
         }
 
         val bottomOverlay = FrameLayout(this).apply {
@@ -413,7 +472,17 @@ class CallActivity : Activity() {
             )
             setPadding(20.dp(), 32.dp(), 20.dp(), 32.dp())
             addView(
-                buttonRow,
+                LinearLayout(this@CallActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(actionsScroll)
+                    addView(
+                        buttonRow,
+                        LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                        ).apply { topMargin = 20.dp() },
+                    )
+                },
                 FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
                     FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -503,7 +572,7 @@ class CallActivity : Activity() {
         automaticRetryUsed = false
         retryButton.visibility = View.GONE
         activeCameraEntityId = ""
-        refreshGateButton()
+        refreshActions()
         snapshotView.visibility = View.GONE
         snapshotView.setImageDrawable(null)
         closeCameraConnection()
@@ -567,7 +636,7 @@ class CallActivity : Activity() {
             return
         }
         activeCameraEntityId = entityId
-        refreshGateButton()
+        refreshActions()
 
         WebRtcEngine.ensureReady(applicationContext)
         val prewarmed = if (usePrewarm) HomeAssistantPrewarm.take(entityId) else null

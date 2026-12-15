@@ -1,0 +1,31 @@
+import 'package:doorbell_companion/main.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  test('status carries selectable actions and per-doorbell choices', () {
+    final status = AppStatus.fromMap({
+      'haConnected': true,
+      'doorbells': [
+        {
+          'cameraEntityId': 'camera.front',
+          'name': 'Front',
+          'enabled': true,
+          'actionEntityIds': ['lock.gate', 'light.porch'],
+        },
+        {'cameraEntityId': 'camera.back', 'name': 'Back'},
+      ],
+      'actions': [
+        {'entityId': 'lock.gate', 'name': 'Gate', 'domain': 'lock'},
+        {'entityId': 'light.porch', 'name': 'Porch light', 'domain': 'light'},
+        {'name': 'Broken'},
+      ],
+      'globalActionEntityIds': ['script.welcome'],
+    });
+
+    expect(status.actions.map((a) => a.entityId), ['lock.gate', 'light.porch']);
+    expect(status.actions.first.domain, 'lock');
+    expect(status.doorbells.first.actionEntityIds, ['lock.gate', 'light.porch']);
+    expect(status.doorbells.last.actionEntityIds, isEmpty);
+    expect(status.globalActionEntityIds, ['script.welcome']);
+  });
+}

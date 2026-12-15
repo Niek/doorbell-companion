@@ -44,22 +44,37 @@ struct HAHTTPError: LocalizedError {
   var errorDescription: String? { "Home Assistant returned HTTP \(status) for \(path)" }
 }
 
-/// A Home Assistant `lock` entity that can open a gate.
-struct HALock: Codable {
+/// A Home Assistant entity that can be triggered with one tap from the call screen.
+struct HAAction: Codable {
+  static let domains: Set<String> = ["lock", "cover", "light", "switch", "button", "input_button", "script"]
+
   let entityId: String
   let name: String
-  /// Whether the lock supports the `lock.open` service (LockEntityFeature.OPEN).
+  /// Whether a lock supports the `lock.open` service (LockEntityFeature.OPEN).
   let supportsOpen: Bool
 
-  var flutterValue: JSON { ["entityId": entityId, "name": name] }
+  var domain: String { String(entityId.split(separator: ".").first ?? "") }
+  var flutterValue: JSON { ["entityId": entityId, "name": name, "domain": domain] }
 
-  static func discover(states: [JSON]) -> [HALock] {
+  /// The Home Assistant service that triggers this entity with a single tap.
+  var service: (domain: String, name: String) {
+    switch domain {
+    case "lock": ("lock", supportsOpen ? "open" : "unlock")
+    case "cover": ("cover", "open_cover")
+    case "light", "switch": (domain, "toggle")
+    case "button", "input_button": (domain, "press")
+    default: ("script", "turn_on")
+    }
+  }
+
+  static func discover(states: [JSON]) -> [HAAction] {
     states.compactMap { state in
-      guard let id = state["entity_id"] as? String, id.hasPrefix("lock.") else { return nil }
+      guard let id = state["entity_id"] as? String,
+            domains.contains(String(id.split(separator: ".").first ?? "")) else { return nil }
       let attributes = state["attributes"] as? JSON
       let features = attributes?["supported_features"] as? Int ?? 0
-      return HALock(entityId: id, name: attributes?["friendly_name"] as? String ?? id,
-                    supportsOpen: features & 1 != 0)
+      return HAAction(entityId: id, name: attributes?["friendly_name"] as? String ?? id,
+                      supportsOpen: features & 1 != 0)
     }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
   }
 }
@@ -73,11 +88,11 @@ struct Doorbell: Codable {
   var enabled = true
   /// Data channel label Home Assistant asks for in the WebRTC offer (Nest WebRTC cameras need one).
   var dataChannel: String?
-  /// Lock entity chosen to open the gate for this doorbell.
-  var lock: String?
+  /// Entities shown as buttons on the call screen for this doorbell.
+  var actions: [String]?
 
   var flutterValue: JSON {
-    ["cameraEntityId": camera, "name": name, "enabled": enabled, "lockEntityId": lock ?? NSNull()]
+    ["cameraEntityId": camera, "name": name, "enabled": enabled, "actionEntityIds": actions ?? []]
   }
 
   func automationTrigger(for entity: String, id: String) -> JSON {
@@ -120,7 +135,9 @@ final class HomeAssistant {
   private var refreshTask: Task<String, Error>?
   private var credentials: HACredentials?
   private(set) var doorbells: [Doorbell]
-  private(set) var locks: [HALock]
+  private(set) var availableActions: [HAAction]
+  /// Entities shown on the call screen of every doorbell.
+  private(set) var globalActions: [String]
   private(set) var localURL: URL?
   private(set) var externalURL: URL?
   private var instanceID: String?
@@ -176,9 +193,10 @@ final class HomeAssistant {
     doorbells = defaults.data(forKey: "doorbells").flatMap {
       try? JSONDecoder().decode([Doorbell].self, from: $0)
     } ?? []
-    locks = defaults.data(forKey: "locks").flatMap {
-      try? JSONDecoder().decode([HALock].self, from: $0)
+    availableActions = defaults.data(forKey: "available_actions").flatMap {
+      try? JSONDecoder().decode([HAAction].self, from: $0)
     } ?? []
+    globalActions = defaults.stringArray(forKey: "global_actions") ?? []
     localURL = defaults.url(forKey: "local_url")
     externalURL = defaults.url(forKey: "external_url")
     instanceID = defaults.string(forKey: "instance_id")
@@ -487,8 +505,8 @@ final class HomeAssistant {
     let config = phase1[3] as? JSON ?? [:]
 
     let disabled = Set(doorbells.filter { !$0.enabled }.map(\.camera))
-    let chosenLocks = Dictionary(doorbells.compactMap { bell in bell.lock.map { (bell.camera, $0) } },
-                                 uniquingKeysWith: { first, _ in first })
+    let chosenActions = Dictionary(doorbells.compactMap { bell in bell.actions.map { (bell.camera, $0) } },
+                                   uniquingKeysWith: { first, _ in first })
     var discovered = Self.discoverDoorbells(devices: devices, entities: entities, states: states,
                                             version: config["version"] as? String)
 
@@ -536,11 +554,11 @@ final class HomeAssistant {
     }
 
     for index in discovered.indices {
-      discovered[index].lock = chosenLocks[discovered[index].camera]
+      discovered[index].actions = chosenActions[discovered[index].camera]
     }
     doorbells = discovered
-    locks = HALock.discover(states: states)
-    defaults.set(try? JSONEncoder().encode(locks), forKey: "locks")
+    availableActions = HAAction.discover(states: states)
+    defaults.set(try? JSONEncoder().encode(availableActions), forKey: "available_actions")
     saveDoorbells()
     if let advertisedInternal = (config["internal_url"] as? String).flatMap({ try? Self.serverURL($0) }) {
       let existingIsIP = localURL?.host.map { !$0.lowercased().hasSuffix(".local") } == true
@@ -647,24 +665,35 @@ final class HomeAssistant {
     }
   }
 
-  func setLock(_ camera: String, _ lock: String?) {
+  /// Sets the call-screen actions for one doorbell, or for all doorbells when `camera` is nil.
+  func setActions(camera: String?, _ ids: [String]) {
+    guard let camera, !camera.isEmpty else {
+      globalActions = ids
+      defaults.set(ids, forKey: "global_actions")
+      return
+    }
     if let index = doorbells.firstIndex(where: { $0.camera == camera }) {
-      doorbells[index].lock = lock?.isEmpty == false ? lock : nil
+      doorbells[index].actions = ids.isEmpty ? nil : ids
       saveDoorbells()
     }
   }
 
-  /// Opens the gate with the doorbell's lock: `lock.open` when supported, otherwise `lock.unlock`.
-  func openGate(camera: String) async throws {
-    guard let lockID = doorbells.first(where: { $0.camera == camera })?.lock else {
-      throw DoorbellCompanionError("No gate lock selected for this doorbell")
+  /// Actions for a call: the ones for every doorbell first, then this doorbell's own.
+  func actions(for camera: String) -> [HAAction] {
+    let own = doorbells.first { $0.camera == camera }?.actions ?? []
+    var seen = Set<String>()
+    return (globalActions + own).filter { seen.insert($0).inserted }.compactMap { id in
+      availableActions.first { $0.entityId == id }
     }
-    let service = locks.first { $0.entityId == lockID }?.supportsOpen == true ? "open" : "unlock"
+  }
+
+  func runAction(_ action: HAAction) async throws {
     let token = try await accessToken()
     let candidates = endpoints
     let endpoint = candidates.count == 1 ? candidates[0] : try await reachableEndpoint(token: token)
-    _ = try await request(at: endpoint, path: "api/services/lock/\(service)", token: token,
-                          json: ["entity_id": lockID])
+    let service = action.service
+    _ = try await request(at: endpoint, path: "api/services/\(service.domain)/\(service.name)",
+                          token: token, json: ["entity_id": action.entityId])
   }
 
   func setupPush(token pushToken: String, force: Bool = false) async throws {
@@ -829,7 +858,8 @@ final class HomeAssistant {
     refreshTask?.cancel()
     self.credentials = nil
     doorbells = []
-    locks = []
+    availableActions = []
+    globalActions = []
     localURL = nil
     externalURL = nil
     instanceID = nil
@@ -837,7 +867,7 @@ final class HomeAssistant {
     deviceRegistration = nil
     registeredPushToken = nil
     registrationServer = nil
-    for key in ["doorbells", "locks", "local_url", "external_url", "instance_id", "ice_servers", "ice_servers_time",
+    for key in ["doorbells", "available_actions", "global_actions", "local_url", "external_url", "instance_id", "ice_servers", "ice_servers_time",
                 "synced_doorbell_subscription", "registration", "registered_push_token",
                 "registration_server"] {
       defaults.removeObject(forKey: key)
