@@ -37,6 +37,9 @@ internal fun JSONObject.optNonBlankString(key: String): String? =
 internal fun String.hasMdnsHost(): Boolean =
     toHttpUrlOrNull()?.host?.endsWith(".local", ignoreCase = true) == true
 
+/** A Home Assistant `lock` entity that can be used to open a gate. */
+data class LockInfo(val entityId: String, val name: String, val supportsOpen: Boolean)
+
 data class DoorbellInfo(
     val cameraEntityId: String,
     val name: String,
@@ -228,6 +231,8 @@ object HomeAssistantAuth {
                 .remove("ha_token_expires_at")
                 .remove("ha_doorbells")
                 .remove("ha_disabled_cameras")
+                .remove("ha_locks")
+                .remove("ha_gate_locks")
                 .remove("ha_ice_servers")
                 .remove("ha_ice_servers_time")
                 .remove("ha_notify_service")
@@ -452,6 +457,8 @@ object HomeAssistantAuth {
                                 .remove("ha_notify_service")
                                 .remove("ha_doorbells")
                                 .remove("ha_disabled_cameras")
+                .remove("ha_locks")
+                .remove("ha_gate_locks")
                                 .remove("ha_two_way_cameras")
                                 .remove("ha_data_channels")
                                 .remove("ha_legacy_device")
@@ -651,6 +658,14 @@ object HomeAssistantAuth {
         }
 
         val editor = p.edit().putString("ha_doorbells", arr.toString())
+        val locksJson = JSONArray()
+        for (lock in finalWarmup.locks) {
+            locksJson.put(
+                JSONObject().put("entity_id", lock.entityId).put("name", lock.name)
+                    .put("supports_open", lock.supportsOpen)
+            )
+        }
+        editor.putString("ha_locks", locksJson.toString())
         val baseUrl = getBaseUrl(context)?.trimEnd('/')
 
         val configResult = finalWarmup.config
@@ -715,6 +730,7 @@ object HomeAssistantAuth {
 
     private data class WarmupResult(
         val doorbells: List<DoorbellInfo>,
+        val locks: List<LockInfo>,
         val config: JSONObject?,
         val capabilityResults: Map<String, JSONObject>,
         val clientConfigResults: Map<String, JSONObject>,
@@ -833,6 +849,7 @@ object HomeAssistantAuth {
         if (!completed && !phase2Started.get()) error("Timed out connecting to Home Assistant")
         return WarmupResult(
             doorbells = doorbellsRef.get(),
+            locks = parseLocks(results[3]?.optJSONArray("result") ?: JSONArray()),
             config = results[4]?.optJSONObject("result"),
             capabilityResults = capIds.mapNotNull { (entityId, id) -> results[id]?.let { entityId to it } }.toMap(),
             clientConfigResults = configIds.mapNotNull { (entityId, id) -> results[id]?.let { entityId to it } }.toMap(),
@@ -935,6 +952,70 @@ object HomeAssistantAuth {
         }
 
         return doorbells.sortedBy { it.name.lowercase() }
+    }
+
+    private fun parseLocks(states: JSONArray): List<LockInfo> {
+        val locks = mutableListOf<LockInfo>()
+        for (i in 0 until states.length()) {
+            val s = states.optJSONObject(i) ?: continue
+            val entityId = s.optNonBlankString("entity_id") ?: continue
+            if (!entityId.startsWith("lock.")) continue
+            val attributes = s.optJSONObject("attributes")
+            val name = attributes?.optNonBlankString("friendly_name") ?: entityId
+            // LockEntityFeature.OPEN is bit 0: those locks expose the lock.open service.
+            val supportsOpen = (attributes?.optInt("supported_features", 0) ?: 0) and 1 != 0
+            locks.add(LockInfo(entityId, name, supportsOpen))
+        }
+        return locks.sortedBy { it.name.lowercase() }
+    }
+
+    fun getSavedLocks(context: Context): List<LockInfo> {
+        val raw = prefs(context).getString("ha_locks", null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val id = o.optNonBlankString("entity_id") ?: return@mapNotNull null
+                LockInfo(id, o.optString("name", id), o.optBoolean("supports_open", false))
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun gateLockMap(context: Context): JSONObject = try {
+        JSONObject(prefs(context).getString("ha_gate_locks", null) ?: "{}")
+    } catch (_: Exception) {
+        JSONObject()
+    }
+
+    /** The lock entity chosen to open the gate for this doorbell, if any. */
+    fun getGateLock(context: Context, cameraEntityId: String): String? =
+        gateLockMap(context).optNonBlankString(cameraEntityId)?.takeIf { it != "null" }
+
+    fun setGateLock(context: Context, cameraEntityId: String, lockEntityId: String?) {
+        val map = gateLockMap(context)
+        if (lockEntityId.isNullOrBlank()) map.remove(cameraEntityId) else map.put(cameraEntityId, lockEntityId)
+        prefs(context).edit().putString("ha_gate_locks", map.toString()).apply()
+    }
+
+    /** Calls lock.open (or lock.unlock when the lock has no open service) on the doorbell's gate lock. */
+    fun openGate(context: Context, cameraEntityId: String) {
+        val lockId = getGateLock(context, cameraEntityId) ?: error("No gate lock selected for this doorbell")
+        val supportsOpen = getSavedLocks(context).firstOrNull { it.entityId == lockId }?.supportsOpen == true
+        val service = if (supportsOpen) "open" else "unlock"
+        val candidates = endpoints(context)
+        if (candidates.isEmpty()) error("Home Assistant not configured")
+        val token = getAccessToken(context) ?: error("Not authenticated")
+        val endpoint = candidates.singleOrNull() ?: firstReachableEndpoint(candidates, token)
+            ?: error("Could not reach Home Assistant")
+        val request = haRequest(endpoint, token, "/api/services/lock/$service")
+            .post(JSONObject().put("entity_id", lockId).toString().toRequestBody(jsonMedia))
+            .build()
+        httpClient.newCall(request).execute().use { resp ->
+            Log.i("DoorbellCompanion", "Gate $service -> HTTP ${resp.code}")
+            if (!resp.isSuccessful) error("Home Assistant could not open the gate (HTTP ${resp.code})")
+        }
     }
 
     fun getSavedDoorbells(context: Context): List<DoorbellInfo> {

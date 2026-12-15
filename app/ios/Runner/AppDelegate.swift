@@ -107,6 +107,22 @@ import UserNotifications
         }
       }
       result(status())
+    case "setDoorbellLock":
+      if let camera = arguments["cameraEntityId"] as? String {
+        home.setLock(camera, arguments["lockEntityId"] as? String)
+      }
+      result(status())
+    case "openGate":
+      guard let camera = arguments["camera"] as? String else {
+        result(nil)
+        return
+      }
+      Task {
+        do {
+          try await home.openGate(camera: camera)
+          result(nil)
+        } catch { result(flutterError(error)) }
+      }
     case "disconnect":
       guard !disconnecting else {
         result(flutterError(DoorbellCompanionError("Already disconnecting from Home Assistant")))
@@ -207,6 +223,7 @@ import UserNotifications
     var value: JSON = [
       "haConnected": home.url != nil, "haUrl": home.url?.absoluteString ?? "",
       "doorbells": home.doorbells.map(\.flutterValue),
+      "locks": home.locks.map(\.flutterValue),
       "followMotion": UserDefaults.standard.bool(forKey: "followMotion"),
       "microphoneGranted": AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
       "pushReady": pushReady,

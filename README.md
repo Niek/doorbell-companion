@@ -27,6 +27,7 @@ Doorbell Companion rings your phone like a real call instead—a full-screen cal
 - **Instant video.** Displays a snapshot right away, pre-warms WebRTC while ringing so live video takes over at the first frame, and races your local and external Home Assistant addresses in parallel.
 - **Follow motion.** Turn on **Settings → Video → Follow motion** to pan toward nearby movement without changing the zoom. Processing stays on your phone. Tap the video to see the full frame and pause tracking.
 - **Two-way audio.** Hear visitors immediately, and talk back when your camera supports two-way audio.
+- **Open the gate.** In **Settings → Gate**, pick a Home Assistant `lock` entity for each doorbell. An **Open gate** button then appears on the call screen. It calls `lock.open` when the lock supports it, otherwise `lock.unlock`.
 - **Zero-config onboarding.** Finds Home Assistant on your Wi-Fi, signs in via Home Assistant's own login page, and creates one shared ring automation for every phone in your household.
 - **Per-phone doorbell toggles.** Choose which doorbells ring each phone independently in **Settings**.
 - **Private by design.** Video, audio, snapshots, and Home Assistant credentials stay strictly between your phone and your Home Assistant. The stateless push relay only forwards ring notifications and stores no user data ([Privacy Policy](PRIVACY.md)).

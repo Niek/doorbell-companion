@@ -380,6 +380,13 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
     return false
   }
 
+  /// Whether a gate lock is selected for this doorbell.
+  var canOpenGate: Bool { home.selectedDoorbell(camera: bell.camera)?.lock != nil }
+
+  func openGate() async throws {
+    try await home.openGate(camera: bell.camera)
+  }
+
   func answer() {
     answered = true
     mark("answered")
@@ -574,6 +581,7 @@ private final class MotionSink: NSObject, RTCVideoRenderer {
 final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
   private let call: CameraCall
   private let toggleMuteAction: () -> Void
+  private let openGateButton = CallControl(symbol: "lock.open.fill", title: "Open gate", color: UIColor(white: 1, alpha: 0.22))
   private let endCall: () -> Void
   private var video: RTCMTLVideoView?
   private let snapshot = UIImageView()
@@ -665,8 +673,10 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
     }, for: .touchUpInside)
     let endButton = CallControl(symbol: "phone.down.fill", title: "End", color: .systemRed)
     endButton.addAction(UIAction { [weak self] _ in self?.endCall() }, for: .touchUpInside)
-    let buttons = UIStackView(arrangedSubviews: [muteButton, endButton])
-    buttons.spacing = 56
+    openGateButton.isHidden = !call.canOpenGate
+    openGateButton.addAction(UIAction { [weak self] _ in self?.openGate() }, for: .touchUpInside)
+    let buttons = UIStackView(arrangedSubviews: [muteButton, openGateButton, endButton])
+    buttons.spacing = 36
     buttons.alignment = .top
 
     for child in [header, buttons] {
@@ -692,6 +702,25 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
     ])
     call.didChange = { [weak self] in self?.update() }
     update()
+  }
+
+  private func openGate() {
+    openGateButton.isEnabled = false
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      let failure: String?
+      do {
+        try await call.openGate()
+        failure = nil
+      } catch {
+        failure = error.localizedDescription
+      }
+      openGateButton.isEnabled = true
+      let alert = UIAlertController(title: failure == nil ? "Gate opened" : "Could not open the gate",
+                                    message: failure, preferredStyle: .alert)
+      alert.addAction(UIAlertAction(title: "OK", style: .default))
+      present(alert, animated: true)
+    }
   }
 
   func detach() {

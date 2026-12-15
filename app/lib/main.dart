@@ -12,16 +12,33 @@ class DoorbellItem {
     required this.cameraEntityId,
     required this.name,
     required this.enabled,
+    this.lockEntityId,
   });
 
   final String cameraEntityId;
   final String name;
   final bool enabled;
 
+  /// Home Assistant `lock` entity that opens the gate during a call, if chosen.
+  final String? lockEntityId;
+
   factory DoorbellItem.fromMap(Map<Object?, Object?> map) => DoorbellItem(
     cameraEntityId: (map['cameraEntityId'] as String?) ?? '',
     name: (map['name'] as String?) ?? 'Doorbell',
     enabled: map['enabled'] != false,
+    lockEntityId: map['lockEntityId'] as String?,
+  );
+}
+
+class LockItem {
+  const LockItem({required this.entityId, required this.name});
+
+  final String entityId;
+  final String name;
+
+  factory LockItem.fromMap(Map<Object?, Object?> map) => LockItem(
+    entityId: (map['entityId'] as String?) ?? '',
+    name: (map['name'] as String?) ?? (map['entityId'] as String?) ?? '',
   );
 }
 
@@ -48,6 +65,7 @@ class AppStatus {
     this.haConnected = false,
     this.haUrl = '',
     this.doorbells = const [],
+    this.locks = const [],
     this.notificationsGranted = true,
     this.microphoneGranted = false,
     this.fullScreenGranted = true,
@@ -61,6 +79,7 @@ class AppStatus {
   final bool haConnected;
   final String haUrl;
   final List<DoorbellItem> doorbells;
+  final List<LockItem> locks;
   final bool notificationsGranted;
   final bool microphoneGranted;
   final bool fullScreenGranted;
@@ -85,6 +104,11 @@ class AppStatus {
       doorbells: rawDoorbells
           .whereType<Map<Object?, Object?>>()
           .map(DoorbellItem.fromMap)
+          .toList(),
+      locks: ((map['locks'] as List<Object?>?) ?? const [])
+          .whereType<Map<Object?, Object?>>()
+          .map(LockItem.fromMap)
+          .where((l) => l.entityId.isNotEmpty)
           .toList(),
       notificationsGranted: map['notificationsGranted'] != false,
       microphoneGranted: map['microphoneGranted'] == true,
@@ -314,6 +338,19 @@ class DoorbellCompanionController extends ChangeNotifier {
       return null;
     } on PlatformException catch (e) {
       return e.message ?? 'Could not update the doorbell';
+    }
+  }
+
+  Future<String?> setDoorbellLock(String cameraEntityId, String? lockEntityId) async {
+    try {
+      final raw = await _channel.invokeMethod<Map<Object?, Object?>>('setDoorbellLock', {
+        'cameraEntityId': cameraEntityId,
+        'lockEntityId': lockEntityId,
+      });
+      if (raw != null) _applyStatus(raw);
+      return null;
+    } on PlatformException catch (e) {
+      return e.message ?? 'Could not update the gate lock';
     }
   }
 
@@ -1053,6 +1090,45 @@ class SettingsScreen extends StatelessWidget {
 
   final DoorbellCompanionController controller;
 
+  Future<void> _pickLock(BuildContext context, DoorbellItem db) async {
+    final locks = controller.status.locks;
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (ctx) => SimpleDialog(
+        title: Text('Gate for ${db.name}'),
+        children: [
+          SimpleDialogOption(
+            onPressed: () => Navigator.of(ctx).pop(''),
+            child: const Text('None'),
+          ),
+          if (locks.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 24, vertical: 8),
+              child: Text('No lock entities found in Home Assistant. Pull down on the home screen to refresh.'),
+            ),
+          for (final lock in locks)
+            SimpleDialogOption(
+              onPressed: () => Navigator.of(ctx).pop(lock.entityId),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [Text(lock.name), Text(lock.entityId, style: Theme.of(ctx).textTheme.bodySmall)],
+                    ),
+                  ),
+                  if (lock.entityId == db.lockEntityId) const Icon(Icons.check),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+    if (choice == null) return;
+    final err = await controller.setDoorbellLock(db.cameraEntityId, choice.isEmpty ? null : choice);
+    if (err != null && context.mounted) _showMessage(context, err);
+  }
+
   Future<void> _confirmDisconnect(BuildContext context) async {
     final confirmed = await showDialog<bool>(
       context: context,
@@ -1201,6 +1277,39 @@ class SettingsScreen extends StatelessWidget {
                   style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
                 ),
               ),
+              if (st.doorbells.isNotEmpty) ...[
+                const SizedBox(height: 28),
+                const _SectionHeader('Gate'),
+                _DividedCard(
+                  children: [
+                    for (final db in st.doorbells)
+                      ListTile(
+                        leading: const Icon(Icons.lock_open_outlined),
+                        title: Text(db.name),
+                        subtitle: Text(
+                          st.locks
+                                  .where((l) => l.entityId == db.lockEntityId)
+                                  .map((l) => l.name)
+                                  .firstOrNull ??
+                              db.lockEntityId ??
+                              'No lock selected',
+                          style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                        ),
+                        trailing: const Icon(Icons.chevron_right),
+                        onTap: controller.disconnecting
+                            ? null
+                            : () => _pickLock(context, db),
+                      ),
+                  ],
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(4, 8, 4, 0),
+                  child: Text(
+                    'Choose a Home Assistant lock to show an Open gate button during calls from that doorbell.',
+                    style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                  ),
+                ),
+              ],
               const SizedBox(height: 28),
               const _SectionHeader('Video'),
               _DividedCard(

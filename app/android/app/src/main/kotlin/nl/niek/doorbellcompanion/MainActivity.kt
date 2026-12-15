@@ -185,6 +185,31 @@ class MainActivity : FlutterActivity() {
                     result.success(buildStatusMap())
                 }
 
+                "setDoorbellLock" -> {
+                    val entityId = call.argument<String>("cameraEntityId")
+                    if (!entityId.isNullOrBlank()) {
+                        HomeAssistantAuth.setGateLock(this, entityId, call.argument<String>("lockEntityId"))
+                    }
+                    result.success(buildStatusMap())
+                }
+
+                "openGate" -> {
+                    val camera = call.argument<String>("camera").orEmpty()
+                    HomeAssistantAuth.ioExecutor.execute {
+                        val error = try {
+                            HomeAssistantAuth.openGate(applicationContext, camera)
+                            null
+                        } catch (e: Exception) {
+                            e.message ?: "Could not open the gate"
+                        }
+                        main.post {
+                            if (!isDestroyed) {
+                                if (error == null) result.success(null) else result.error("OPEN_FAILED", error, null)
+                            }
+                        }
+                    }
+                }
+
                 "disconnect" -> {
                     val forceLocal = call.argument<Boolean>("forceLocal") == true
                     main.removeCallbacks(syncAutomationRunnable)
@@ -366,7 +391,11 @@ class MainActivity : FlutterActivity() {
                 "cameraEntityId" to db.cameraEntityId,
                 "name" to db.name,
                 "enabled" to (db.cameraEntityId !in disabled),
+                "lockEntityId" to HomeAssistantAuth.getGateLock(this, db.cameraEntityId),
             )
+        }
+        val lockMaps = HomeAssistantAuth.getSavedLocks(this).map { lock ->
+            mapOf("entityId" to lock.entityId, "name" to lock.name)
         }
         val notifGranted = getSystemService(NotificationManager::class.java).areNotificationsEnabled()
         val micGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -378,6 +407,7 @@ class MainActivity : FlutterActivity() {
             "haConnected" to haConnected,
             "haUrl" to haUrl,
             "doorbells" to doorbellMaps,
+            "locks" to lockMaps,
             "followMotion" to prefs.getBoolean("followMotion", false),
             "notificationsGranted" to notifGranted,
             "microphoneGranted" to micGranted,

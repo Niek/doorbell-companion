@@ -30,6 +30,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import org.webrtc.RendererCommon
@@ -42,6 +43,7 @@ class CallActivity : Activity() {
     private lateinit var answer: CallButton
     private lateinit var muteBtn: CallButton
     private lateinit var dismiss: CallButton
+    private lateinit var openGateBtn: CallButton
     private lateinit var remoteVideo: SurfaceViewRenderer
     private lateinit var snapshotView: ImageView
     private var backCallback: OnBackInvokedCallback? = null
@@ -156,6 +158,32 @@ class CallActivity : Activity() {
         motion = null
         if (fillScreen && firstFrameRendered && HomeAssistantAuth.prefs(this).getBoolean("followMotion", false)) {
             motion = remoteTrack?.let { MotionSink(it, remoteVideo) }
+        }
+    }
+
+    private fun refreshGateButton() {
+        if (!::openGateBtn.isInitialized) return
+        val hasGate = activeCameraEntityId.isNotEmpty() &&
+            HomeAssistantAuth.getGateLock(this, activeCameraEntityId) != null
+        openGateBtn.visibility = if (hasGate) View.VISIBLE else View.GONE
+    }
+
+    private fun openGate() {
+        val camera = activeCameraEntityId
+        if (camera.isEmpty()) return
+        Toast.makeText(this, "Opening gate…", Toast.LENGTH_SHORT).show()
+        val appContext = applicationContext
+        HomeAssistantAuth.ioExecutor.execute {
+            val error = try {
+                HomeAssistantAuth.openGate(appContext, camera)
+                null
+            } catch (e: Exception) {
+                Log.w("DoorbellCompanion", "Open gate failed: ${e.message}")
+                e.message ?: "Could not open the gate"
+            }
+            main.post {
+                Toast.makeText(appContext, error ?: "Gate opened", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -348,6 +376,9 @@ class CallActivity : Activity() {
         muteBtn = CallButton(R.drawable.ic_mic, "Mute", Color.argb(110, 255, 255, 255)) { toggleMute() }.apply {
             visibility = View.GONE
         }
+        openGateBtn = CallButton(R.drawable.ic_lock_open, "Open gate", Color.argb(110, 255, 255, 255)) { openGate() }.apply {
+            visibility = View.GONE
+        }
         answer = CallButton(R.drawable.ic_call, "Answer", Color.parseColor("#2DB84D")) { answerCall() }
 
         // Equal-weight slots keep Decline on the left and Answer on the right, like the system dialer.
@@ -358,6 +389,7 @@ class CallActivity : Activity() {
             gravity = Gravity.CENTER
             addView(dismiss.view, slot())
             addView(muteBtn.view, slot())
+            addView(openGateBtn.view, slot())
             addView(answer.view, slot())
         }
 
@@ -458,6 +490,7 @@ class CallActivity : Activity() {
         automaticRetryUsed = false
         retryButton.visibility = View.GONE
         activeCameraEntityId = ""
+        refreshGateButton()
         snapshotView.visibility = View.GONE
         snapshotView.setImageDrawable(null)
         closeCameraConnection()
@@ -521,6 +554,7 @@ class CallActivity : Activity() {
             return
         }
         activeCameraEntityId = entityId
+        refreshGateButton()
 
         WebRtcEngine.ensureReady(applicationContext)
         val prewarmed = if (usePrewarm) HomeAssistantPrewarm.take(entityId) else null
