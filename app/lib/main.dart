@@ -1112,39 +1112,92 @@ class SettingsScreen extends StatelessWidget {
   Future<void> _pickActions(BuildContext context, DoorbellItem? db, String title) async {
     final actions = controller.status.actions;
     final selected = <String>{...(db?.actionEntityIds ?? controller.status.globalActionEntityIds)};
+    var query = '';
+    String? domain; // null shows every type
+    var onlySelected = false;
+    final domains = {for (final a in actions) a.domain}.toList()..sort();
     final saved = await showDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setState) => AlertDialog(
-          title: Text('Actions for $title'),
-          content: SizedBox(
-            width: double.maxFinite,
-            child: actions.isEmpty
-                ? const Text('No lock, cover, light, switch, button or script entities found in Home Assistant. Pull down on the home screen to refresh.')
-                : ListView(
-                    shrinkWrap: true,
-                    children: [
-                      for (final action in actions)
-                        CheckboxListTile(
-                          value: selected.contains(action.entityId),
-                          onChanged: (on) => setState(() {
-                            if (on == true) {
-                              selected.add(action.entityId);
-                            } else {
-                              selected.remove(action.entityId);
-                            }
-                          }),
-                          title: Text(action.name),
-                          subtitle: Text(action.entityId),
+        builder: (ctx, setState) {
+          final needle = query.trim().toLowerCase();
+          final visible = [
+            for (final a in actions)
+              if ((domain == null || a.domain == domain) &&
+                  (!onlySelected || selected.contains(a.entityId)) &&
+                  (needle.isEmpty ||
+                      a.name.toLowerCase().contains(needle) ||
+                      a.entityId.toLowerCase().contains(needle)))
+                a,
+          ];
+          return AlertDialog(
+            title: Text('Actions for $title'),
+            content: SizedBox(
+              width: double.maxFinite,
+              height: 420,
+              child: actions.isEmpty
+                  ? const Text('No lock, cover, light, switch, button or script entities found in Home Assistant. Pull down on the home screen to refresh.')
+                  : Column(
+                      children: [
+                        TextField(
+                          decoration: const InputDecoration(
+                            prefixIcon: Icon(Icons.search),
+                            hintText: 'Search name or entity ID',
+                            isDense: true,
+                          ),
+                          onChanged: (value) => setState(() => query = value),
                         ),
-                    ],
-                  ),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('Cancel')),
-            TextButton(onPressed: () => Navigator.of(ctx).pop(true), child: const Text('Save')),
-          ],
-        ),
+                        const SizedBox(height: 8),
+                        SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: Row(
+                            children: [
+                              FilterChip(
+                                label: Text('Selected (${selected.length})'),
+                                selected: onlySelected,
+                                onSelected: (on) => setState(() => onlySelected = on),
+                              ),
+                              for (final d in domains) ...[
+                                const SizedBox(width: 6),
+                                ChoiceChip(
+                                  label: Text(d),
+                                  selected: domain == d,
+                                  onSelected: (on) => setState(() => domain = on ? d : null),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                        Expanded(
+                          child: visible.isEmpty
+                              ? const Center(child: Text('No matching entities'))
+                              : ListView(
+                                  children: [
+                                    for (final action in visible)
+                                      CheckboxListTile(
+                                        value: selected.contains(action.entityId),
+                                        onChanged: (on) => setState(() {
+                                          if (on == true) {
+                                            selected.add(action.entityId);
+                                          } else {
+                                            selected.remove(action.entityId);
+                                          }
+                                        }),
+                                        title: Text(action.name),
+                                        subtitle: Text(action.entityId),
+                                      ),
+                                  ],
+                                ),
+                        ),
+                      ],
+                    ),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('Cancel')),
+              TextButton(onPressed: () => Navigator.of(ctx).pop(true), child: const Text('Save')),
+            ],
+          );
+        },
       ),
     );
     if (saved != true) return;
