@@ -115,7 +115,7 @@ class CallActivity : Activity() {
             if (previewAllowed()) {
                 main.postDelayed(this, 1000)
             } else {
-                focus.update(CallPlayback.OFF)
+                focus.stop()
             }
         }
     }
@@ -185,9 +185,19 @@ class CallActivity : Activity() {
         setSize(8, 8)
     }
 
+    private var cameraStatus = ""
+    private var cameraLive = false
+
     private fun setStatus(text: String, live: Boolean = false) {
-        subtitle.text = text
-        liveDot.setColor(if (live) Color.parseColor("#34C759") else Color.parseColor("#FFB627"))
+        cameraStatus = text
+        cameraLive = live
+        showStatus()
+    }
+
+    private fun showStatus() {
+        val waiting = answered && cameraLive && !focus.audible
+        subtitle.text = if (waiting) "Live · Audio paused" else cameraStatus
+        liveDot.setColor(if (cameraLive && !waiting) Color.parseColor("#34C759") else Color.parseColor("#FFB627"))
     }
 
     private fun applyScalingMode() {
@@ -569,7 +579,7 @@ class CallActivity : Activity() {
             visibility = View.GONE
         }
         answer = CallButton(R.drawable.ic_call, "Answer", Color.parseColor("#2DB84D")) {
-            if (answered) updateListening() else answerCall()
+            if (answered) startAnsweredAudio() else answerCall()
         }
 
         // Equal-weight slots keep Decline on the left and Answer on the right, like the system dialer.
@@ -733,7 +743,7 @@ class CallActivity : Activity() {
         firstFrameRendered = false
         updateMotion()
         val previous = haRemote
-        if (!answered) focus.update(CallPlayback.OFF)
+        if (!answered) focus.stop()
         haRemote = null
         remoteTrack?.removeSink(remoteVideo)
         remoteTrack = null
@@ -925,14 +935,21 @@ class CallActivity : Activity() {
         val requested = CallPlayback.requested(
             answered, callVisible, haRemote?.hasVisitorAudio() == true, ::previewAllowed,
         )
-        focus.update(requested)
+        focus.refresh(requested)
         // A reconnected peer also needs the current state when focus didn't change.
+        haRemote?.setListening(focus.audible)
+        updateAudioControls()
+    }
+
+    private fun startAnsweredAudio() {
+        focus.answerOrRetry()
         haRemote?.setListening(focus.audible)
         updateAudioControls()
     }
 
     private fun updateAudioControls() {
         if (!answered) return
+        showStatus()
         if (focus.playback == CallPlayback.OFF) {
             answer.update(R.drawable.ic_call, "Retry audio")
             answer.visibility = View.VISIBLE
@@ -1082,7 +1099,7 @@ class CallActivity : Activity() {
         HomeAssistantPrewarm.cancel()
         if (!answered) {
             answered = true
-            updateListening()
+            startAnsweredAudio()
             timing?.mark("answered")
         }
         val twoWay = HomeAssistantAuth.supportsTwoWayAudio(this, activeCameraEntityId)
@@ -1121,7 +1138,7 @@ class CallActivity : Activity() {
         if (::remoteVideo.isInitialized) {
             releaseWebRtcView()
         }
-        focus.update(CallPlayback.OFF)
+        focus.stop()
         super.onDestroy()
     }
 

@@ -44,7 +44,17 @@ internal class CallAudioFocus(
             field = value
         }
 
-    fun update(next: CallPlayback) {
+    // Lifecycle and reconnect callbacks must not reclaim a lost call or
+    // reopen the microphone. Only Answer and Retry audio can request it.
+    fun refresh(next: CallPlayback) {
+        if (next != CallPlayback.ANSWERED) update(next)
+    }
+
+    fun answerOrRetry() = update(CallPlayback.ANSWERED)
+
+    fun stop() = update(CallPlayback.OFF)
+
+    private fun update(next: CallPlayback) {
         if (next == playback) return
         audible = false
         if (playback != CallPlayback.OFF) release(playback)

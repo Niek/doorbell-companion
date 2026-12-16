@@ -72,13 +72,13 @@ class CallPlaybackTest {
             release = { releases.add(it) },
             route = { _, _ -> },
         )
-        focus.update(CallPlayback.PREVIEW)
+        focus.refresh(CallPlayback.PREVIEW)
         assertEquals(false, focus.audible)
         assertEquals(CallPlayback.OFF, focus.playback)
-        focus.update(CallPlayback.ANSWERED)
+        focus.answerOrRetry()
         assertEquals(true, focus.audible)
-        focus.update(CallPlayback.ANSWERED)
-        focus.update(CallPlayback.OFF)
+        focus.answerOrRetry()
+        focus.stop()
         assertEquals(listOf(CallPlayback.PREVIEW, CallPlayback.ANSWERED), requests)
         assertEquals(listOf(CallPlayback.ANSWERED), releases)
     }
@@ -86,7 +86,7 @@ class CallPlaybackTest {
     @Test fun interruptedPreviewReleasesRouteAndIgnoresLateGain() {
         val releases = mutableListOf<CallPlayback>()
         val focus = CallAudioFocus({ AudioManager.AUDIOFOCUS_REQUEST_GRANTED }, { releases.add(it) }) { _, _ -> }
-        focus.update(CallPlayback.PREVIEW)
+        focus.refresh(CallPlayback.PREVIEW)
         assertEquals(true, focus.audible)
         focus.onChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK)
         focus.onChange(AudioManager.AUDIOFOCUS_GAIN)
@@ -97,15 +97,15 @@ class CallPlaybackTest {
     @Test fun pickupReplacesPreviewAndResumesAfterTransientInterruption() {
         val releases = mutableListOf<CallPlayback>()
         val focus = CallAudioFocus({ AudioManager.AUDIOFOCUS_REQUEST_GRANTED }, { releases.add(it) }) { _, _ -> }
-        focus.update(CallPlayback.PREVIEW)
-        focus.update(CallPlayback.ANSWERED)
+        focus.refresh(CallPlayback.PREVIEW)
+        focus.answerOrRetry()
         focus.onChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
         assertEquals(false, focus.audible)
         assertEquals(listOf(CallPlayback.PREVIEW), releases)
         focus.onChange(AudioManager.AUDIOFOCUS_GAIN)
         assertEquals(true, focus.audible)
         focus.onChange(AudioManager.AUDIOFOCUS_LOSS)
-        focus.update(CallPlayback.OFF)
+        focus.stop()
         assertEquals(false, focus.audible)
         assertEquals(listOf(CallPlayback.PREVIEW, CallPlayback.ANSWERED), releases)
     }
@@ -114,8 +114,8 @@ class CallPlaybackTest {
         val routes = mutableListOf<Boolean>()
         var requests = 0
         val focus = CallAudioFocus({ requests++; AudioManager.AUDIOFOCUS_REQUEST_DELAYED }, {}) { _, on -> routes.add(on) }
-        focus.update(CallPlayback.ANSWERED)
-        focus.update(CallPlayback.ANSWERED)
+        focus.answerOrRetry()
+        focus.answerOrRetry()
         assertEquals(1, requests)
         assertEquals(false, focus.audible)
         assertEquals(true, routes.isEmpty())
@@ -127,7 +127,7 @@ class CallPlaybackTest {
         focus.onChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK)
         assertEquals(false, focus.audible)
         focus.onChange(AudioManager.AUDIOFOCUS_GAIN)
-        focus.update(CallPlayback.OFF)
+        focus.stop()
         assertEquals(listOf(true, false, true, false), routes)
     }
 
@@ -136,8 +136,8 @@ class CallPlaybackTest {
         val focus = CallAudioFocus({ AudioManager.AUDIOFOCUS_REQUEST_DELAYED }, { releases.add(it) }) { _, _ ->
             error("A waiting call must never change routing")
         }
-        focus.update(CallPlayback.ANSWERED)
-        focus.update(CallPlayback.OFF)
+        focus.answerOrRetry()
+        focus.stop()
         focus.onChange(AudioManager.AUDIOFOCUS_GAIN)
         assertEquals(false, focus.audible)
         assertEquals(listOf(CallPlayback.ANSWERED), releases)
@@ -145,15 +145,23 @@ class CallPlaybackTest {
 
     @Test fun deniedOrPermanentlyInterruptedCallCanRetryAudio() {
         var result = AudioManager.AUDIOFOCUS_REQUEST_FAILED
-        val focus = CallAudioFocus({ result }, {}) { _, _ -> }
-        focus.update(CallPlayback.ANSWERED)
+        var requests = 0
+        val focus = CallAudioFocus({ requests++; result }, {}) { _, _ -> }
+        focus.answerOrRetry()
         assertEquals(CallPlayback.OFF, focus.playback)
         result = AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-        focus.update(CallPlayback.ANSWERED)
+        focus.refresh(playback(answered = true))
+        assertEquals(1, requests)
+        focus.answerOrRetry()
         assertEquals(true, focus.audible)
         focus.onChange(AudioManager.AUDIOFOCUS_LOSS)
         assertEquals(CallPlayback.OFF, focus.playback)
-        focus.update(CallPlayback.ANSWERED)
+        // Even a reconnect in the background must not steal focus or restart capture.
+        focus.refresh(playback(answered = true, visible = false))
+        focus.refresh(playback(answered = true, visible = true))
+        assertEquals(2, requests)
+        assertEquals(false, focus.audible)
+        focus.answerOrRetry()
         assertEquals(true, focus.audible)
     }
 }
