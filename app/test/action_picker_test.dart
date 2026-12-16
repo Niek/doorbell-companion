@@ -177,6 +177,26 @@ void main() {
     expect(result!.options, {'lock.gate': const ActionOptions()});
   });
 
+  testWidgets('deselecting an action keeps an explicit revocation but drops a new grant', (tester) async {
+    for (final allowed in [true, false]) {
+      await open(
+        tester,
+        actions: [ActionItem(entityId: 'lock.gate', name: 'Gate', lockScreen: allowed)],
+        selected: ['lock.gate'],
+        showLockScreen: true,
+      );
+      await tester.tap(find.text('Allow on lock screen'));
+      await tester.pump();
+      await tester.tap(find.text('Gate'));
+      await tester.pump();
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+
+      expect(result!.ids, isEmpty);
+      expect(result!.options, {if (allowed) 'lock.gate': const ActionOptions()});
+    }
+  });
+
   testWidgets('options of an action missing from Home Assistant are loaded and saved', (tester) async {
     await open(
       tester,

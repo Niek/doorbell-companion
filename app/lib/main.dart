@@ -1279,8 +1279,10 @@ class _ActionPickerPageState extends State<ActionPickerPage> {
 
   ActionOptions _optionsFor(ActionItem a) => ActionOptions(
     icon: _icons[a.entityId],
-    // The switch is only shown for selected actions on Android: anything else keeps its saved value.
-    lockScreen: widget.showLockScreen && _selected.contains(a.entityId) ? _lockScreen.contains(a.entityId) : a.lockScreen,
+    // Keep explicit revocations even when the action is deselected before saving.
+    lockScreen: widget.showLockScreen && (a.lockScreen || _selected.contains(a.entityId))
+        ? _lockScreen.contains(a.entityId)
+        : a.lockScreen,
   );
 
   void _save() {
