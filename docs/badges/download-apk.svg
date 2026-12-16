@@ -1,9 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="166" height="44" viewBox="0 0 166 44">
   <title>Download the latest Doorbell Companion APK</title>
   <rect x="0.5" y="0.5" width="165" height="43" rx="8" fill="#231c32" stroke="#6b5b82"/>
-  <g fill="none" stroke="#d4b8ff" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round">
-    <path d="M23 11l10 5.5v11L23 33l-10-5.5v-11z"/>
-    <path d="M13 16.5L23 22l10-5.5M23 22v11M18 13.75l10 5.5"/>
+  <!-- Android robot adapted from work by Google, CC BY 3.0 https://creativecommons.org/licenses/by/3.0/ -->
+  <g transform="translate(9.5 14.43) scale(.0294)">
+    <path fill="#d4b8ff" d="M918.6 515.1h-918.6c14.7-155.7 103.7-288.7 235.1-359.9l-76.2-132c-4.3-7.4-1.8-16.8 5.6-21.1s16.8-1.8 21.1 5.6l77.2 133.7c58.9-26.9 125.2-41.9 196.5-41.9s137.6 15 196.5 41.9l77.2-133.7c4.2-7.4 13.7-9.9 21-5.6s9.9 13.7 5.6 21.1l-76.2 132c131.5 71.2 220.5 204.2 235.2 359.9zm-248.5-129c21.3 0 38.6-17.3 38.5-38.5 0-21.2-17.2-38.5-38.5-38.5-21.2 0-38.5 17.2-38.5 38.5 0 21.2 17.2 38.5 38.5 38.5zm-421.7 0c21.3 0 38.6-17.3 38.5-38.5 0-21.2-17.2-38.5-38.5-38.5-21.2 0-38.5 17.2-38.5 38.5 0 21.2 17.2 38.5 38.5 38.5z"/>
   </g>
   <g font-family="Arial, sans-serif" fill="#fff">
     <text x="43" y="17" font-size="10" fill="#e1d7ed">Download</text>
