@@ -108,14 +108,13 @@ class CallActivity : Activity() {
     private var remoteTrack: VideoTrack? = null
     private var motion: MotionSink? = null
     private var audioFocusRequest: AudioFocusRequest? = null
-    private val focus = CallAudioFocus(::requestAudio, ::releaseAudio)
+    private val focus = CallAudioFocus(::requestAudio, { releaseAudio() }, ::routeAudio)
     private val checkPreview = object : Runnable {
         override fun run() {
             if (focus.playback != CallPlayback.PREVIEW) return
             if (previewAllowed()) {
                 main.postDelayed(this, 1000)
             } else {
-                haRemote?.setListening(false)
                 focus.update(CallPlayback.OFF)
             }
         }
@@ -569,7 +568,9 @@ class CallActivity : Activity() {
         muteBtn = CallButton(R.drawable.ic_mic, "Mute", Color.argb(110, 255, 255, 255)) { toggleMute() }.apply {
             visibility = View.GONE
         }
-        answer = CallButton(R.drawable.ic_call, "Answer", Color.parseColor("#2DB84D")) { answerCall() }
+        answer = CallButton(R.drawable.ic_call, "Answer", Color.parseColor("#2DB84D")) {
+            if (answered) updateListening() else answerCall()
+        }
 
         // Equal-weight slots keep Decline on the left and Answer on the right, like the system dialer.
         fun slot() = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -732,6 +733,7 @@ class CallActivity : Activity() {
         firstFrameRendered = false
         updateMotion()
         val previous = haRemote
+        if (!answered) focus.update(CallPlayback.OFF)
         haRemote = null
         remoteTrack?.removeSink(remoteVideo)
         remoteTrack = null
@@ -752,7 +754,6 @@ class CallActivity : Activity() {
         timing?.mark("camera_connection_failed", "retryable=${failure.retryable} sign_in_required=${failure.requiresSignIn}")
         if (snapshotView.drawable != null) snapshotView.visibility = View.VISIBLE
         closeCameraConnection()
-        if (!answered) focus.update(CallPlayback.OFF)
         if (!failure.retryable || automaticRetryUsed) {
             showCameraFailure(failure.message, canRetry = !failure.requiresSignIn)
             return
@@ -903,7 +904,7 @@ class CallActivity : Activity() {
 
     override fun onStop() {
         callVisible = false
-        updateListening()
+        if (!answered) updateListening()
         super.onStop()
     }
 
@@ -925,15 +926,28 @@ class CallActivity : Activity() {
             answered, callVisible, haRemote?.hasVisitorAudio() == true, ::previewAllowed,
         )
         focus.update(requested)
+        // A reconnected peer also needs the current state when focus didn't change.
         haRemote?.setListening(focus.audible)
+        updateAudioControls()
     }
 
-    private fun requestAudio(requested: CallPlayback): Boolean {
+    private fun updateAudioControls() {
+        if (!answered) return
+        if (focus.playback == CallPlayback.OFF) {
+            answer.update(R.drawable.ic_call, "Retry audio")
+            answer.visibility = View.VISIBLE
+        } else {
+            answer.visibility = View.GONE
+        }
+    }
+
+    private fun requestAudio(requested: CallPlayback): Int {
         val audio = getSystemService(AudioManager::class.java)
         val preview = requested == CallPlayback.PREVIEW
         val gain = if (preview) AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK else AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
         lateinit var focusReq: AudioFocusRequest
         focusReq = AudioFocusRequest.Builder(gain)
+            .setAcceptsDelayedFocusGain(!preview)
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
@@ -944,14 +958,32 @@ class CallActivity : Activity() {
                 if (audioFocusRequest !== focusReq) return@setOnAudioFocusChangeListener
                 focus.onChange(change)
                 haRemote?.setListening(focus.audible)
+                updateAudioControls()
             }, main)
             .build()
-        if (audio.requestAudioFocus(focusReq) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-            if (!preview) Toast.makeText(this, "Call audio unavailable", Toast.LENGTH_SHORT).show()
-            return false
+        val result = audio.requestAudioFocus(focusReq)
+        if (result != AudioManager.AUDIOFOCUS_REQUEST_FAILED) audioFocusRequest = focusReq
+        if (result == AudioManager.AUDIOFOCUS_REQUEST_DELAYED) {
+            Toast.makeText(this, "Waiting for call audio", Toast.LENGTH_SHORT).show()
         }
-        audioFocusRequest = focusReq
-        if (preview) {
+        return result
+    }
+
+    private fun routeAudio(playback: CallPlayback, enabled: Boolean) {
+        val audio = getSystemService(AudioManager::class.java)
+        if (!enabled) {
+            haRemote?.setListening(false)
+            main.removeCallbacks(checkPreview)
+            if (Build.VERSION.SDK_INT >= 31) {
+                audio.clearCommunicationDevice()
+            } else {
+                @Suppress("DEPRECATION")
+                audio.isSpeakerphoneOn = false
+            }
+            if (playback == CallPlayback.ANSWERED) audio.mode = AudioManager.MODE_NORMAL
+            return
+        }
+        if (playback == CallPlayback.PREVIEW) {
             // DND changes aren't broadcast to apps without notification policy access.
             main.postDelayed(checkPreview, 1000)
         } else {
@@ -979,22 +1011,12 @@ class CallActivity : Activity() {
             @Suppress("DEPRECATION")
             audio.isSpeakerphoneOn = !hasExternalAudio
         }
-        return true
     }
 
-    private fun releaseAudio(playback: CallPlayback) {
+    private fun releaseAudio() {
         val request = audioFocusRequest ?: return
         audioFocusRequest = null
-        main.removeCallbacks(checkPreview)
-        val audio = getSystemService(AudioManager::class.java)
-        if (Build.VERSION.SDK_INT >= 31) {
-            audio.clearCommunicationDevice()
-        } else {
-            @Suppress("DEPRECATION")
-            audio.isSpeakerphoneOn = false
-        }
-        if (playback == CallPlayback.ANSWERED) audio.mode = AudioManager.MODE_NORMAL
-        audio.abandonAudioFocusRequest(request)
+        getSystemService(AudioManager::class.java).abandonAudioFocusRequest(request)
     }
 
     override fun onRetainNonConfigurationInstance(): Any? = sharedCall
@@ -1071,7 +1093,6 @@ class CallActivity : Activity() {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 101)
         }
         title.text = doorbellName
-        answer.visibility = View.GONE
         muteBtn.visibility = if (haRemote?.isMicAttached() == true) View.VISIBLE else View.GONE
         dismiss.update(R.drawable.ic_call_end, "Hang up")
     }

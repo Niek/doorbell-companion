@@ -64,8 +64,13 @@ class CallPlaybackTest {
         val requests = mutableListOf<CallPlayback>()
         val releases = mutableListOf<CallPlayback>()
         val focus = CallAudioFocus(
-            request = { requests.add(it); it == CallPlayback.ANSWERED },
+            request = {
+                requests.add(it)
+                if (it == CallPlayback.ANSWERED) AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+                else AudioManager.AUDIOFOCUS_REQUEST_FAILED
+            },
             release = { releases.add(it) },
+            route = { _, _ -> },
         )
         focus.update(CallPlayback.PREVIEW)
         assertEquals(false, focus.audible)
@@ -80,7 +85,7 @@ class CallPlaybackTest {
 
     @Test fun interruptedPreviewReleasesRouteAndIgnoresLateGain() {
         val releases = mutableListOf<CallPlayback>()
-        val focus = CallAudioFocus({ true }, { releases.add(it) })
+        val focus = CallAudioFocus({ AudioManager.AUDIOFOCUS_REQUEST_GRANTED }, { releases.add(it) }) { _, _ -> }
         focus.update(CallPlayback.PREVIEW)
         assertEquals(true, focus.audible)
         focus.onChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK)
@@ -91,7 +96,7 @@ class CallPlaybackTest {
 
     @Test fun pickupReplacesPreviewAndResumesAfterTransientInterruption() {
         val releases = mutableListOf<CallPlayback>()
-        val focus = CallAudioFocus({ true }, { releases.add(it) })
+        val focus = CallAudioFocus({ AudioManager.AUDIOFOCUS_REQUEST_GRANTED }, { releases.add(it) }) { _, _ -> }
         focus.update(CallPlayback.PREVIEW)
         focus.update(CallPlayback.ANSWERED)
         focus.onChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
@@ -103,5 +108,52 @@ class CallPlaybackTest {
         focus.update(CallPlayback.OFF)
         assertEquals(false, focus.audible)
         assertEquals(listOf(CallPlayback.PREVIEW, CallPlayback.ANSWERED), releases)
+    }
+
+    @Test fun delayedPickupWaitsForGainAndDoesNotInterruptAnotherCall() {
+        val routes = mutableListOf<Boolean>()
+        var requests = 0
+        val focus = CallAudioFocus({ requests++; AudioManager.AUDIOFOCUS_REQUEST_DELAYED }, {}) { _, on -> routes.add(on) }
+        focus.update(CallPlayback.ANSWERED)
+        focus.update(CallPlayback.ANSWERED)
+        assertEquals(1, requests)
+        assertEquals(false, focus.audible)
+        assertEquals(true, routes.isEmpty())
+        focus.onChange(AudioManager.AUDIOFOCUS_GAIN)
+        assertEquals(true, focus.audible)
+        focus.onChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK)
+        assertEquals(true, focus.audible)
+        focus.onChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+        focus.onChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK)
+        assertEquals(false, focus.audible)
+        focus.onChange(AudioManager.AUDIOFOCUS_GAIN)
+        focus.update(CallPlayback.OFF)
+        assertEquals(listOf(true, false, true, false), routes)
+    }
+
+    @Test fun hangupWhileWaitingAbandonsRequestAndIgnoresLateGain() {
+        val releases = mutableListOf<CallPlayback>()
+        val focus = CallAudioFocus({ AudioManager.AUDIOFOCUS_REQUEST_DELAYED }, { releases.add(it) }) { _, _ ->
+            error("A waiting call must never change routing")
+        }
+        focus.update(CallPlayback.ANSWERED)
+        focus.update(CallPlayback.OFF)
+        focus.onChange(AudioManager.AUDIOFOCUS_GAIN)
+        assertEquals(false, focus.audible)
+        assertEquals(listOf(CallPlayback.ANSWERED), releases)
+    }
+
+    @Test fun deniedOrPermanentlyInterruptedCallCanRetryAudio() {
+        var result = AudioManager.AUDIOFOCUS_REQUEST_FAILED
+        val focus = CallAudioFocus({ result }, {}) { _, _ -> }
+        focus.update(CallPlayback.ANSWERED)
+        assertEquals(CallPlayback.OFF, focus.playback)
+        result = AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        focus.update(CallPlayback.ANSWERED)
+        assertEquals(true, focus.audible)
+        focus.onChange(AudioManager.AUDIOFOCUS_LOSS)
+        assertEquals(CallPlayback.OFF, focus.playback)
+        focus.update(CallPlayback.ANSWERED)
+        assertEquals(true, focus.audible)
     }
 }

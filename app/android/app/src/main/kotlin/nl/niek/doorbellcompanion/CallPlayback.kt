@@ -30,32 +30,44 @@ internal enum class CallPlayback {
     }
 }
 
-// Keep a transiently interrupted call's request so Android can return focus.
-// An interrupted preview must never restart by itself.
+// Only an answered call may wait for focus. Keep the route off while waiting.
 internal class CallAudioFocus(
-    private val request: (CallPlayback) -> Boolean,
+    private val request: (CallPlayback) -> Int,
     private val release: (CallPlayback) -> Unit,
+    private val route: (CallPlayback, Boolean) -> Unit,
 ) {
     var playback = CallPlayback.OFF
         private set
     var audible = false
-        private set
+        private set(value) {
+            if (value != field) route(playback, value)
+            field = value
+        }
 
     fun update(next: CallPlayback) {
         if (next == playback) return
+        audible = false
         if (playback != CallPlayback.OFF) release(playback)
-        audible = next != CallPlayback.OFF && request(next)
-        playback = if (audible) next else CallPlayback.OFF
+        playback = CallPlayback.OFF
+        if (next == CallPlayback.OFF) return
+        when (request(next)) {
+            AudioManager.AUDIOFOCUS_REQUEST_GRANTED -> {
+                playback = next
+                audible = true
+            }
+            AudioManager.AUDIOFOCUS_REQUEST_DELAYED -> {
+                if (next == CallPlayback.ANSWERED) playback = next else release(next)
+            }
+        }
     }
 
     fun onChange(change: Int) {
         if (playback == CallPlayback.OFF) return
-        if (change == AudioManager.AUDIOFOCUS_GAIN) {
-            audible = true
-        } else if (playback == CallPlayback.PREVIEW || change == AudioManager.AUDIOFOCUS_LOSS) {
-            update(CallPlayback.OFF)
-        } else {
-            audible = false
+        when {
+            change == AudioManager.AUDIOFOCUS_GAIN -> audible = true
+            playback == CallPlayback.PREVIEW || change == AudioManager.AUDIOFOCUS_LOSS -> update(CallPlayback.OFF)
+            // A duckable notification must not restart the call's microphone.
+            change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> audible = false
         }
     }
 }
