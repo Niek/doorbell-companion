@@ -40,7 +40,7 @@ The report separates hosted CI for the version commit from store states. A nonze
 
 Check [GitHub Releases](https://github.com/Niek/doorbell-companion/releases) and the tag workflow separately. Verify the exact tag and download `Doorbell-Companion.apk`. The [latest APK link](https://github.com/Niek/doorbell-companion/releases/latest/download/Doorbell-Companion.apk) works after the first publication.
 
-If Play has not generated the universal APK yet, wait and resume. The script reuses a matching draft and pushes a missing tag on the original version commit. A tag alone cannot supply the APK. For a failed tag workflow, fix the cause and rerun the original job. Never move a published tag.
+If Play has not generated the universal APK yet, wait and resume. The script reuses a matching draft and pushes a missing tag on the original version commit. A tag alone cannot supply the APK. For a failed tag workflow, fix the cause and rerun the original job. If the workflow itself needed a fix, the rerun still uses the tagged workflow. Run **GitHub Release** from `main` with the original tag as input to verify and publish the existing draft. Never move a release tag.
 
 ## Set up the release Mac
 
