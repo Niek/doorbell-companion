@@ -42,6 +42,15 @@ data class ActionInfo(val entityId: String, val name: String, val supportsOpen: 
     val domain: String get() = entityId.substringBefore('.')
 }
 
+internal class ActionSource(val cameraEntityId: String, private val doorbellName: String) {
+    fun serviceData(action: ActionInfo): Map<String, Any> = buildMap {
+        put("entity_id", action.entityId)
+        if (action.domain == "script") {
+            put("variables", mapOf("camera_entity_id" to cameraEntityId, "doorbell_name" to doorbellName))
+        }
+    }
+}
+
 data class DoorbellInfo(
     val cameraEntityId: String,
     val name: String,
@@ -960,7 +969,7 @@ object HomeAssistantAuth {
         return doorbells.sortedBy { it.name.lowercase() }
     }
 
-    private val actionDomains = setOf("lock", "cover", "light", "switch", "button", "input_button", "script")
+    private val actionDomains = setOf("lock", "cover", "light", "switch", "button", "input_button", "script", "automation")
 
     /** Key under which actions shown for every doorbell are stored. */
     const val GLOBAL_ACTIONS = "*"
@@ -1061,7 +1070,7 @@ object HomeAssistantAuth {
     fun serviceFor(action: ActionInfo): Pair<String, String> = when (action.domain) {
         "lock" -> "lock" to (if (action.supportsOpen) "open" else "unlock")
         "cover" -> "cover" to "open_cover"
-        "light", "switch" -> action.domain to "toggle"
+        "light", "switch", "automation" -> action.domain to "toggle"
         "button", "input_button" -> action.domain to "press"
         else -> "script" to "turn_on"
     }
@@ -1082,7 +1091,7 @@ object HomeAssistantAuth {
         cleanupCall(request).use { check(it.isSuccessful) }
     }
 
-    fun runAction(context: Context, entityId: String) {
+    internal fun runAction(context: Context, entityId: String, source: ActionSource) {
         val action = getAvailableActions(context).firstOrNull { it.entityId == entityId }
             ?: error("This action is no longer available in Home Assistant")
         val (domain, service) = serviceFor(action)
@@ -1092,7 +1101,7 @@ object HomeAssistantAuth {
         val endpoint = candidates.singleOrNull() ?: firstReachableEndpoint(candidates, token)
             ?: error("Could not reach Home Assistant")
         val request = haRequest(endpoint, token, "/api/services/$domain/$service")
-            .post(JSONObject().put("entity_id", entityId).toString().toRequestBody(jsonMedia))
+            .post(JSONObject(source.serviceData(action)).toString().toRequestBody(jsonMedia))
             .build()
         httpClient.newCall(request).execute().use { resp ->
             Log.i("DoorbellCompanion", "Action $domain.$service -> HTTP ${resp.code}")

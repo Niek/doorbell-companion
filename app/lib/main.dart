@@ -86,6 +86,7 @@ const _defaultActionIcons = <String, String>{
   'cover': 'gate',
   'light': 'light',
   'switch': 'power',
+  'automation': 'power',
   'script': 'play',
 };
 
@@ -1362,7 +1363,7 @@ class _ActionPickerPageState extends State<ActionPickerPage> {
                       child: Padding(
                         padding: EdgeInsets.all(24),
                         child: Text(
-                          'No lock, cover, light, switch, button or script entities found in Home Assistant. Pull down on the home screen to refresh.',
+                          'No lock, cover, light, switch, button, script or automation entities found in Home Assistant. Pull down on the home screen to refresh.',
                         ),
                       ),
                     )
@@ -1413,6 +1414,7 @@ class _ActionPickerPageState extends State<ActionPickerPage> {
                             title: Text(action.name),
                             subtitle: Text(
                               [
+                                if (action.domain == 'automation' && !action.missing) 'Enable or disable',
                                 action.entityId,
                                 if (action.missing) 'not found in Home Assistant',
                                 if (widget.shared.contains(action.entityId)) 'also on all doorbells',

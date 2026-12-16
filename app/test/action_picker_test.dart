@@ -57,6 +57,21 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('automations can be filtered and saved as toggle actions', (tester) async {
+    const automation = ActionItem(entityId: 'automation.porch_lights', name: 'Porch lights');
+    await open(tester, actions: [automation, _gate]);
+    await tester.tap(find.text('automation'));
+    await tester.pumpAndSettle();
+    expect(find.text('Gate'), findsNothing);
+    expect(find.text('Enable or disable · automation.porch_lights'), findsOneWidget);
+    expect(find.byIcon(Icons.power_settings_new), findsOneWidget);
+    await tester.tap(find.text('Porch lights'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(result!.ids, [automation.entityId]);
+  });
+
   testWidgets('shared actions are visible but never copied into local choices', (tester) async {
     await open(tester, shared: ['lock.gate', 'script.gone'], showLockScreen: true);
     expect(find.text('On all doorbells'), findsOneWidget);

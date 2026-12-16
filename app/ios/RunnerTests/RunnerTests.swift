@@ -6,6 +6,30 @@ import UserNotifications
 final class RunnerTests: XCTestCase {
   private let ring = "r20261216113200987654123456"
 
+  func testSharedScriptReceivesTheDoorbellOfEachCall() {
+    let script = HAAction(entityId: "script.play_message", name: "Play message", supportsOpen: false)
+    XCTAssertEqual(script.service.domain, "script")
+    XCTAssertEqual(script.service.name, "turn_on")
+    for (camera, name) in [("camera.front", "Front"), ("camera.back", "Back")] {
+      let bell = Doorbell(camera: camera, name: name, triggers: [])
+      let data = script.serviceData(for: bell)
+      XCTAssertEqual(data["entity_id"] as? String, script.entityId)
+      XCTAssertEqual(data["variables"] as? [String: String], ["camera_entity_id": camera, "doorbell_name": name])
+    }
+  }
+
+  func testAutomationActionTogglesEvenWhenDisabled() throws {
+    let actions = HAAction.discover(states: [
+      ["entity_id": "automation.porch_lights", "state": "off", "attributes": ["friendly_name": "Porch lights"]]
+    ])
+    let action = try XCTUnwrap(actions.first)
+    XCTAssertEqual(action.name, "Porch lights")
+    XCTAssertEqual(action.service.domain, "automation")
+    XCTAssertEqual(action.service.name, "toggle")
+    let bell = Doorbell(camera: "camera.front", name: "Front", triggers: [])
+    XCTAssertEqual(action.serviceData(for: bell) as? [String: String], ["entity_id": action.entityId])
+  }
+
   func testJoinActionOpensAppFromAnsweredNotification() async throws {
     let categories = await UNUserNotificationCenter.current().notificationCategories()
     let category = try XCTUnwrap(categories.first { $0.identifier == "doorbell_answered" })

@@ -386,7 +386,7 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
   func iconKey(for action: HAAction) -> String? { home.actionIcons[action.entityId] }
 
   func run(_ action: HAAction) async throws {
-    try await home.runAction(action)
+    try await home.runAction(action, for: bell)
   }
 
   func answer() {
@@ -748,7 +748,7 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
     case "lock": "lock.open.fill"
     case "cover": "arrow.up.to.line"
     case "light": "lightbulb.fill"
-    case "switch": "power"
+    case "switch", "automation": "power"
     case "script": "play.fill"
     default: "hand.tap.fill"
     }

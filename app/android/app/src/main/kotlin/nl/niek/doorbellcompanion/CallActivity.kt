@@ -221,7 +221,7 @@ class CallActivity : Activity() {
             "lock" -> R.drawable.ic_lock_open
             "cover" -> R.drawable.ic_cover_open
             "light" -> R.drawable.ic_light
-            "switch" -> R.drawable.ic_power
+            "switch", "automation" -> R.drawable.ic_power
             "script" -> R.drawable.ic_play
             else -> R.drawable.ic_touch
         }
@@ -324,27 +324,30 @@ class CallActivity : Activity() {
     }
 
     private fun runAction(action: ActionInfo) {
-        if (pendingActions.isPending(action.entityId)) return
+        if (activeCameraEntityId.isBlank() || pendingActions.isPending(action.entityId)) return
+        // A new ring can replace the call while the phone is being unlocked.
+        val source = ActionSource(activeCameraEntityId, doorbellName)
         // The call shows over the lock screen, so every action needs the phone to be unlocked first,
         // unless the user allowed that action on the lock screen in Settings.
         val keyguard = getSystemService(KeyguardManager::class.java)
         if (keyguard.isKeyguardLocked && !HomeAssistantAuth.allowsLockScreen(this, action.entityId)) {
             keyguard.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {
-                override fun onDismissSucceeded() = sendAction(action)
+                override fun onDismissSucceeded() = sendAction(action, source)
             })
             return
         }
-        sendAction(action)
+        sendAction(action, source)
     }
 
-    private fun sendAction(action: ActionInfo) {
+    private fun sendAction(action: ActionInfo, source: ActionSource) {
+        if (isFinishing || isDestroyed || !isShowingCamera(source.cameraEntityId)) return
         if (!pendingActions.tryStart(action.entityId)) return
         actionButtons[action.entityId]?.let(::showPending)
             ?: Toast.makeText(this, "${action.name} · Sending…", Toast.LENGTH_SHORT).show()
         val appContext = applicationContext
         HomeAssistantAuth.ioExecutor.execute {
             val error = try {
-                HomeAssistantAuth.runAction(appContext, action.entityId)
+                HomeAssistantAuth.runAction(appContext, action.entityId, source)
                 null
             } catch (e: Exception) {
                 Log.w("DoorbellCompanion", "Action ${action.entityId} failed: ${e.message}")
