@@ -110,6 +110,7 @@ class CallActivity : Activity() {
     private var rendererInitialized = false
     private var firstFrameRendered = false
     private var fillScreen = true
+    private var sharedCall: SharedCall? = null
     private var answered = false
     private var muted = false
     private var ringId: Long = 0L
@@ -356,12 +357,14 @@ class CallActivity : Activity() {
     private fun dismissCall() {
         if (!answered) {
             if (ringId != 0L) {
-                RingNotification.decline(this, onlyIfRingId = ringId, activity = this)
+                RingNotification.decline(this, ringId)
             } else {
                 RingNotification.detachCall(this)
                 if (!RingNotification.hasActiveRing()) HomeAssistantPrewarm.cancel()
             }
         } else {
+            sharedCall?.finish()
+            sharedCall = null
             RingNotification.detachCall(this)
         }
         finish()
@@ -630,7 +633,14 @@ class CallActivity : Activity() {
             muteBtn.update(R.drawable.ic_mic_off, "Unmute")
         }
         startHomeAssistantCamera(adoptedRing?.cameraEntityId ?: intent.getStringExtra("camera_entity_id"))
-        if (startAnswered) answerCall()
+        if (startAnswered) {
+            val restored = sameProcessState?.getBoolean("answered") == true
+            if (restored) {
+                sharedCall = lastNonConfigurationInstance as? SharedCall
+                sharedCall?.elsewhere = ::answeredElsewhere
+            }
+            answerCall(restored)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -638,12 +648,17 @@ class CallActivity : Activity() {
         val incomingRingId = intent.getLongExtra(RingNotification.EXTRA_RING_ID, 0L)
         val incomingAnswer = intent.getBooleanExtra("answer", false)
         val incomingCamera = intent.getStringExtra("camera_entity_id")
-        if (answered && !incomingAnswer) {
+        if (incomingRingId != 0L && !RingNotification.isRingActive(incomingRingId)) return
+        if (answered && (!incomingAnswer || incomingRingId == 0L)) {
             return
         }
         if (!incomingAnswer && incomingRingId != 0L && !RingNotification.attachUnansweredCall(incomingRingId, this)) {
             if (!answered) finishFromRingEnd()
             return
+        }
+        if (answered && incomingAnswer) {
+            sharedCall?.finish()
+            sharedCall = null
         }
         setIntent(intent)
         ringId = incomingRingId
@@ -899,12 +914,26 @@ class CallActivity : Activity() {
         audioFocusRequest = null
     }
 
-    private fun answerCall() {
+    override fun onRetainNonConfigurationInstance(): Any? = sharedCall
+
+    internal fun acceptSharedCall(call: SharedCall) {
+        sharedCall = call
+        call.elsewhere = ::answeredElsewhere
+        call.answer()
+    }
+
+    private fun answeredElsewhere() {
+        sharedCall = null
+        if (isFinishing || isDestroyed) return
+        RingNotification.showCallResult(this, doorbellName, null, elsewhere = true)
+        finish()
+    }
+
+    private fun answerCall(restored: Boolean = false) {
         RingNotification.detachCall(this)
-        if (ringId != 0L) {
-            RingNotification.stopIfCurrent(this, ringId)
-        } else {
-            RingNotification.stop(this)
+        if (!restored && ringId != 0L && !RingNotification.answer(ringId, this)) {
+            finishFromRingEnd()
+            return
         }
         HomeAssistantPrewarm.cancel()
         if (!answered) {

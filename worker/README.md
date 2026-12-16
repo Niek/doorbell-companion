@@ -6,6 +6,8 @@ The `/android` and `/ios` pages declare the direct app callback (`doorbell-compa
 
 Home Assistant passes each device's `push_token` (an FCM registration token on `POST /push` or an environment-prefixed APNs VoIP token on `POST /push/ios`) directly in the request body, so a single relay instance serves any number of Home Assistant installations with zero database or stored user state.
 
+For [shared calls](../README.md#home-assistant-call-events), update the relay first so it forwards `data.ring_id` to each phone.
+
 > [!NOTE]
 > Before deploying to your own Cloudflare account, remove or replace `account_id` in [`wrangler.jsonc`](wrangler.jsonc).
 

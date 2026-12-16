@@ -3,6 +3,43 @@ import XCTest
 @testable import Runner
 
 final class RunnerTests: XCTestCase {
+  private let ring = "r20261216113200987654123456"
+
+  func testTestRingAndMalformedIDHaveNoClaim() {
+    XCTAssertNil(CallClaim(ringID: nil, id: UUID()))
+    XCTAssertNil(CallClaim(ringID: "invalid", id: UUID()))
+  }
+
+  func testOnlyOwnerEndsOnce() throws {
+    var claim = try XCTUnwrap(CallClaim(ringID: ring, id: UUID()))
+    claim.answer()
+    XCTAssertEqual(claim.resolve(ring: "old", winner: "another"), .ignore)
+    XCTAssertEqual(claim.resolve(ring: ring, winner: claim.callID), .owned)
+    XCTAssertEqual(claim.resolve(ring: ring, winner: "another"), .ignore)
+    XCTAssertEqual(claim.finish(), .ended)
+    XCTAssertEqual(claim.finish(), .ignore)
+  }
+
+  func testHangupBeforeConfirmation() throws {
+    var claim = try XCTUnwrap(CallClaim(ringID: ring, id: UUID()))
+    claim.answer()
+    XCTAssertEqual(claim.finish(), .ignore)
+    XCTAssertEqual(claim.resolve(ring: ring, winner: claim.callID), .ended)
+    XCTAssertEqual(claim.resolve(ring: ring, winner: claim.callID), .ignore)
+  }
+
+  func testAnsweredElsewhereDoesNotDeclineOrEnd() throws {
+    for pickup in [false, true] {
+      var claim = try XCTUnwrap(CallClaim(ringID: ring, id: UUID()))
+      if pickup { claim.answer() }
+      XCTAssertEqual(claim.resolve(ring: ring, winner: "another"), .elsewhere)
+      XCTAssertEqual(claim.finish(), .ignore)
+    }
+    var local = try XCTUnwrap(CallClaim(ringID: ring, id: UUID()))
+    XCTAssertEqual(local.finish(), .declined)
+    XCTAssertEqual(local.finish(), .ignore)
+  }
+
   @MainActor
   func testSharedDoorbellAutomationIsBundled() throws {
     let automation = try HomeAssistant.sharedAutomationTemplate()

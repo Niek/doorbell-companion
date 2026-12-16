@@ -29,6 +29,7 @@
                 "message": "Someone is at the door",
                 "data": {
                   "type": "doorbell_ring",
+                  "ring_id": "{{ trigger.event.data.ring_id }}",
                   "camera_entity_id": "{{ trigger.event.data.doorbell.camera_entity_id }}",
                   "doorbell_name": "{{ trigger.event.data.doorbell.doorbell_name }}"
                 }
@@ -39,6 +40,12 @@
       ],
       "default": [
         {
+          "variables": {
+            "ring_id": "r{{ now().strftime('%Y%m%d%H%M%S%f') }}{{ range(100000, 200000) | random }}",
+            "deadline": "{{ as_timestamp(now()) + 65 }}"
+          }
+        },
+        {
           "repeat": {
             "for_each": "{{ integration_entities('mobile_app') | select('match', '^sensor[.]') | map('state_attr', 'doorbell_companion_subscription') | select('mapping') | list }}",
             "sequence": [
@@ -48,6 +55,7 @@
                   {
                     "event": "doorbell_companion_send_call",
                     "event_data": {
+                      "ring_id": "{{ ring_id }}",
                       "service": "{{ repeat.item.service }}",
                       "doorbell": "{{ repeat.item.doorbells[trigger.id] }}"
                     }
@@ -55,6 +63,56 @@
                 ]
               }
             ]
+          }
+        },
+        {
+          "alias": "Accept one answer for this press, even if several phones pick up together",
+          "wait_for_trigger": [
+            {
+              "trigger": "event",
+              "event_type": "doorbell_companion_answer",
+              "event_data": { "ring_id": "{{ ring_id }}" }
+            }
+          ],
+          "timeout": 65,
+          "continue_on_timeout": false
+        },
+        {
+          "variables": {
+            "owner": "{{ wait.trigger.event.data.call_id }}",
+            "camera": "{{ wait.trigger.event.data.camera_entity_id }}"
+          }
+        },
+        {
+          "event": "doorbell_companion_call",
+          "event_data": {
+            "action": "answered",
+            "camera_entity_id": "{{ camera }}",
+            "ring_id": "{{ ring_id }}",
+            "call_id": "{{ owner }}"
+          }
+        },
+        {
+          "alias": "Tell late or reconnecting phones who answered without repeating the public event",
+          "repeat": {
+            "sequence": [
+              {
+                "event": "doorbell_companion_owner",
+                "event_data": { "ring_id": "{{ ring_id }}", "call_id": "{{ owner }}" }
+              },
+              {
+                "wait_for_trigger": [
+                  {
+                    "trigger": "event",
+                    "event_type": ["doorbell_companion_check", "doorbell_companion_answer"],
+                    "event_data": { "ring_id": "{{ ring_id }}" }
+                  }
+                ],
+                "timeout": "{{ [deadline - as_timestamp(now()), 0] | max }}",
+                "continue_on_timeout": false
+              }
+            ],
+            "until": "{{ as_timestamp(now()) >= deadline }}"
           }
         }
       ]

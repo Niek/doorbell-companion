@@ -30,6 +30,7 @@ Doorbell Companion rings your phone like a real call instead—a full-screen cal
 - **Call actions.** In **Settings → Doorbells**, tap a doorbell name or **Actions for all doorbells** to choose Home Assistant shortcuts. The call screen shows up to two shortcuts above the call controls. If they don’t all fit, tap **More** for the rest. Locks and covers open (`lock.open` or `lock.unlock`, `cover.open_cover`), lights and switches toggle, buttons are pressed and scripts run. Each button shows its progress and result. On Android, every action asks you to unlock the phone first by default; to run a specific action from the lock screen, turn on **Allow on lock screen** for it in the action picker.
 - **Zero-config onboarding.** Finds Home Assistant on your Wi-Fi, signs in via Home Assistant's own login page, and creates one shared ring automation for every phone in your household.
 - **Per-phone doorbell toggles.** Choose which doorbells ring each phone independently in **Settings**.
+- **Shared calls.** Answer on one phone to silence the others. Declining only silences that phone.
 - **Private by design.** Video, audio, snapshots, and Home Assistant credentials stay strictly between your phone and your Home Assistant. The stateless push relay only forwards ring notifications and stores no user data ([Privacy Policy](PRIVACY.md)).
 
 ## Setup
@@ -101,6 +102,12 @@ Doorbell Companion pairs a camera with a button on the same Home Assistant devic
 2. In Doorbell Companion, open **Settings** and tap refresh.
 
 **Button only fires events (no on/off sensor)?** Create a [Toggle helper](https://www.home-assistant.io/integrations/input_boolean/), add an automation that turns it on and back off when the button is pressed, and use that `input_boolean.*` entity in **State** above.
+
+## Home Assistant call events
+
+Trigger automations on `doorbell_companion_call` with `action` set to `answered`, `declined` or `ended`. Each event includes `camera_entity_id`, a shared `ring_id` per press and a `call_id` per phone call. Only physical rings send events.
+
+Open the updated app on each phone with a Home Assistant admin account. The app updates the shared automation automatically. If you self-host, update the [push relay](worker/README.md) too.
 
 ## Troubleshooting
 

@@ -110,7 +110,7 @@ object HomeAssistantAuth {
             !p.getString("ha_notify_service", null).isNullOrBlank() &&
             p.getString("ha_push_url", null) == PUSH_RELAY_URL &&
             p.getString("ha_registered_push_token", null) == fcmToken &&
-            p.contains(SYNCED_SUBSCRIPTION)
+            p.getString(SYNCED_SUBSCRIPTION, null) == subscriptionFingerprint(context)
     }
 
     fun getBaseUrl(context: Context): String? = prefs(context).getString("ha_url", null)
@@ -1066,6 +1066,22 @@ object HomeAssistantAuth {
         else -> "script" to "turn_on"
     }
 
+    fun callConnection(context: Context): Pair<String, String> {
+        check(!isPendingDisconnect(context))
+        val token = getAccessToken(context) ?: error("Not authenticated")
+        val urls = endpoints(context)
+        val endpoint = urls.singleOrNull() ?: firstReachableEndpoint(urls, token)
+            ?: error("Could not reach Home Assistant")
+        return endpoint to token
+    }
+
+    fun postCallEvent(context: Context, data: JSONObject) {
+        val (endpoint, token) = callConnection(context)
+        val request = haRequest(endpoint, token, "/api/events/doorbell_companion_call")
+            .post(data.toString().toRequestBody(jsonMedia)).build()
+        cleanupCall(request).use { check(it.isSuccessful) }
+    }
+
     fun runAction(context: Context, entityId: String) {
         val action = getAvailableActions(context).firstOrNull { it.entityId == entityId }
             ?: error("This action is no longer available in Home Assistant")
@@ -1170,7 +1186,7 @@ object HomeAssistantAuth {
                 routes[ringEntity] = "${db.cameraEntityId}|${db.name}"
             }
         }
-        return routes.entries.joinToString(";") { "${it.key}=${it.value}" }
+        return "shared-calls-v1:" + routes.entries.joinToString(";") { "${it.key}=${it.value}" }
     }
 
     fun setupPushAutomation(context: Context, refreshTriggers: Boolean = false): String = synchronized(pushLock) {
@@ -1315,7 +1331,13 @@ object HomeAssistantAuth {
                 else -> error("Could not read the shared Home Assistant automation (HTTP ${resp.code})")
             }
         }
-        if (!refreshTriggers && existing != null) return
+        // Preserve the household's triggers when upgrading the automation from cached settings.
+        if (!refreshTriggers && existing != null) {
+            if (jsonEquals(config.opt("actions"), existing.opt("actions"))) return
+            config.put("triggers", existing.getJSONArray("triggers"))
+            saveAutomation(baseUrl, token, path, config)
+            return
+        }
         val triggers = config.getJSONArray("triggers")
         val ringTriggers = sortedMapOf<String, JSONObject>()
         for (db in getSavedDoorbells(context)) {
@@ -1343,6 +1365,10 @@ object HomeAssistantAuth {
                 it == "id" || jsonEquals(config.opt(it), existing.opt(it))
             }
         ) return
+        saveAutomation(baseUrl, token, path, config)
+    }
+
+    private fun saveAutomation(baseUrl: String, token: String, path: String, config: JSONObject) {
         val request = haRequest(baseUrl, token, path).post(config.toString().toRequestBody(jsonMedia)).build()
         httpClient.newCall(request).execute().use { resp ->
             if (!resp.isSuccessful) error("Could not save HA automation (HTTP ${resp.code})")

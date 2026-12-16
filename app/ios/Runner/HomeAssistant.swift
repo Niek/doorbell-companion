@@ -712,7 +712,7 @@ final class HomeAssistant {
     let enabled = doorbells.filter { $0.enabled && !$0.triggers.isEmpty }
     let encoder = JSONEncoder()
     encoder.outputFormatting = .sortedKeys
-    let subscriptionState = try encoder.encode(enabled)
+    let subscriptionState = try Data("shared-calls-v1:".utf8) + encoder.encode(enabled)
     if !force, deviceRegistration != nil, registeredPushToken == pushToken, instanceID != nil,
        defaults.data(forKey: syncKey) == subscriptionState {
       return
@@ -796,7 +796,13 @@ final class HomeAssistant {
     let path = "api/config/automation/config/\(id)"
     let data = try await request(at: endpoint, path: path, token: token, allowMissing: true)
     let existing = (try? JSONSerialization.jsonObject(with: data)) as? JSON ?? [:]
-    if !refreshTriggers, existing["triggers"] != nil { return }
+    // Upgrade the actions without replacing the household's triggers with a cached device list.
+    if !refreshTriggers, let triggers = existing["triggers"] as? [JSON] {
+      guard !(existing["actions"] as? NSArray ?? []).isEqual(config["actions"]) else { return }
+      config["triggers"] = triggers
+      _ = try await request(at: endpoint, path: path, token: token, json: config)
+      return
+    }
     var ringTriggers: [String: JSON] = [:]
     for bell in doorbells {
       for entity in bell.triggers {
@@ -810,6 +816,14 @@ final class HomeAssistant {
       key == "id" || (value as? NSObject)?.isEqual(current[key]) == true
     }) { return }
     _ = try await request(at: endpoint, path: path, token: token, json: config)
+  }
+
+  func postCallEvent(_ data: JSON) async throws {
+    guard !pendingDisconnect else { return }
+    let token = try await accessToken()
+    let endpoint = try await reachableEndpoint(token: token)
+    _ = try await request(at: endpoint, path: "api/events/doorbell_companion_call",
+                          token: token, json: data)
   }
 
   func testPush(bell: Doorbell) async throws {

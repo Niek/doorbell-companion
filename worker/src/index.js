@@ -42,6 +42,7 @@ function validateDoorbellPush(body, expectedAppId) {
   return {
     cameraEntityId: data.camera_entity_id,
     doorbellName: String(data.doorbell_name || body.title || 'Doorbell').slice(0, 100),
+    ringId: typeof data.ring_id === 'string' && /^r[0-9]{26}$/.test(data.ring_id) ? data.ring_id : undefined,
     eventMs: EVENT_MS_RE.test(rawEventMs) ? rawEventMs : undefined,
   };
 }
@@ -171,6 +172,7 @@ async function sendIOS(body, pushToken, env, receivedAt) {
         camera_entity_id: validated.cameraEntityId,
         doorbell_name: validated.doorbellName,
         received_at: receivedAt,
+        ring_id: validated.ringId,
         ...(validated.eventMs && { event_ms: validated.eventMs }),
       }),
     });
@@ -201,6 +203,7 @@ async function sendAndroid(body, pushToken, env, receivedAt) {
     received_at: String(receivedAt),
     camera_entity_id: validated.cameraEntityId,
     doorbell_name: validated.doorbellName,
+    ring_id: validated.ringId,
     ...(validated.eventMs && { event_ms: validated.eventMs }),
   };
 

@@ -31,11 +31,14 @@ const apnsEnv = {
   }),
 };
 
+const ringId = 'r20261216113200987654123456';
+
 const validAndroidBody = {
   push_token: 'fcm-token-0123456789abcdef',
   registration_info: { app_id: 'nl.niek.doorbellcompanion' },
   data: {
     type: 'doorbell_ring',
+    ring_id: ringId,
     camera_entity_id: 'camera.front_door',
     doorbell_name: 'Front Door',
     event_ms: '1700000000000',
@@ -47,6 +50,7 @@ const validIosBody = {
   registration_info: { app_id: 'nl.niek.doorbellcompanion' },
   data: {
     type: 'doorbell_ring',
+    ring_id: ringId,
     camera_entity_id: 'camera.front_door',
     doorbell_name: 'Front Door',
   },
@@ -122,7 +126,7 @@ describe('Doorbell Companion push relay', () => {
       worker.fetch(postJson('/push', validAndroidBody), firebaseEnv),
       worker.fetch(postJson('/push', {
         ...validAndroidBody,
-        data: { ...validAndroidBody.data, event_ms: 'not-a-timestamp'.repeat(50) },
+        data: { ...validAndroidBody.data, ring_id: 'malformed', event_ms: 'not-a-timestamp'.repeat(50) },
       }), firebaseEnv),
     ]);
     assert.equal(r1.status, 200);
@@ -130,6 +134,7 @@ describe('Doorbell Companion push relay', () => {
     assert.equal(oauthCalls, 1);
     assert.equal(fcmCalls, 2);
     assert.equal(lastFcmPayload.message.data.event_ms, undefined);
+    assert.equal(lastFcmPayload.message.data.ring_id, undefined);
 
     // 401 from FCM should evict the cached token so the next push refreshes it.
     failFcmWith401 = true;
@@ -139,16 +144,19 @@ describe('Doorbell Companion push relay', () => {
     failFcmWith401 = false;
     const recovered = await worker.fetch(postJson('/push', validAndroidBody), firebaseEnv);
     assert.equal(recovered.status, 200);
+    assert.equal(lastFcmPayload.message.data.ring_id, ringId);
     assert.equal(oauthCalls, 2);
   });
 
   it('sends iOS VoIP pushes and evicts cached APNs JWT on 403', async () => {
+    const invites = [];
     let apnsCalls = 0;
     let failStatus = 0;
 
     globalThis.fetch = async (url, opts) => {
       assert.match(String(url), /^https:\/\/api\.push\.apple\.com\/3\/device\//);
       assert.equal(opts.headers['apns-topic'], 'nl.niek.doorbellcompanion.voip');
+      invites.push(JSON.parse(opts.body));
       apnsCalls += 1;
       if (failStatus) {
         return Response.json({ reason: 'ExpiredProviderToken' }, { status: failStatus });
@@ -164,12 +172,18 @@ describe('Doorbell Companion push relay', () => {
     assert.equal(second.status, 200);
     assert.match(second.headers.get('Server-Timing'), /desc="hit"/);
 
+    assert.equal(invites[0].ring_id, ringId);
+    assert.equal(invites[1].ring_id, ringId);
+    assert.notEqual(invites[0].call_id, invites[1].call_id);
+
     failStatus = 403;
     const rejected = await worker.fetch(postJson('/push/ios', validIosBody), apnsEnv);
     assert.equal(rejected.status, 502);
 
     failStatus = 0;
-    const refreshed = await worker.fetch(postJson('/push/ios', validIosBody), apnsEnv);
+    const testRing = { ...validIosBody, data: { ...validIosBody.data, ring_id: undefined } };
+    const refreshed = await worker.fetch(postJson('/push/ios', testRing), apnsEnv);
+    assert.equal(invites.at(-1).ring_id, undefined);
     assert.equal(refreshed.status, 200);
     assert.match(refreshed.headers.get('Server-Timing'), /desc="miss"/);
     assert.equal(apnsCalls, 4);
