@@ -590,7 +590,11 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
   private let statusDot = UIView()
   private let muteButton = CallControl(symbol: "mic.fill", title: "Mute", color: UIColor(white: 1, alpha: 0.22))
   private let retryButton = UIButton(type: .system)
-  /// Shows why an action failed, inline: an alert could be left on screen when CallKit ends the call.
+  private let actionRow = UIStackView()
+  private lazy var actions = call.actions
+  private lazy var moreButton = ActionShortcut(symbol: "ellipsis", title: "More")
+  private var shortcutWidth: CGFloat = 0
+  private var pendingActions = Set<String>()
   private let actionMessage = UILabel()
   private var actionMessageTask: Task<Void, Never>?
   private let topShade = GradientView(colors: [UIColor(white: 0, alpha: 0.7), .clear])
@@ -681,25 +685,9 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
     buttons.spacing = 56
     buttons.alignment = .top
 
-    // Extra actions scroll sideways above the call controls, so Mute and End stay in place.
-    let actionRow = UIStackView()
-    actionRow.spacing = 20
-    actionRow.alignment = .top
-    for action in call.actions {
-      let control = CallControl(symbol: Self.symbol(for: action, call: call), title: action.name,
-                                color: UIColor(white: 1, alpha: 0.22))
-      control.addAction(UIAction { [weak self, weak control] _ in
-        guard let self, let control else { return }
-        self.run(action, from: control)
-      }, for: .touchUpInside)
-      actionRow.addArrangedSubview(control)
-    }
-    let actionScroll = UIScrollView()
-    actionScroll.showsHorizontalScrollIndicator = false
-    actionScroll.isHidden = call.actions.isEmpty
-    actionRow.translatesAutoresizingMaskIntoConstraints = false
-    actionScroll.addSubview(actionRow)
-
+    actionRow.spacing = 8
+    moreButton.showsMenuAsPrimaryAction = true
+    moreButton.setContentCompressionResistancePriority(.required, for: .horizontal)
     actionMessage.font = .preferredFont(forTextStyle: .footnote)
     actionMessage.adjustsFontForContentSizeCategory = true
     actionMessage.textColor = .white
@@ -707,7 +695,7 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
     actionMessage.numberOfLines = 3
     actionMessage.isHidden = true
 
-    for child in [header, actionScroll, buttons, actionMessage] {
+    for child in [header, actionRow, buttons, actionMessage] {
       view.addSubview(child)
       child.translatesAutoresizingMaskIntoConstraints = false
     }
@@ -719,23 +707,19 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
       header.centerXAnchor.constraint(equalTo: guide.centerXAnchor),
       buttons.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -24),
       buttons.centerXAnchor.constraint(equalTo: guide.centerXAnchor),
-      actionRow.leadingAnchor.constraint(equalTo: actionScroll.contentLayoutGuide.leadingAnchor, constant: 20),
-      actionRow.trailingAnchor.constraint(equalTo: actionScroll.contentLayoutGuide.trailingAnchor, constant: -20),
-      actionRow.topAnchor.constraint(equalTo: actionScroll.contentLayoutGuide.topAnchor),
-      actionRow.bottomAnchor.constraint(equalTo: actionScroll.contentLayoutGuide.bottomAnchor),
-      actionRow.heightAnchor.constraint(equalTo: actionScroll.frameLayoutGuide.heightAnchor),
-      actionScroll.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-      actionScroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-      actionScroll.bottomAnchor.constraint(equalTo: buttons.topAnchor, constant: -24),
-      actionScroll.heightAnchor.constraint(equalToConstant: 110),
+      actionRow.leadingAnchor.constraint(greaterThanOrEqualTo: guide.leadingAnchor, constant: 20),
+      actionRow.trailingAnchor.constraint(lessThanOrEqualTo: guide.trailingAnchor, constant: -20),
+      actionRow.centerXAnchor.constraint(equalTo: guide.centerXAnchor),
+      actionRow.bottomAnchor.constraint(equalTo: buttons.topAnchor, constant: actions.isEmpty ? 0 : -20),
+      actionRow.heightAnchor.constraint(equalToConstant: actions.isEmpty ? 0 : 48),
       actionMessage.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 20),
       actionMessage.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -20),
-      actionMessage.bottomAnchor.constraint(equalTo: actionScroll.topAnchor, constant: -8),
+      actionMessage.bottomAnchor.constraint(equalTo: actionRow.topAnchor, constant: -8),
       topShade.topAnchor.constraint(equalTo: view.topAnchor),
       topShade.leadingAnchor.constraint(equalTo: view.leadingAnchor),
       topShade.trailingAnchor.constraint(equalTo: view.trailingAnchor),
       topShade.bottomAnchor.constraint(equalTo: header.bottomAnchor, constant: 40),
-      bottomShade.topAnchor.constraint(equalTo: actionScroll.topAnchor, constant: -56),
+      bottomShade.topAnchor.constraint(equalTo: actionRow.topAnchor, constant: -56),
       bottomShade.leadingAnchor.constraint(equalTo: view.leadingAnchor),
       bottomShade.trailingAnchor.constraint(equalTo: view.trailingAnchor),
       bottomShade.bottomAnchor.constraint(equalTo: view.bottomAnchor),
@@ -781,24 +765,59 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
     }
   }
 
-  /// Runs an action with pending, success and failure feedback on its button.
-  private func run(_ action: HAAction, from control: CallControl) {
-    guard control.isEnabled else { return }
-    control.isEnabled = false
-    let title = action.name
-    let symbol = Self.symbol(for: action, call: call)
-    control.update(symbol: "ellipsis", title: "Sending…")
-    Task { @MainActor [weak self, weak control] in
+  private func layoutShortcuts() {
+    let width = view.safeAreaLayoutGuide.layoutFrame.width - 40
+    guard let first = actions.first, width > 0, width != shortcutWidth else { return }
+    shortcutWidth = width
+    actionRow.arrangedSubviews.forEach { $0.removeFromSuperview() }
+
+    func shortcut(_ action: HAAction) -> UIButton {
+      let button = ActionShortcut(symbol: Self.symbol(for: action, call: call), title: action.name)
+      button.addAction(UIAction { [weak self] _ in self?.run(action) }, for: .touchUpInside)
+      return button
+    }
+    let primary = shortcut(first)
+    actionRow.addArrangedSubview(primary)
+    if actions.count == 2 {
+      let second = shortcut(actions[1])
+      let needed = primary.intrinsicContentSize.width + actionRow.spacing + second.intrinsicContentSize.width
+      actionRow.addArrangedSubview(needed <= width ? second : moreButton)
+    } else if actions.count > 2 {
+      actionRow.addArrangedSubview(moreButton)
+    }
+    updateShortcuts()
+  }
+
+  private func updateShortcuts() {
+    for (action, view) in zip(actions, actionRow.arrangedSubviews) {
+      guard let button = view as? UIButton, button !== moreButton else { continue }
+      let pending = pendingActions.contains(action.entityId)
+      button.isEnabled = !pending
+      button.configuration?.showsActivityIndicator = pending
+    }
+    guard moreButton.superview != nil else { return }
+    moreButton.menu = UIMenu(children: actions.dropFirst().map { action in
+      let pending = pendingActions.contains(action.entityId)
+      return UIAction(title: pending ? "\(action.name) · Sending…" : action.name,
+                      image: UIImage(systemName: Self.symbol(for: action, call: call)),
+                      attributes: pending ? .disabled : []) { [weak self] _ in self?.run(action) }
+    })
+  }
+
+  private func run(_ action: HAAction) {
+    guard pendingActions.insert(action.entityId).inserted else { return }
+    updateShortcuts()
+    showActionMessage("\(action.name) · Sending…")
+    Task { @MainActor [weak self] in
       guard let self else { return }
-      var failure: String?
-      do { try await call.run(action) } catch { failure = error.localizedDescription }
-      guard let control else { return }
-      control.update(symbol: failure == nil ? "checkmark" : "xmark",
-                     title: failure == nil ? "Done" : "Failed")
-      if let failure { showActionMessage("\(title): \(failure)") }
-      try? await Task.sleep(nanoseconds: 2_000_000_000)
-      control.update(symbol: symbol, title: title)
-      control.isEnabled = true
+      do {
+        try await call.run(action)
+        showActionMessage("\(action.name) · Done ✓")
+      } catch {
+        showActionMessage("\(action.name): \(error.localizedDescription)")
+      }
+      pendingActions.remove(action.entityId)
+      updateShortcuts()
     }
   }
 
@@ -861,6 +880,7 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
 
   override func viewDidLayoutSubviews() {
     super.viewDidLayoutSubviews()
+    layoutShortcuts()
     positionVideo()
   }
 
@@ -960,6 +980,37 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
         self.snapshot.alpha = 1
       }
     }
+  }
+}
+
+private final class ActionShortcut: UIButton {
+  init(symbol: String, title: String) {
+    super.init(frame: .zero)
+    var style = UIButton.Configuration.filled()
+    style.cornerStyle = .capsule
+    style.baseBackgroundColor = UIColor(white: 0.11, alpha: 0.85)
+    style.baseForegroundColor = .white
+    style.background.strokeColor = UIColor(white: 1, alpha: 0.28)
+    style.background.strokeWidth = 1
+    style.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16)
+    style.image = UIImage(systemName: symbol)
+    style.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 16, weight: .medium)
+    style.imagePadding = 8
+    style.title = title
+    style.titleLineBreakMode = .byTruncatingTail
+    style.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+      var result = attributes
+      result.font = .preferredFont(forTextStyle: .subheadline)
+      return result
+    }
+    configuration = style
+    accessibilityLabel = title
+  }
+
+  required init?(coder: NSCoder) { nil }
+
+  override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+    !(gestureRecognizer is UITapGestureRecognizer && gestureRecognizer.view !== self)
   }
 }
 

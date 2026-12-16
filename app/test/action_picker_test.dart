@@ -14,6 +14,7 @@ void main() {
     WidgetTester tester, {
     List<ActionItem> actions = const [_gate, _porch],
     List<String> selected = const [],
+    List<String> shared = const [],
     bool showLockScreen = false,
     Map<String, String> savedIcons = const {},
     Set<String> savedLockScreen = const {},
@@ -37,6 +38,7 @@ void main() {
                       title: 'Front',
                       actions: actions,
                       selected: selected,
+                      shared: shared,
                       showLockScreen: showLockScreen,
                       savedIcons: savedIcons,
                       savedLockScreen: savedLockScreen,
@@ -54,6 +56,39 @@ void main() {
     await tester.tap(find.text('open'));
     await tester.pumpAndSettle();
   }
+
+  testWidgets('shared actions are visible but never copied into local choices', (tester) async {
+    await open(tester, shared: ['lock.gate', 'script.gone'], showLockScreen: true);
+    expect(find.text('On all doorbells'), findsOneWidget);
+    expect(find.text('script.gone'), findsOneWidget);
+    expect(tester.widget<ListTile>(find.widgetWithText(ListTile, 'Gate')).enabled, isFalse);
+    expect(find.byType(Checkbox), findsOneWidget);
+    await tester.tap(find.text('Porch light'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(result!.ids, ['light.porch']);
+    expect(result!.options, isEmpty);
+  });
+
+  testWidgets('a local choice that was later shared can still be removed', (tester) async {
+    await open(
+      tester,
+      actions: [const ActionItem(entityId: 'lock.gate', name: 'Gate', lockScreen: true)],
+      selected: ['lock.gate'],
+      shared: ['lock.gate'],
+      showLockScreen: true,
+    );
+    expect(find.textContaining('also on all doorbells'), findsOneWidget);
+    await tester.tap(find.text('Allow on lock screen'));
+    await tester.pump();
+    await tester.tap(find.text('Gate'));
+    await tester.pump();
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(result!.ids, isEmpty);
+    expect(result!.options, {'lock.gate': const ActionOptions()});
+  });
 
   testWidgets('a saved action missing from Home Assistant stays visible and removable', (tester) async {
     await open(tester, selected: ['lock.gate', 'script.gone']);

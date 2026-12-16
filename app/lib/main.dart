@@ -1202,6 +1202,7 @@ class ActionPickerPage extends StatefulWidget {
     required this.title,
     required this.actions,
     required this.selected,
+    this.shared = const [],
     this.showLockScreen = false,
     this.savedIcons = const {},
     this.savedLockScreen = const {},
@@ -1210,6 +1211,7 @@ class ActionPickerPage extends StatefulWidget {
   final String title;
   final List<ActionItem> actions;
   final List<String> selected;
+  final List<String> shared;
 
   /// Saved options, used for selected entities that Home Assistant no longer reports.
   final Map<String, String> savedIcons;
@@ -1224,10 +1226,12 @@ class ActionPickerPage extends StatefulWidget {
 
 class _ActionPickerPageState extends State<ActionPickerPage> {
   late final Set<String> _selected = {...widget.selected};
+  // An existing local selection stays editable even if it was later shared.
+  late final Set<String> _inheritedIds = {...widget.shared}..removeAll(widget.selected);
   late final List<ActionItem> _all = [
     ...widget.actions,
     // A saved choice Home Assistant no longer reports stays visible with its options, so it can be removed on purpose.
-    for (final id in widget.selected)
+    for (final id in {...widget.selected, ...widget.shared})
       if (!widget.actions.any((a) => a.entityId == id))
         ActionItem(
           entityId: id,
@@ -1308,6 +1312,8 @@ class _ActionPickerPageState extends State<ActionPickerPage> {
             (needle.isEmpty || a.name.toLowerCase().contains(needle) || a.entityId.toLowerCase().contains(needle)))
           a,
     ];
+    final inherited = visible.where((a) => _inheritedIds.contains(a.entityId));
+    final additional = visible.where((a) => !_inheritedIds.contains(a.entityId));
     final theme = Theme.of(context);
     return Scaffold(
       appBar: AppBar(
@@ -1364,7 +1370,26 @@ class _ActionPickerPageState extends State<ActionPickerPage> {
                   ? const Center(child: Text('No matching entities'))
                   : ListView(
                       children: [
-                        for (final action in visible) ...[
+                        if (inherited.isNotEmpty) ...[
+                          const Padding(
+                            padding: EdgeInsets.fromLTRB(16, 16, 16, 0),
+                            child: _SectionHeader('On all doorbells'),
+                          ),
+                          for (final action in inherited)
+                            ListTile(
+                              enabled: false,
+                              leading: Icon(action.iconData),
+                              title: Text(action.name),
+                              subtitle: action.missing ? const Text('Not found in Home Assistant') : null,
+                              trailing: const Icon(Icons.check),
+                            ),
+                          if (additional.isNotEmpty)
+                            const Padding(
+                              padding: EdgeInsets.fromLTRB(16, 16, 16, 0),
+                              child: _SectionHeader('Additional call actions'),
+                            ),
+                        ],
+                        for (final action in additional) ...[
                           ListTile(
                             onTap: () => setState(() {
                               if (!_selected.remove(action.entityId)) _selected.add(action.entityId);
@@ -1387,7 +1412,11 @@ class _ActionPickerPageState extends State<ActionPickerPage> {
                             ),
                             title: Text(action.name),
                             subtitle: Text(
-                              action.missing ? '${action.entityId} · not found in Home Assistant' : action.entityId,
+                              [
+                                action.entityId,
+                                if (action.missing) 'not found in Home Assistant',
+                                if (widget.shared.contains(action.entityId)) 'also on all doorbells',
+                              ].join(' · '),
                               style: action.missing ? TextStyle(color: theme.colorScheme.error) : null,
                             ),
                             trailing: Checkbox(
@@ -1432,12 +1461,14 @@ class SettingsScreen extends StatelessWidget {
 
   final DoorbellCompanionController controller;
 
-  static String _actionSummary(AppStatus st, List<String> ids) {
+  static Widget? _actionSummary(AppStatus st, List<String> ids, {bool shared = false}) {
     final names = [
       for (final id in ids)
-        st.actions.where((a) => a.entityId == id).map((a) => a.name).firstOrNull ?? id,
+        if (shared || !st.globalActionEntityIds.contains(id))
+          st.actions.where((a) => a.entityId == id).map((a) => a.name).firstOrNull ?? id,
     ];
-    return names.isEmpty ? 'No actions' : names.join(', ');
+    if (names.isEmpty) return shared ? const Text('Add action') : null;
+    return Text(names.join(', '), maxLines: 1, overflow: TextOverflow.ellipsis);
   }
 
   Future<void> _pickActions(BuildContext context, DoorbellItem? db, String title) async {
@@ -1450,6 +1481,7 @@ class SettingsScreen extends StatelessWidget {
           title: title,
           actions: st.actions,
           selected: before,
+          shared: db == null ? const [] : st.globalActionEntityIds,
           showLockScreen: Theme.of(context).platform == TargetPlatform.android,
           savedIcons: st.actionIcons,
           savedLockScreen: st.lockScreenEntityIds,
@@ -1586,68 +1618,60 @@ class SettingsScreen extends StatelessWidget {
                     subtitle: Text('Tap refresh to scan Home Assistant again'),
                   ),
                 )
-              else
-                _DividedCard(
-                  children: [
-                    for (final db in st.doorbells)
-                      SwitchListTile(
-                        value: db.enabled,
-                        onChanged: controller.disconnecting
-                            ? null
-                            : (val) async {
-                                final err = await controller.setDoorbellEnabled(db.cameraEntityId, val);
-                                if (err != null && context.mounted) _showMessage(context, err);
-                              },
-                        secondary: const Icon(Icons.doorbell_outlined),
-                        title: Text(db.name),
-                        subtitle: Text(
-                          db.cameraEntityId.replaceFirst('camera.', ''),
-                          style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
-                        ),
-                      ),
-                  ],
+              else ...[
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(4, 0, 4, 12),
+                  child: Text(
+                    'Choose which doorbells ring this phone.',
+                    style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                  ),
                 ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(4, 8, 4, 0),
-                child: Text(
-                  'Doorbells that are on ring this phone through a Home Assistant automation.',
-                  style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
-                ),
-              ),
-              if (st.doorbells.isNotEmpty) ...[
-                const SizedBox(height: 28),
-                const _SectionHeader('Call actions'),
                 _DividedCard(
                   children: [
                     ListTile(
-                      leading: const Icon(Icons.touch_app_outlined),
-                      title: const Text('All doorbells'),
-                      subtitle: Text(
-                        _actionSummary(st, st.globalActionEntityIds),
-                        style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
-                      ),
+                      leading: Icon(Icons.layers_outlined, color: scheme.primary),
+                      title: const Text('Actions for all doorbells'),
+                      subtitle: _actionSummary(st, st.globalActionEntityIds, shared: true),
                       trailing: const Icon(Icons.chevron_right),
                       onTap: controller.disconnecting ? null : () => _pickActions(context, null, 'All doorbells'),
                     ),
                     for (final db in st.doorbells)
-                      ListTile(
-                        leading: const Icon(Icons.doorbell_outlined),
-                        title: Text(db.name),
-                        subtitle: Text(
-                          _actionSummary(st, db.actionEntityIds),
-                          style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
-                        ),
-                        trailing: const Icon(Icons.chevron_right),
-                        onTap: controller.disconnecting ? null : () => _pickActions(context, db, db.name),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: ListTile(
+                              contentPadding: const EdgeInsetsDirectional.only(start: 16, end: 4),
+                              leading: const Icon(Icons.notifications_none),
+                              title: Text(db.name),
+                              subtitle: _actionSummary(st, db.actionEntityIds),
+                              trailing: const Icon(Icons.chevron_right),
+                              onTap: controller.disconnecting ? null : () => _pickActions(context, db, db.name),
+                            ),
+                          ),
+                          const SizedBox(height: 28, child: VerticalDivider(width: 12)),
+                          Padding(
+                            padding: const EdgeInsetsDirectional.only(end: 8),
+                            child: Semantics(
+                              label: 'Ring this phone for ${db.name}',
+                              child: Switch(
+                                value: db.enabled,
+                                onChanged: controller.disconnecting
+                                    ? null
+                                    : (val) async {
+                                        final err = await controller.setDoorbellEnabled(db.cameraEntityId, val);
+                                        if (err != null && context.mounted) _showMessage(context, err);
+                                      },
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                   ],
                 ),
                 Padding(
                   padding: const EdgeInsets.fromLTRB(4, 8, 4, 0),
                   child: Text(
-                    theme.platform == TargetPlatform.android
-                        ? 'Choose locks, covers, lights, switches, buttons and scripts to show as buttons on the call screen. By default, every action asks you to unlock the phone first. To skip this for a specific action, turn on Allow on lock screen for it.'
-                        : 'Choose locks, covers, lights, switches, buttons and scripts to show as buttons on the call screen.',
+                    'Tap a doorbell to edit its call actions.',
                     style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
                   ),
                 ),
