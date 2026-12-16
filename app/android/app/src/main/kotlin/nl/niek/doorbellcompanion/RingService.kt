@@ -86,6 +86,8 @@ object RingNotification {
     const val ID = 1
     const val RING_TIMEOUT_MS = 30_000L
     const val EXTRA_RING_ID = "ring_id"
+    const val EXTRA_JOIN_RING = "join_ring"
+    const val EXTRA_JOIN_NOTIFICATION = "join_notification"
     internal const val THUMBNAIL_SIZE_PX = 160
     private const val BIG_PICTURE_MAX_PX = 400
     @Volatile private var channelsCreated = false
@@ -147,8 +149,8 @@ object RingNotification {
         synchronized(this) {
             clearActiveRingLocked()
             if (sharedId != null && cameraEntityId != null) {
-                val call = SharedCall(appContext, sharedId, cameraEntityId) {
-                    answeredElsewhere(appContext, ringId, doorbellName)
+                val call = SharedCall(appContext, sharedId, cameraEntityId) { active ->
+                    answeredElsewhere(appContext, ringId, doorbellName, active)
                 }
                 sharedCall = call
                 main.post { call.start() }
@@ -296,12 +298,14 @@ object RingNotification {
         call?.finish(completion) ?: completion()
     }
 
-    private fun answeredElsewhere(context: Context, ringId: Long, name: String) {
-        synchronized(this) {
+    private fun answeredElsewhere(context: Context, ringId: Long, name: String, active: Boolean) {
+        val join = synchronized(this) {
             if (activeRingId != ringId) return
+            val call = sharedCall
             dismissRing(context)
+            call.takeIf { active }
         }
-        showCallResult(context, name, null, elsewhere = true)
+        showCallResult(context, name, null, elsewhere = true, join = join)
     }
 
     private fun dismissRing(context: Context) {
@@ -334,13 +338,27 @@ object RingNotification {
         showCallResult(context, doorbellName, snapshot)
     }
 
-    fun showCallResult(context: Context, doorbellName: String, snapshot: Bitmap?, elsewhere: Boolean = false) {
+    internal fun showCallResult(
+        context: Context, doorbellName: String, snapshot: Bitmap?,
+        elsewhere: Boolean = false, join: SharedCall? = null,
+    ) {
         createChannel(context)
         val openApp = Intent(context, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         val contentIntent = PendingIntent.getActivity(context, 3, openApp, flags)
         val now = System.currentTimeMillis()
+        val notificationId = missedNotificationId.incrementAndGet()
+        val joinIntent = join?.let { call ->
+            val intent = Intent(context, CallActivity::class.java)
+                .setAction("join.${call.ringId}")
+                .putExtra(EXTRA_JOIN_RING, call.ringId)
+                .putExtra(EXTRA_JOIN_NOTIFICATION, notificationId)
+                .putExtra("camera_entity_id", call.camera)
+                .putExtra("doorbell_name", doorbellName)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            PendingIntent.getActivity(context, notificationId, intent, flags or PendingIntent.FLAG_ONE_SHOT)
+        }
 
         fun baseBuilder() = Notification.Builder(context, MISSED_CHANNEL)
             .setSmallIcon(R.drawable.ic_stat_doorbell)
@@ -352,9 +370,14 @@ object RingNotification {
             .setShowWhen(true)
             .setAutoCancel(true)
             .setContentIntent(contentIntent)
+            .apply {
+                if (joinIntent != null) {
+                    val icon = Icon.createWithResource(context, R.drawable.ic_call)
+                    addAction(Notification.Action.Builder(icon, "Join call", joinIntent).build())
+                }
+            }
 
         val nm = context.getSystemService(NotificationManager::class.java)
-        val notificationId = missedNotificationId.incrementAndGet()
         if (snapshot != null) {
             val publicVersion = baseBuilder()
                 .setVisibility(Notification.VISIBILITY_PUBLIC)

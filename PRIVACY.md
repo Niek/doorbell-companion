@@ -14,7 +14,7 @@ Your phone retrieves camera images and exchanges call audio and video with your 
 
 Home Assistant sends a push token and ring details, including the doorbell name, camera entity ID, ring ID and timing information, to the relay hosted on Cloudflare. The relay forwards the notification to Firebase Cloud Messaging on Android or Apple Push Notification service on iOS to ring the correct phone. Firebase also uses an installation ID and app and device software information to operate push delivery. See [Firebase's privacy information](https://firebase.google.com/support/privacy/) and [Apple's privacy policy](https://www.apple.com/legal/privacy/).
 
-For shared calls, your phone sends pickup, decline and hang-up events directly to your Home Assistant with the camera entity ID, ring ID and a per-call identifier. Home Assistant uses these to stop ringing other phones and can run your automations. These events stay off the push relay.
+For shared calls, your phone sends pickup, decline, join and hang-up events directly to your Home Assistant with the camera entity ID, ring ID and a per-call identifier. Home Assistant uses these to stop ringing other phones and can run your automations. These events stay off the push relay.
 
 The relay does not maintain a database of users or ring history. The relay and delivery providers may process network and diagnostic information to operate the service and troubleshoot delivery. The Android relay asks Firebase to hold undelivered messages for up to 30 seconds. For iOS, the relay asks Apple to deliver immediately without queuing. Provider registration identifiers can persist while the service recognizes an installation.
 

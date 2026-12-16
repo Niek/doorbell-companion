@@ -80,6 +80,8 @@
         {
           "variables": {
             "owner": "{{ wait.trigger.event.data.call_id }}",
+            "participants": "{{ [owner] }}",
+            "left": [],
             "camera": "{{ wait.trigger.event.data.camera_entity_id }}"
           }
         },
@@ -93,26 +95,77 @@
           }
         },
         {
-          "alias": "Tell late or reconnecting phones who answered without repeating the public event",
+          "alias": "Track participants until the last hang-up and reject late joins",
           "repeat": {
             "sequence": [
               {
                 "event": "doorbell_companion_owner",
-                "event_data": { "ring_id": "{{ ring_id }}", "call_id": "{{ owner }}" }
+                "event_data": {
+                  "ring_id": "{{ ring_id }}",
+                  "call_id": "{{ owner }}",
+                  "participants": "{{ participants }}",
+                  "left": "{{ left }}"
+                }
               },
               {
                 "wait_for_trigger": [
                   {
                     "trigger": "event",
-                    "event_type": ["doorbell_companion_check", "doorbell_companion_answer"],
+                    "event_type": [
+                      "doorbell_companion_check", "doorbell_companion_answer",
+                      "doorbell_companion_join", "doorbell_companion_leave"
+                    ],
                     "event_data": { "ring_id": "{{ ring_id }}" }
                   }
                 ],
-                "timeout": "{{ [deadline - as_timestamp(now()), 0] | max }}",
+                "timeout": "{{ 43200 if participants else [deadline - as_timestamp(now()), 0] | max }}",
                 "continue_on_timeout": false
+              },
+              {
+                "variables": {
+                  "actor": "{{ wait.trigger.event.data.call_id }}",
+                  "request": "{{ wait.trigger.event.event_type }}"
+                }
+              },
+              {
+                "choose": [
+                  {
+                    "conditions": "{{ request == 'doorbell_companion_join' and participants and actor not in participants and actor not in left }}",
+                    "sequence": [
+                      { "variables": { "participants": "{{ participants + [actor] }}" } }
+                    ]
+                  },
+                  {
+                    "conditions": "{{ request == 'doorbell_companion_leave' and actor not in left }}",
+                    "sequence": [
+                      {
+                        "variables": {
+                          "was_present": "{{ actor in participants }}",
+                          "participants": "{{ participants | reject('eq', actor) | list }}",
+                          "left": "{{ left + [actor] }}"
+                        }
+                      },
+                      {
+                        "if": "{{ was_present and not participants }}",
+                        "then": [
+                          { "variables": { "deadline": "{{ [deadline, as_timestamp(now()) + 15] | max }}" } },
+                          {
+                            "event": "doorbell_companion_call",
+                            "event_data": {
+                              "action": "ended",
+                              "camera_entity_id": "{{ camera }}",
+                              "ring_id": "{{ ring_id }}",
+                              "call_id": "{{ owner }}"
+                            }
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
               }
             ],
-            "until": "{{ as_timestamp(now()) >= deadline }}"
+            "until": "{{ not participants and as_timestamp(now()) >= deadline }}"
           }
         }
       ]

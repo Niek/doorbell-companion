@@ -11,38 +11,63 @@ import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.util.UUID
 
-/** A local pickup is provisional until HA identifies the single owner of the press. */
-internal class CallClaim(val ringId: String, val callId: String) {
-    var answered = false
+/** HA acknowledges membership changes. A phone can only leave its own call ID. */
+internal class CallClaim(val ringId: String, val callId: String, joining: Boolean = false) {
+    enum class Phase { RINGING, ANSWERING, JOINING, ACTIVE, LEAVING, CLOSED }
+    enum class Result { IGNORE, ELSEWHERE, EXPIRED, CONNECTED, JOINED, LEAVE, LEFT, DECLINED }
+    var phase = if (joining) Phase.JOINING else Phase.RINGING
         private set
-    var owner = false
-        private set
-    var finished = false
-        private set
+    private var hungUp = false
 
-    enum class Result { IGNORE, ELSEWHERE, OWNED, ENDED, DECLINED }
+    val request: String? get() = when (phase) {
+        Phase.RINGING -> "check"
+        Phase.ANSWERING -> "answer"
+        Phase.JOINING -> "join"
+        Phase.LEAVING -> "leave"
+        else -> null
+    }
 
-    fun answer() { if (!finished) answered = true }
+    fun answer() { if (phase == Phase.RINGING) phase = Phase.ANSWERING }
 
-    fun resolve(ring: String, winner: String): Result {
-        if (ring != ringId || winner.isBlank() || owner || (finished && !answered)) return Result.IGNORE
-        if (winner != callId) {
-            finished = true
-            answered = false
+    fun resolve(ring: String, owner: String, participants: List<String>, left: List<String>): Result {
+        if (ring != ringId || owner.isBlank()) return Result.IGNORE
+        if (phase == Phase.LEAVING) {
+            if (callId !in left) return Result.IGNORE
+            phase = Phase.CLOSED
+            return Result.LEFT
+        }
+        if (phase == Phase.CLOSED || phase == Phase.ACTIVE) return Result.IGNORE
+        if (participants.isEmpty() || callId in left) {
+            phase = Phase.CLOSED
+            return Result.EXPIRED
+        }
+        if (phase == Phase.JOINING) {
+            if (callId !in participants) return Result.IGNORE
+            phase = Phase.ACTIVE
+            return Result.JOINED
+        }
+        if (owner != callId) {
+            phase = Phase.CLOSED
             return Result.ELSEWHERE
         }
-        if (!answered) return Result.IGNORE
-        owner = true
-        return if (finished) Result.ENDED else Result.OWNED
+        if (phase != Phase.ANSWERING || callId !in participants) return Result.IGNORE
+        phase = if (hungUp) Phase.LEAVING else Phase.ACTIVE
+        return if (hungUp) Result.LEAVE else Result.CONNECTED
     }
 
     fun finish(): Result {
-        if (finished) return Result.IGNORE
-        finished = true
-        return when {
-            owner -> Result.ENDED
-            answered -> Result.IGNORE // Hang-up overtook the response. Resolve it when HA replies.
-            else -> Result.DECLINED
+        if (hungUp) return Result.IGNORE
+        hungUp = true
+        return when (phase) {
+            Phase.RINGING -> {
+                phase = Phase.CLOSED
+                Result.DECLINED
+            }
+            Phase.ACTIVE, Phase.JOINING -> {
+                phase = Phase.LEAVING
+                Result.LEAVE
+            }
+            else -> Result.IGNORE // A quick hang-up waits for pickup confirmation.
         }
     }
 }
@@ -50,23 +75,31 @@ internal class CallClaim(val ringId: String, val callId: String) {
 /** Separate from the media socket: a snapshot-only doorbell must also stop ringing. Main thread only. */
 internal class SharedCall(
     private val context: Context,
-    ringId: String,
-    private val camera: String,
-    var elsewhere: () -> Unit,
+    val ringId: String,
+    val camera: String,
+    joining: Boolean = false,
+    var elsewhere: (Boolean) -> Unit = {},
 ) {
-    private val claim = CallClaim(ringId, UUID.randomUUID().toString())
+    private val claim = CallClaim(ringId, UUID.randomUUID().toString(), joining)
+    var joinResult: ((Boolean) -> Unit)? = null
     private val main = Handler(Looper.getMainLooper())
     private var socket: WebSocket? = null
     private var subscribed = false
     private var closed = false
     private var sequence = 1
-    private val deadline = Runnable { close() }
+    private val deadline = Runnable {
+        if (claim.phase == CallClaim.Phase.JOINING) {
+            val callback = joinResult
+            finish() // Clean up if HA accepted the join but its reply was lost.
+            callback?.invoke(false)
+        } else close()
+    }
     private val reconnect = Runnable { connect() }
     private val retry = Runnable { sendRequest(retryCheck = false) }
 
     fun start() {
         if (closed) return
-        main.postDelayed(deadline, 45_000)
+        main.postDelayed(deadline, if (claim.phase == CallClaim.Phase.JOINING) 8_000 else 45_000)
         connect()
     }
 
@@ -77,16 +110,31 @@ internal class SharedCall(
 
     fun finish(completion: () -> Unit = {}) {
         elsewhere = {}
+        joinResult = null
         when (claim.finish()) {
-            CallClaim.Result.DECLINED -> publish("declined", completion)
-            CallClaim.Result.ENDED -> publish("ended", completion)
+            CallClaim.Result.DECLINED -> publishDecline(completion)
+            CallClaim.Result.LEAVE -> {
+                leave()
+                completion()
+            }
             else -> completion()
         }
     }
 
+    private fun leave() {
+        main.removeCallbacks(deadline)
+        main.postDelayed(deadline, 12_000)
+        if (closed) {
+            closed = false
+            connect()
+        } else if (subscribed) sendRequest()
+    }
+
     fun close() {
         closed = true
+        subscribed = false
         elsewhere = {}
+        joinResult = null
         main.removeCallbacksAndMessages(null)
         socket?.cancel()
         socket = null
@@ -95,13 +143,13 @@ internal class SharedCall(
     private fun data() = JSONObject().put("ring_id", claim.ringId).put("call_id", claim.callId)
         .put("camera_entity_id", camera)
 
-    private fun publish(action: String, completion: () -> Unit = {}) {
+    private fun publishDecline(completion: () -> Unit) {
         close()
         HomeAssistantAuth.ioExecutor.execute {
             try {
-                HomeAssistantAuth.postCallEvent(context, data().put("action", action))
+                HomeAssistantAuth.postCallEvent(context, data().put("action", "declined"))
             } catch (_: Exception) {
-                Log.w("DoorbellCompanion", "Could not report call $action")
+                Log.w("DoorbellCompanion", "Could not report call decline")
             } finally {
                 completion()
             }
@@ -134,9 +182,9 @@ internal class SharedCall(
                     "auth_required" -> webSocket.send(JSONObject().put("type", "auth").put("access_token", token).toString())
                     "auth_ok" -> webSocket.send(JSONObject().put("id", 1).put("type", "subscribe_events")
                         .put("event_type", "doorbell_companion_owner").toString())
-                    "auth_invalid" -> close()
+                    "auth_invalid" -> failed()
                     "result" -> if (!msg.optBoolean("success")) {
-                        close()
+                        failed()
                     } else if (msg.optInt("id") == 1) {
                         subscribed = true
                         sendRequest()
@@ -162,22 +210,36 @@ internal class SharedCall(
     }
 
     private fun sendRequest(retryCheck: Boolean = true) {
-        val event = if (claim.answered) "doorbell_companion_answer" else "doorbell_companion_check"
+        val action = claim.request ?: return
         socket?.send(JSONObject().put("id", ++sequence).put("type", "fire_event")
-            .put("event_type", event).put("event_data", data()).toString())
+            .put("event_type", "doorbell_companion_$action").put("event_data", data()).toString())
         main.removeCallbacks(retry)
-        if (claim.answered || retryCheck) main.postDelayed(retry, 2000)
+        if (action != "check" || retryCheck) main.postDelayed(retry, 1000)
+    }
+
+    private fun failed() {
+        val callback = joinResult
+        close()
+        callback?.invoke(false)
     }
 
     private fun resolve(data: JSONObject) {
-        when (claim.resolve(data.optString("ring_id"), data.optString("call_id"))) {
-            CallClaim.Result.ELSEWHERE -> {
-                elsewhere()
-                close()
+        fun ids(key: String): List<String> {
+            val array = data.optJSONArray(key) ?: return emptyList()
+            return List(array.length()) { array.optString(it) }
+        }
+        val owner = data.optString("call_id")
+        val participants = if (data.has("participants")) ids("participants") else listOf(owner)
+        when (val result = claim.resolve(data.optString("ring_id"), owner, participants, ids("left"))) {
+            CallClaim.Result.IGNORE -> return
+            CallClaim.Result.LEAVE -> return leave()
+            CallClaim.Result.ELSEWHERE, CallClaim.Result.EXPIRED -> {
+                elsewhere(result == CallClaim.Result.ELSEWHERE)
+                joinResult?.invoke(false)
             }
-            CallClaim.Result.OWNED -> close()
-            CallClaim.Result.ENDED -> publish("ended")
+            CallClaim.Result.JOINED -> joinResult?.invoke(true)
             else -> Unit
         }
+        close()
     }
 }

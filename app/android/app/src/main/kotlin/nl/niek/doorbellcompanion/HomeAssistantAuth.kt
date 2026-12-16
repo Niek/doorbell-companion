@@ -1186,7 +1186,7 @@ object HomeAssistantAuth {
                 routes[ringEntity] = "${db.cameraEntityId}|${db.name}"
             }
         }
-        return "shared-calls-v1:" + routes.entries.joinToString(";") { "${it.key}=${it.value}" }
+        return "shared-calls-v2:" + routes.entries.joinToString(";") { "${it.key}=${it.value}" }
     }
 
     fun setupPushAutomation(context: Context, refreshTriggers: Boolean = false): String = synchronized(pushLock) {

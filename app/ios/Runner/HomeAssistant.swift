@@ -712,7 +712,7 @@ final class HomeAssistant {
     let enabled = doorbells.filter { $0.enabled && !$0.triggers.isEmpty }
     let encoder = JSONEncoder()
     encoder.outputFormatting = .sortedKeys
-    let subscriptionState = try Data("shared-calls-v1:".utf8) + encoder.encode(enabled)
+    let subscriptionState = try Data("shared-calls-v2:".utf8) + encoder.encode(enabled)
     if !force, deviceRegistration != nil, registeredPushToken == pushToken, instanceID != nil,
        defaults.data(forKey: syncKey) == subscriptionState {
       return

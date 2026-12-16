@@ -1,43 +1,80 @@
 import Darwin
 import XCTest
+import UserNotifications
 @testable import Runner
 
 final class RunnerTests: XCTestCase {
   private let ring = "r20261216113200987654123456"
+
+  func testJoinActionOpensAppFromAnsweredNotification() async throws {
+    let categories = await UNUserNotificationCenter.current().notificationCategories()
+    let category = try XCTUnwrap(categories.first { $0.identifier == "doorbell_answered" })
+    let join = try XCTUnwrap(category.actions.first { $0.identifier == "doorbell_join" })
+    XCTAssertEqual(join.title, "Join call")
+    XCTAssertTrue(join.options.contains(.foreground))
+  }
 
   func testTestRingAndMalformedIDHaveNoClaim() {
     XCTAssertNil(CallClaim(ringID: nil, id: UUID()))
     XCTAssertNil(CallClaim(ringID: "invalid", id: UUID()))
   }
 
-  func testOnlyOwnerEndsOnce() throws {
+  func testPickupAndLeaveRequireConfirmation() throws {
     var claim = try XCTUnwrap(CallClaim(ringID: ring, id: UUID()))
+    let id = claim.callID
     claim.answer()
-    XCTAssertEqual(claim.resolve(ring: "old", winner: "another"), .ignore)
-    XCTAssertEqual(claim.resolve(ring: ring, winner: claim.callID), .owned)
-    XCTAssertEqual(claim.resolve(ring: ring, winner: "another"), .ignore)
-    XCTAssertEqual(claim.finish(), .ended)
+    XCTAssertEqual(claim.resolve(ring: "old", owner: "another", participants: ["another"], left: []), .ignore)
+    XCTAssertEqual(claim.resolve(ring: ring, owner: id, participants: [id], left: []), .connected)
+    XCTAssertEqual(claim.finish(), .leave)
+    XCTAssertEqual(claim.request, "leave")
+    XCTAssertEqual(claim.resolve(ring: ring, owner: id, participants: [id], left: []), .ignore)
+    XCTAssertEqual(claim.resolve(ring: ring, owner: id, participants: ["guest"], left: [id]), .left)
     XCTAssertEqual(claim.finish(), .ignore)
   }
 
   func testHangupBeforeConfirmation() throws {
     var claim = try XCTUnwrap(CallClaim(ringID: ring, id: UUID()))
+    let id = claim.callID
     claim.answer()
     XCTAssertEqual(claim.finish(), .ignore)
-    XCTAssertEqual(claim.resolve(ring: ring, winner: claim.callID), .ended)
-    XCTAssertEqual(claim.resolve(ring: ring, winner: claim.callID), .ignore)
+    XCTAssertEqual(claim.resolve(ring: ring, owner: id, participants: [id], left: []), .leave)
+    XCTAssertEqual(claim.resolve(ring: ring, owner: id, participants: [], left: [id]), .left)
   }
 
   func testAnsweredElsewhereDoesNotDeclineOrEnd() throws {
     for pickup in [false, true] {
       var claim = try XCTUnwrap(CallClaim(ringID: ring, id: UUID()))
       if pickup { claim.answer() }
-      XCTAssertEqual(claim.resolve(ring: ring, winner: "another"), .elsewhere)
+      XCTAssertEqual(claim.resolve(ring: ring, owner: "another", participants: ["another"], left: []), .elsewhere)
       XCTAssertEqual(claim.finish(), .ignore)
     }
     var local = try XCTUnwrap(CallClaim(ringID: ring, id: UUID()))
     XCTAssertEqual(local.finish(), .declined)
     XCTAssertEqual(local.finish(), .ignore)
+  }
+
+  func testJoinWaitsForMembershipAndLeavesIndependently() throws {
+    var join = try XCTUnwrap(CallClaim(ringID: ring, id: UUID(), joining: true))
+    let id = join.callID
+    XCTAssertEqual(join.request, "join")
+    XCTAssertEqual(join.resolve(ring: ring, owner: "one", participants: ["one"], left: []), .ignore)
+    XCTAssertEqual(join.resolve(ring: ring, owner: "one", participants: ["one", id], left: []), .joined)
+    XCTAssertEqual(join.finish(), .leave)
+    XCTAssertEqual(join.resolve(ring: ring, owner: "one", participants: [], left: ["one", id]), .left)
+  }
+
+  func testCancelledJoinDoesNotOpenMediaOrDecline() throws {
+    var join = try XCTUnwrap(CallClaim(ringID: ring, id: UUID(), joining: true))
+    let id = join.callID
+    XCTAssertEqual(join.finish(), .leave)
+    XCTAssertEqual(join.resolve(ring: ring, owner: "one", participants: ["one", id], left: []), .ignore)
+    XCTAssertEqual(join.resolve(ring: ring, owner: "one", participants: ["one"], left: [id]), .left)
+  }
+
+  func testStaleJoinIsRejected() throws {
+    var join = try XCTUnwrap(CallClaim(ringID: ring, id: UUID(), joining: true))
+    XCTAssertEqual(join.resolve(ring: ring, owner: "one", participants: [], left: ["one"]), .expired)
+    XCTAssertEqual(join.finish(), .ignore)
   }
 
   @MainActor
