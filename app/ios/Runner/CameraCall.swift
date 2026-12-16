@@ -397,20 +397,29 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
 
   func updateMicrophone() {
     let authorized = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
-    canMute = answered && bell.talkback && acceptsAudio && authorized && audioReady()
-    if canMute && microphone == nil {
+    canMute = answered && bell.talkback && acceptsAudio && authorized && audioReady() && audioSender != nil
+    if canMute && !muted && microphone == nil {
       let source = Self.factory.audioSource(with: RTCMediaConstraints(
         mandatoryConstraints: nil, optionalConstraints: nil
       ))
-      let track = Self.factory.audioTrack(with: source, trackId: "ha-talkback-mic")
-      // Enable before attaching: WebRTC stops recording for a disabled track, so attaching it disabled
-      // and enabling it right after would restart the audio unit twice.
-      track.isEnabled = !muted
-      audioSender?.track = track
-      microphone = track
+      microphone = Self.factory.audioTrack(with: source, trackId: "ha-talkback-mic")
     }
-    microphone?.isEnabled = canMute && !muted
+    if let audioSender {
+      Self.updateTalkback(sender: audioSender, microphone: microphone, enabled: canMute && !muted)
+    }
     didChange?()
+  }
+
+  static func updateTalkback(sender: RTCRtpSender, microphone: RTCAudioTrack?, enabled: Bool) {
+    // Disabling an attached track makes WebRTC restart the shared iOS audio unit,
+    // interrupting playback. Detach only the sender and keep the receiver running.
+    if enabled, let microphone {
+      microphone.isEnabled = true
+      if sender.track == nil { sender.track = microphone }
+    } else {
+      if sender.track != nil { sender.track = nil }
+      microphone?.isEnabled = false
+    }
   }
 
   func setMuted(_ next: Bool) {

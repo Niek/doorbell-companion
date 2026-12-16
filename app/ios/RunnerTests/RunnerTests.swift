@@ -1,10 +1,60 @@
 import Darwin
 import XCTest
 import UserNotifications
+import WebRTC
 @testable import Runner
 
 final class RunnerTests: XCTestCase {
   private let ring = "r20261216113200987654123456"
+
+  @MainActor
+  func testMuteDetachesOnlyTalkbackAndUnmuteRestoresIt() async throws {
+    // Negotiate locally with the app's manual audio session still inactive.
+    let session = RTCAudioSession.sharedInstance()
+    try XCTSkipUnless(session.useManualAudio && !session.isAudioEnabled)
+    let factory = RTCPeerConnectionFactory(
+      audioDeviceModuleType: .platformDefault, bypassVoiceProcessing: false,
+      encoderFactory: nil, decoderFactory: nil, audioProcessingModule: nil
+    )
+    let config = RTCConfiguration()
+    config.sdpSemantics = .unifiedPlan
+    let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
+    let peer = try XCTUnwrap(factory.peerConnection(with: config, constraints: constraints, delegate: nil))
+    defer { peer.close() }
+    let audio = try XCTUnwrap(peer.addTransceiver(of: .audio, init: RTCRtpTransceiverInit()))
+    let visitor = try XCTUnwrap(audio.receiver.track)
+    let microphone = factory.audioTrack(withTrackId: "test-talkback")
+    let remoteFactory = RTCPeerConnectionFactory()
+    let remote = try XCTUnwrap(remoteFactory.peerConnection(with: config, constraints: constraints, delegate: nil))
+    defer { remote.close() }
+    let remoteTrack = remoteFactory.audioTrack(withTrackId: "test-visitor")
+    _ = try XCTUnwrap(remote.addTransceiver(with: remoteTrack, init: RTCRtpTransceiverInit()))
+    let offer = try await peer.offer(for: constraints)
+    try await peer.setLocalDescription(offer)
+    try await remote.setRemoteDescription(offer)
+    let answer = try await remote.answer(for: constraints)
+    try await remote.setLocalDescription(answer)
+    try await peer.setRemoteDescription(answer)
+
+    // No ICE candidates are exchanged, so start playout without waiting for media.
+    let device = factory.audioDeviceModule
+    if !device.isPlayoutInitialized { XCTAssertEqual(device.initPlayout(), 0) }
+    if !device.isPlaying { XCTAssertEqual(device.startPlayout(), 0) }
+    defer { _ = device.stopPlayout() }
+
+    CameraCall.updateTalkback(sender: audio.sender, microphone: nil, enabled: false)
+    XCTAssertNil(audio.sender.track)
+    for speaking in [true, false, false, true] {
+      CameraCall.updateTalkback(sender: audio.sender, microphone: microphone, enabled: speaking)
+      XCTAssertEqual(audio.sender.track?.trackId, speaking ? microphone.trackId : nil)
+      XCTAssertEqual(microphone.isEnabled, speaking)
+      XCTAssertEqual(audio.receiver.track?.trackId, visitor.trackId)
+      XCTAssertTrue(visitor.isEnabled)
+      XCTAssertTrue(device.isPlaying)
+      // Stopping recording while playing restarts the shared iOS audio unit.
+      XCTAssertTrue(device.isRecording)
+    }
+  }
 
   @MainActor
   func testHomeAssistantScriptIconSurvivesDiscoveryAndLocalOverrides() throws {
