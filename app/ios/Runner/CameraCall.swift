@@ -592,7 +592,7 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
   private let retryButton = UIButton(type: .system)
   private let actionRow = UIStackView()
   private lazy var actions = call.actions
-  private lazy var moreButton = ActionShortcut(symbol: "ellipsis", title: "More")
+  private lazy var moreButton = ActionShortcut(image: UIImage(systemName: "ellipsis"), title: "More")
   private var shortcutWidth: CGFloat = 0
   private var pendingActions = Set<String>()
   private let actionMessage = UILabel()
@@ -728,8 +728,29 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
     update()
   }
 
-  private static func symbol(for action: HAAction, call: CameraCall) -> String {
-    switch call.iconKey(for: action) {
+  private static let mdiFont: UIFont? = {
+    guard let url = Bundle.main.privateFrameworksURL?
+      .appendingPathComponent("App.framework/flutter_assets/assets/fonts/materialdesignicons-webfont.ttf"),
+          let provider = CGDataProvider(url: url as CFURL), let font = CGFont(provider) else { return nil }
+    return CTFontCreateWithGraphicsFont(font, 20, nil, nil) as UIFont
+  }()
+
+  static func actionImage(for action: HAAction, override: String?) -> UIImage? {
+    if override == nil, let glyph = action.mdiGlyph, let font = mdiFont {
+      let size = CGSize(width: 20, height: 20)
+      return UIGraphicsImageRenderer(size: size).image { _ in
+        let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor.white]
+        let text = glyph as NSString
+        let bounds = text.size(withAttributes: attributes)
+        text.draw(at: CGPoint(x: (size.width - bounds.width) / 2, y: (size.height - bounds.height) / 2),
+                  withAttributes: attributes)
+      }.withRenderingMode(.alwaysTemplate)
+    }
+    return UIImage(systemName: symbol(for: action, override: override))
+  }
+
+  private static func symbol(for action: HAAction, override: String?) -> String {
+    switch override {
     case "lock_open": return "lock.open.fill"
     case "lock": return "lock.fill"
     case "key": return "key.fill"
@@ -772,7 +793,7 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
     actionRow.arrangedSubviews.forEach { $0.removeFromSuperview() }
 
     func shortcut(_ action: HAAction) -> UIButton {
-      let button = ActionShortcut(symbol: Self.symbol(for: action, call: call), title: action.name)
+      let button = ActionShortcut(image: Self.actionImage(for: action, override: call.iconKey(for: action)), title: action.name)
       button.addAction(UIAction { [weak self] _ in self?.run(action) }, for: .touchUpInside)
       return button
     }
@@ -799,7 +820,7 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
     moreButton.menu = UIMenu(children: actions.dropFirst().map { action in
       let pending = pendingActions.contains(action.entityId)
       return UIAction(title: pending ? "\(action.name) · Sending…" : action.name,
-                      image: UIImage(systemName: Self.symbol(for: action, call: call)),
+                      image: Self.actionImage(for: action, override: call.iconKey(for: action)),
                       attributes: pending ? .disabled : []) { [weak self] _ in self?.run(action) }
     })
   }
@@ -984,7 +1005,7 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
 }
 
 private final class ActionShortcut: UIButton {
-  init(symbol: String, title: String) {
+  init(image: UIImage?, title: String) {
     super.init(frame: .zero)
     var style = UIButton.Configuration.filled()
     style.cornerStyle = .capsule
@@ -993,7 +1014,7 @@ private final class ActionShortcut: UIButton {
     style.background.strokeColor = UIColor(white: 1, alpha: 0.28)
     style.background.strokeWidth = 1
     style.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16)
-    style.image = UIImage(systemName: symbol)
+    style.image = image
     style.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 16, weight: .medium)
     style.imagePadding = 8
     style.title = title

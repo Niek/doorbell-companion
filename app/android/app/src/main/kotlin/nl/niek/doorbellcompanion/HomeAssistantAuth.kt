@@ -38,7 +38,12 @@ internal fun String.hasMdnsHost(): Boolean =
     toHttpUrlOrNull()?.host?.endsWith(".local", ignoreCase = true) == true
 
 /** A Home Assistant entity that can be triggered with one tap from the call screen. */
-data class ActionInfo(val entityId: String, val name: String, val supportsOpen: Boolean = false) {
+data class ActionInfo(
+    val entityId: String,
+    val name: String,
+    val supportsOpen: Boolean = false,
+    val homeIcon: String? = null,
+) {
     val domain: String get() = entityId.substringBefore('.')
 }
 
@@ -678,6 +683,7 @@ object HomeAssistantAuth {
             actionsJson.put(
                 JSONObject().put("entity_id", action.entityId).put("name", action.name)
                     .put("supports_open", action.supportsOpen)
+                    .put("icon", action.homeIcon)
             )
         }
         editor.putString("ha_actions_available", actionsJson.toString())
@@ -984,7 +990,7 @@ object HomeAssistantAuth {
             val name = attributes?.optNonBlankString("friendly_name") ?: entityId
             // LockEntityFeature.OPEN is bit 0: those locks expose the lock.open service.
             val supportsOpen = (attributes?.optInt("supported_features", 0) ?: 0) and 1 != 0
-            actions.add(ActionInfo(entityId, name, supportsOpen))
+            actions.add(ActionInfo(entityId, name, supportsOpen, attributes?.optNonBlankString("icon")))
         }
         return actions.sortedBy { it.name.lowercase() }
     }
@@ -996,7 +1002,7 @@ object HomeAssistantAuth {
             (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
                 val id = o.optNonBlankString("entity_id") ?: return@mapNotNull null
-                ActionInfo(id, o.optString("name", id), o.optBoolean("supports_open", false))
+                ActionInfo(id, o.optString("name", id), o.optBoolean("supports_open", false), o.optNonBlankString("icon"))
             }
         } catch (_: Exception) {
             emptyList()

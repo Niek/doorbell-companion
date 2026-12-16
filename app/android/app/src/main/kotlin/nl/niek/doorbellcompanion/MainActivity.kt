@@ -397,6 +397,7 @@ class MainActivity : FlutterActivity() {
                 "name" to action.name,
                 "domain" to action.domain,
                 "icon" to HomeAssistantAuth.getActionIcon(this, action.entityId),
+                "mdiGlyph" to MaterialDesignIcons.glyph(this, action.homeIcon),
                 "lockScreen" to HomeAssistantAuth.allowsLockScreen(this, action.entityId),
             )
         }

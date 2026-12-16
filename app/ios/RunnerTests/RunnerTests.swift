@@ -6,6 +6,21 @@ import UserNotifications
 final class RunnerTests: XCTestCase {
   private let ring = "r20261216113200987654123456"
 
+  @MainActor
+  func testHomeAssistantScriptIconSurvivesDiscoveryAndLocalOverrides() throws {
+    let actions = HAAction.discover(states: [
+      ["entity_id": "script.message", "attributes": ["icon": "mdi:bullhorn"]]
+    ])
+    let data = try JSONEncoder().encode(actions)
+    let script = try XCTUnwrap(JSONDecoder().decode([HAAction].self, from: data).first)
+    XCTAssertEqual(script.flutterValue["mdiGlyph"] as? String, "\u{f00e6}")
+    let image = try XCTUnwrap(CameraCallViewController.actionImage(for: script, override: nil))
+    XCTAssertFalse(image.isSymbolImage)
+    XCTAssertTrue(CameraCallViewController.actionImage(for: script, override: "bell")?.isSymbolImage == true)
+    let unknown = HAAction(entityId: "script.other", name: "Other", supportsOpen: false, homeIcon: "mdi:unknown-icon")
+    XCTAssertTrue(CameraCallViewController.actionImage(for: unknown, override: nil)?.isSymbolImage == true)
+  }
+
   func testSharedScriptReceivesTheDoorbellOfEachCall() {
     let script = HAAction(entityId: "script.play_message", name: "Play message", supportsOpen: false)
     XCTAssertEqual(script.service.domain, "script")

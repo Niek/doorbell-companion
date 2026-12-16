@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.media.AudioAttributes
@@ -201,7 +202,7 @@ class CallActivity : Activity() {
         }
     }
 
-    private fun iconFor(action: ActionInfo): Int {
+    private fun iconFor(action: ActionInfo): Drawable? {
         val chosen = when (HomeAssistantAuth.getActionIcon(this, action.entityId)) {
             "lock_open" -> R.drawable.ic_lock_open
             "lock" -> R.drawable.ic_lock
@@ -217,17 +218,19 @@ class CallActivity : Activity() {
             "home" -> R.drawable.ic_home
             else -> null
         }
-        return chosen ?: when (action.domain) {
+        if (chosen != null) return getDrawable(chosen)
+        MaterialDesignIcons.drawable(this, action.homeIcon, 19.dp())?.let { return it }
+        return getDrawable(when (action.domain) {
             "lock" -> R.drawable.ic_lock_open
             "cover" -> R.drawable.ic_cover_open
             "light" -> R.drawable.ic_light
             "switch", "automation" -> R.drawable.ic_power
             "script" -> R.drawable.ic_play
             else -> R.drawable.ic_touch
-        }
+        })
     }
 
-    private fun shortcut(label: String, iconRes: Int, onTap: (View) -> Unit) = TextView(this).apply {
+    private fun shortcut(label: String, icon: Drawable?, onTap: (View) -> Unit) = TextView(this).apply {
         text = label
         textSize = 14f
         setTextColor(Color.WHITE)
@@ -237,7 +240,7 @@ class CallActivity : Activity() {
         ellipsize = TextUtils.TruncateAt.END
         minHeight = 48.dp()
         setPadding(16.dp(), 6.dp(), 16.dp(), 6.dp())
-        val icon = getDrawable(iconRes)?.apply { setBounds(0, 0, 19.dp(), 19.dp()) }
+        icon?.setBounds(0, 0, 19.dp(), 19.dp())
         setCompoundDrawablesRelative(icon, null, null, null)
         compoundDrawablePadding = 8.dp()
         background = RippleDrawable(
@@ -278,7 +281,7 @@ class CallActivity : Activity() {
         val trailing = when {
             actions.size == 1 -> null
             fits -> second
-            else -> shortcut("More", R.drawable.ic_more, ::showMoreActions)
+            else -> shortcut("More", getDrawable(R.drawable.ic_more), ::showMoreActions)
         }
         val reserved = if (trailing == null) 0 else trailing.measuredWidth + gap
         actionButtons[actions.first().entityId] = first
@@ -299,9 +302,12 @@ class CallActivity : Activity() {
 
     private fun showMoreActions(anchor: View) {
         val popup = PopupMenu(this, anchor)
+        if (Build.VERSION.SDK_INT >= 29) popup.setForceShowIcon(true)
+        val iconColor = TextView(this).currentTextColor
         for (action in actions.drop(1)) {
             val pending = pendingActions.isPending(action.entityId)
             val item = popup.menu.add(if (pending) "${action.name} · Sending…" else action.name)
+            item.icon = iconFor(action)?.mutate()?.apply { setTint(iconColor) }
             item.isEnabled = !pending
             item.setOnMenuItemClickListener { runAction(action); true }
         }

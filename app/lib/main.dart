@@ -1,11 +1,19 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 const _appName = 'Doorbell Companion';
 
-void main() => runApp(const DoorbellCompanionApp());
+void main() {
+  LicenseRegistry.addLicense(() async* {
+    final notice = await rootBundle.loadString('assets/fonts/MDI-LICENSE');
+    final license = await rootBundle.loadString('assets/fonts/Apache-2.0.txt');
+    yield LicenseEntryWithLineBreaks(const ['Material Design Icons'], '$notice\n$license');
+  });
+  runApp(const DoorbellCompanionApp());
+}
 
 class DoorbellItem {
   const DoorbellItem({
@@ -36,6 +44,7 @@ class ActionItem {
     required this.entityId,
     required this.name,
     this.icon,
+    this.mdiGlyph,
     this.lockScreen = false,
     this.missing = false,
   });
@@ -46,6 +55,9 @@ class ActionItem {
   /// Icon key chosen by the user, or null for the default of the entity's type.
   final String? icon;
 
+  /// Home Assistant's icon, kept separate so resetting a local override restores it.
+  final String? mdiGlyph;
+
   /// Android only: whether this action may run while the phone is locked. Off by default.
   final bool lockScreen;
 
@@ -54,13 +66,28 @@ class ActionItem {
 
   String get domain => entityId.split('.').first;
 
-  /// The icon shown for this action: the chosen one, else the default for its type.
-  IconData get iconData => actionIcons[icon] ?? actionIcons[_defaultActionIcons[domain] ?? 'touch']!;
+  Widget iconWidget(String? iconKey) {
+    final chosen = actionIcons[iconKey];
+    if (chosen != null) return Icon(chosen);
+    final glyph = mdiGlyph;
+    if (glyph == null) return Icon(actionIcons[_defaultActionIcons[domain] ?? 'touch']);
+    return Builder(builder: (context) {
+      final theme = IconTheme.of(context);
+      return ExcludeSemantics(
+        child: Text(
+          glyph,
+          textScaler: TextScaler.noScaling,
+          style: TextStyle(fontFamily: 'MDI', fontSize: theme.size ?? 24, height: 1, color: theme.color),
+        ),
+      );
+    });
+  }
 
   factory ActionItem.fromMap(Map<Object?, Object?> map) => ActionItem(
     entityId: (map['entityId'] as String?) ?? '',
     name: (map['name'] as String?) ?? (map['entityId'] as String?) ?? '',
     icon: map['icon'] as String?,
+    mdiGlyph: map['mdiGlyph'] as String?,
     lockScreen: map['lockScreen'] == true,
   );
 }
@@ -1379,7 +1406,7 @@ class _ActionPickerPageState extends State<ActionPickerPage> {
                           for (final action in inherited)
                             ListTile(
                               enabled: false,
-                              leading: Icon(action.iconData),
+                              leading: action.iconWidget(action.icon),
                               title: Text(action.name),
                               subtitle: action.missing ? const Text('Not found in Home Assistant') : null,
                               trailing: const Icon(Icons.check),
@@ -1398,13 +1425,7 @@ class _ActionPickerPageState extends State<ActionPickerPage> {
                             // The icon button and the row toggle are separate tap targets.
                             leading: IconButton(
                               tooltip: 'Choose icon',
-                              icon: Icon(
-                                ActionItem(
-                                  entityId: action.entityId,
-                                  name: action.name,
-                                  icon: _icons[action.entityId],
-                                ).iconData,
-                              ),
+                              icon: action.iconWidget(_icons[action.entityId]),
                               onPressed: () async {
                                 final picked = await _chooseIcon(action);
                                 if (picked == null) return;

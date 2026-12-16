@@ -52,9 +52,23 @@ struct HAAction: Codable {
   let name: String
   /// Whether a lock supports the `lock.open` service (LockEntityFeature.OPEN).
   let supportsOpen: Bool
+  var homeIcon: String?
+
+  private static let glyphs: [String: String] = {
+    guard let url = Bundle.main.privateFrameworksURL?
+      .appendingPathComponent("App.framework/flutter_assets/assets/fonts/mdi.json"),
+          let data = try? Data(contentsOf: url) else { return [:] }
+    return (try? JSONDecoder().decode([String: String].self, from: data)) ?? [:]
+  }()
+
+  var mdiGlyph: String? { homeIcon.flatMap { Self.glyphs[$0] } }
 
   var domain: String { String(entityId.split(separator: ".").first ?? "") }
-  var flutterValue: JSON { ["entityId": entityId, "name": name, "domain": domain] }
+  var flutterValue: JSON {
+    var value: JSON = ["entityId": entityId, "name": name, "domain": domain]
+    value["mdiGlyph"] = mdiGlyph
+    return value
+  }
 
   /// The Home Assistant service that triggers this entity with a single tap.
   var service: (domain: String, name: String) {
@@ -82,7 +96,7 @@ struct HAAction: Codable {
       let attributes = state["attributes"] as? JSON
       let features = attributes?["supported_features"] as? Int ?? 0
       return HAAction(entityId: id, name: attributes?["friendly_name"] as? String ?? id,
-                      supportsOpen: features & 1 != 0)
+                      supportsOpen: features & 1 != 0, homeIcon: attributes?["icon"] as? String)
     }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
   }
 }

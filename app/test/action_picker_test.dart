@@ -57,6 +57,28 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('a script uses its Home Assistant icon until overridden and again after reset', (tester) async {
+    const glyph = '\u{f00e6}';
+    final script = ActionItem.fromMap({'entityId': 'script.message', 'name': 'Message', 'mdiGlyph': glyph});
+    await open(tester, actions: [script], selected: [script.entityId]);
+    expect(find.text(glyph), findsOneWidget);
+    expect(find.byIcon(Icons.play_arrow), findsNothing);
+    await tester.tap(find.byTooltip('Choose icon'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('bell'));
+    await tester.pumpAndSettle();
+    expect(find.text(glyph), findsNothing);
+    expect(find.byIcon(actionIcons['bell']!), findsOneWidget);
+    await tester.tap(find.byTooltip('Choose icon'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Default'));
+    await tester.pumpAndSettle();
+    expect(find.text(glyph), findsOneWidget);
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(result!.options, isEmpty);
+  });
+
   testWidgets('automations can be filtered and saved as toggle actions', (tester) async {
     const automation = ActionItem(entityId: 'automation.porch_lights', name: 'Porch lights');
     await open(tester, actions: [automation, _gate]);
