@@ -10,6 +10,7 @@
 <p align="center">
   <a href="https://play.google.com/store/apps/details?id=nl.niek.doorbellcompanion"><img src="docs/badges/google-play.svg" height="44" alt="Get Doorbell Companion on Google Play"></a>
   <a href="https://apps.apple.com/app/id6839501329"><img src="docs/badges/app-store.svg" height="44" alt="Download Doorbell Companion on the App Store"></a>
+  <a href="https://github.com/Niek/doorbell-companion/releases/latest/download/Doorbell-Companion.apk"><img src="docs/badges/download-apk.svg" height="44" alt="Download the latest Doorbell Companion APK"></a>
 </p>
 
 <p align="center">
