@@ -37,6 +37,11 @@ internal fun JSONObject.optNonBlankString(key: String): String? =
 internal fun String.hasMdnsHost(): Boolean =
     toHttpUrlOrNull()?.host?.endsWith(".local", ignoreCase = true) == true
 
+/** A Home Assistant entity that can be triggered with one tap from the call screen. */
+data class ActionInfo(val entityId: String, val name: String, val supportsOpen: Boolean = false) {
+    val domain: String get() = entityId.substringBefore('.')
+}
+
 data class DoorbellInfo(
     val cameraEntityId: String,
     val name: String,
@@ -228,6 +233,10 @@ object HomeAssistantAuth {
                 .remove("ha_token_expires_at")
                 .remove("ha_doorbells")
                 .remove("ha_disabled_cameras")
+                .remove("ha_actions_available")
+                .remove("ha_actions")
+                .remove("ha_action_icons")
+                .remove("ha_action_lock_screen")
                 .remove("ha_ice_servers")
                 .remove("ha_ice_servers_time")
                 .remove("ha_notify_service")
@@ -452,6 +461,10 @@ object HomeAssistantAuth {
                                 .remove("ha_notify_service")
                                 .remove("ha_doorbells")
                                 .remove("ha_disabled_cameras")
+                .remove("ha_actions_available")
+                .remove("ha_actions")
+                .remove("ha_action_icons")
+                .remove("ha_action_lock_screen")
                                 .remove("ha_two_way_cameras")
                                 .remove("ha_data_channels")
                                 .remove("ha_legacy_device")
@@ -651,6 +664,14 @@ object HomeAssistantAuth {
         }
 
         val editor = p.edit().putString("ha_doorbells", arr.toString())
+        val actionsJson = JSONArray()
+        for (action in finalWarmup.actions) {
+            actionsJson.put(
+                JSONObject().put("entity_id", action.entityId).put("name", action.name)
+                    .put("supports_open", action.supportsOpen)
+            )
+        }
+        editor.putString("ha_actions_available", actionsJson.toString())
         val baseUrl = getBaseUrl(context)?.trimEnd('/')
 
         val configResult = finalWarmup.config
@@ -715,6 +736,7 @@ object HomeAssistantAuth {
 
     private data class WarmupResult(
         val doorbells: List<DoorbellInfo>,
+        val actions: List<ActionInfo>,
         val config: JSONObject?,
         val capabilityResults: Map<String, JSONObject>,
         val clientConfigResults: Map<String, JSONObject>,
@@ -833,6 +855,7 @@ object HomeAssistantAuth {
         if (!completed && !phase2Started.get()) error("Timed out connecting to Home Assistant")
         return WarmupResult(
             doorbells = doorbellsRef.get(),
+            actions = parseActions(results[3]?.optJSONArray("result") ?: JSONArray()),
             config = results[4]?.optJSONObject("result"),
             capabilityResults = capIds.mapNotNull { (entityId, id) -> results[id]?.let { entityId to it } }.toMap(),
             clientConfigResults = configIds.mapNotNull { (entityId, id) -> results[id]?.let { entityId to it } }.toMap(),
@@ -935,6 +958,130 @@ object HomeAssistantAuth {
         }
 
         return doorbells.sortedBy { it.name.lowercase() }
+    }
+
+    private val actionDomains = setOf("lock", "cover", "light", "switch", "button", "input_button", "script")
+
+    /** Key under which actions shown for every doorbell are stored. */
+    const val GLOBAL_ACTIONS = "*"
+
+    private fun parseActions(states: JSONArray): List<ActionInfo> {
+        val actions = mutableListOf<ActionInfo>()
+        for (i in 0 until states.length()) {
+            val s = states.optJSONObject(i) ?: continue
+            val entityId = s.optNonBlankString("entity_id") ?: continue
+            if (entityId.substringBefore('.') !in actionDomains) continue
+            val attributes = s.optJSONObject("attributes")
+            val name = attributes?.optNonBlankString("friendly_name") ?: entityId
+            // LockEntityFeature.OPEN is bit 0: those locks expose the lock.open service.
+            val supportsOpen = (attributes?.optInt("supported_features", 0) ?: 0) and 1 != 0
+            actions.add(ActionInfo(entityId, name, supportsOpen))
+        }
+        return actions.sortedBy { it.name.lowercase() }
+    }
+
+    fun getAvailableActions(context: Context): List<ActionInfo> {
+        val raw = prefs(context).getString("ha_actions_available", null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val id = o.optNonBlankString("entity_id") ?: return@mapNotNull null
+                ActionInfo(id, o.optString("name", id), o.optBoolean("supports_open", false))
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun actionMap(context: Context): JSONObject = try {
+        JSONObject(prefs(context).getString("ha_actions", null) ?: "{}")
+    } catch (_: Exception) {
+        JSONObject()
+    }
+
+    /** Entity IDs chosen for one scope: a camera entity ID, or [GLOBAL_ACTIONS]. */
+    fun getActionIds(context: Context, scope: String): List<String> {
+        val arr = actionMap(context).optJSONArray(scope) ?: return emptyList()
+        return (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotBlank() }
+    }
+
+    private fun iconMap(context: Context): JSONObject = try {
+        JSONObject(prefs(context).getString("ha_action_icons", null) ?: "{}")
+    } catch (_: Exception) {
+        JSONObject()
+    }
+
+    /** The icon key the user picked for this entity, or null for the default of its type. */
+    fun getActionIcon(context: Context, entityId: String): String? =
+        iconMap(context).optNonBlankString(entityId)?.takeIf { it != "null" }
+
+    /** Every saved icon choice, including for entities Home Assistant no longer reports. */
+    fun getActionIcons(context: Context): Map<String, String> {
+        val map = iconMap(context)
+        return map.keys().asSequence()
+            .mapNotNull { id -> map.optNonBlankString(id)?.takeIf { it != "null" }?.let { id to it } }
+            .toMap()
+    }
+
+    /** Every entity allowed to run from the lock screen, including ones Home Assistant no longer reports. */
+    fun getLockScreenEntityIds(context: Context): Set<String> =
+        prefs(context).getStringSet("ha_action_lock_screen", emptySet())?.toSet() ?: emptySet()
+
+    /** Whether this action may run from the lock screen. Off by default: the phone must be unlocked first. */
+    fun allowsLockScreen(context: Context, entityId: String): Boolean =
+        entityId in (prefs(context).getStringSet("ha_action_lock_screen", emptySet()) ?: emptySet())
+
+    /** Saves the user's icon and lock-screen choice for one action. A null icon restores the default. */
+    fun setActionOptions(context: Context, entityId: String, icon: String?, lockScreen: Boolean) {
+        val map = iconMap(context)
+        if (icon.isNullOrBlank()) map.remove(entityId) else map.put(entityId, icon)
+        val allowed = HashSet(prefs(context).getStringSet("ha_action_lock_screen", emptySet()) ?: emptySet())
+        if (lockScreen) allowed.add(entityId) else allowed.remove(entityId)
+        prefs(context).edit()
+            .putString("ha_action_icons", map.toString())
+            .putStringSet("ha_action_lock_screen", allowed)
+            .apply()
+    }
+
+    fun setActionIds(context: Context, scope: String, entityIds: List<String>) {
+        val map = actionMap(context)
+        if (entityIds.isEmpty()) map.remove(scope) else map.put(scope, JSONArray(entityIds))
+        prefs(context).edit().putString("ha_actions", map.toString()).apply()
+    }
+
+    /** Actions for a call: the ones for every doorbell first, then this doorbell's own. */
+    fun actionsForCamera(context: Context, cameraEntityId: String): List<ActionInfo> {
+        val available = getAvailableActions(context).associateBy { it.entityId }
+        val ids = (getActionIds(context, GLOBAL_ACTIONS) + getActionIds(context, cameraEntityId)).distinct()
+        return ids.mapNotNull { available[it] }
+    }
+
+    /** The Home Assistant service that triggers this entity with a single tap. */
+    fun serviceFor(action: ActionInfo): Pair<String, String> = when (action.domain) {
+        "lock" -> "lock" to (if (action.supportsOpen) "open" else "unlock")
+        "cover" -> "cover" to "open_cover"
+        "light", "switch" -> action.domain to "toggle"
+        "button", "input_button" -> action.domain to "press"
+        else -> "script" to "turn_on"
+    }
+
+    fun runAction(context: Context, entityId: String) {
+        val action = getAvailableActions(context).firstOrNull { it.entityId == entityId }
+            ?: error("This action is no longer available in Home Assistant")
+        val (domain, service) = serviceFor(action)
+        val candidates = endpoints(context)
+        if (candidates.isEmpty()) error("Home Assistant not configured")
+        val token = getAccessToken(context) ?: error("Not authenticated")
+        val endpoint = candidates.singleOrNull() ?: firstReachableEndpoint(candidates, token)
+            ?: error("Could not reach Home Assistant")
+        val request = haRequest(endpoint, token, "/api/services/$domain/$service")
+            .post(JSONObject().put("entity_id", entityId).toString().toRequestBody(jsonMedia))
+            .build()
+        httpClient.newCall(request).execute().use { resp ->
+            Log.i("DoorbellCompanion", "Action $domain.$service -> HTTP ${resp.code}")
+            if (!resp.isSuccessful) error("Home Assistant refused the action (HTTP ${resp.code})")
+        }
     }
 
     fun getSavedDoorbells(context: Context): List<DoorbellInfo> {

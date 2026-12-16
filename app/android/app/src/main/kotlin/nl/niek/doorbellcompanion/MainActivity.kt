@@ -185,6 +185,28 @@ class MainActivity : FlutterActivity() {
                     result.success(buildStatusMap())
                 }
 
+                "setActionOptions" -> {
+                    val entityId = call.argument<String>("entityId")
+                    if (!entityId.isNullOrBlank()) {
+                        HomeAssistantAuth.setActionOptions(
+                            this,
+                            entityId,
+                            call.argument<String>("icon"),
+                            call.argument<Boolean>("lockScreen") == true,
+                        )
+                    }
+                    result.success(buildStatusMap())
+                }
+
+                "setDoorbellActions" -> {
+                    // An empty or missing camera ID means the actions shown for every doorbell.
+                    val scope = call.argument<String>("cameraEntityId")?.takeIf { it.isNotBlank() }
+                        ?: HomeAssistantAuth.GLOBAL_ACTIONS
+                    val ids = call.argument<List<String>>("actionEntityIds").orEmpty()
+                    HomeAssistantAuth.setActionIds(this, scope, ids)
+                    result.success(buildStatusMap())
+                }
+
                 "disconnect" -> {
                     val forceLocal = call.argument<Boolean>("forceLocal") == true
                     main.removeCallbacks(syncAutomationRunnable)
@@ -366,6 +388,16 @@ class MainActivity : FlutterActivity() {
                 "cameraEntityId" to db.cameraEntityId,
                 "name" to db.name,
                 "enabled" to (db.cameraEntityId !in disabled),
+                "actionEntityIds" to HomeAssistantAuth.getActionIds(this, db.cameraEntityId),
+            )
+        }
+        val actionMaps = HomeAssistantAuth.getAvailableActions(this).map { action ->
+            mapOf(
+                "entityId" to action.entityId,
+                "name" to action.name,
+                "domain" to action.domain,
+                "icon" to HomeAssistantAuth.getActionIcon(this, action.entityId),
+                "lockScreen" to HomeAssistantAuth.allowsLockScreen(this, action.entityId),
             )
         }
         val notifGranted = getSystemService(NotificationManager::class.java).areNotificationsEnabled()
@@ -378,6 +410,10 @@ class MainActivity : FlutterActivity() {
             "haConnected" to haConnected,
             "haUrl" to haUrl,
             "doorbells" to doorbellMaps,
+            "actions" to actionMaps,
+            "globalActionEntityIds" to HomeAssistantAuth.getActionIds(this, HomeAssistantAuth.GLOBAL_ACTIONS),
+            "actionIcons" to HomeAssistantAuth.getActionIcons(this),
+            "lockScreenEntityIds" to HomeAssistantAuth.getLockScreenEntityIds(this).toList(),
             "followMotion" to prefs.getBoolean("followMotion", false),
             "notificationsGranted" to notifGranted,
             "microphoneGranted" to micGranted,

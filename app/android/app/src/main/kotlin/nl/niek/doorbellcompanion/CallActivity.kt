@@ -2,6 +2,7 @@ package nl.niek.doorbellcompanion
 
 import android.Manifest
 import android.app.Activity
+import android.app.KeyguardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
@@ -20,6 +21,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
+import android.text.TextUtils
 import android.util.Log
 import android.view.Gravity
 import android.view.View
@@ -29,7 +31,9 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.PopupMenu
 import android.widget.TextView
+import android.widget.Toast
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import org.webrtc.RendererCommon
@@ -37,11 +41,47 @@ import org.webrtc.SurfaceViewRenderer
 import org.webrtc.VideoTrack
 
 class CallActivity : Activity() {
+    private companion object {
+        /** Shared by every instance, so a recreated call screen still knows what is in flight. */
+        val pendingActions = PendingActions()
+    }
+
     private lateinit var title: TextView
     private lateinit var subtitle: TextView
     private lateinit var answer: CallButton
     private lateinit var muteBtn: CallButton
     private lateinit var dismiss: CallButton
+    private lateinit var actionsRow: LinearLayout
+    private var actions = emptyList<ActionInfo>()
+    private val actionButtons = mutableMapOf<String, TextView>()
+    private var actionMenu: PopupMenu? = null
+
+    /**
+     * Shows the outcome on this screen's button, whichever call screen started the request:
+     * reopening the call while a request is in flight must not leave the new button on "Sending…".
+     */
+    private val actionFinished = PendingActions.Listener { entityId, error ->
+        main.post {
+            // A screen that is closing leaves the result to the one replacing it, so an error is shown once.
+            if (isFinishing || isDestroyed) return@post
+            val action = actions.firstOrNull { it.entityId == entityId } ?: return@post
+            if (pendingActions.isPending(entityId)) return@post
+            val button = actionButtons[entityId]
+            if (button != null) {
+                if (error == null) button.showStatus("Done ✓", "✓") else button.showStatus("Failed ✕", "✕")
+                button.alpha = 1f
+                button.isEnabled = false
+                button.postDelayed({
+                    button.text = action.name
+                    button.contentDescription = null
+                    button.isEnabled = true
+                }, 2000)
+            }
+            if (error != null || button == null) {
+                Toast.makeText(this, "${action.name}: ${error ?: "Done ✓"}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
     private lateinit var remoteVideo: SurfaceViewRenderer
     private lateinit var snapshotView: ImageView
     private var backCallback: OnBackInvokedCallback? = null
@@ -159,6 +199,160 @@ class CallActivity : Activity() {
         }
     }
 
+    private fun iconFor(action: ActionInfo): Int {
+        val chosen = when (HomeAssistantAuth.getActionIcon(this, action.entityId)) {
+            "lock_open" -> R.drawable.ic_lock_open
+            "lock" -> R.drawable.ic_lock
+            "key" -> R.drawable.ic_key
+            "door" -> R.drawable.ic_door
+            "garage" -> R.drawable.ic_garage
+            "gate" -> R.drawable.ic_cover_open
+            "light" -> R.drawable.ic_light
+            "power" -> R.drawable.ic_power
+            "play" -> R.drawable.ic_play
+            "touch" -> R.drawable.ic_touch
+            "bell" -> R.drawable.ic_bell
+            "home" -> R.drawable.ic_home
+            else -> null
+        }
+        return chosen ?: when (action.domain) {
+            "lock" -> R.drawable.ic_lock_open
+            "cover" -> R.drawable.ic_cover_open
+            "light" -> R.drawable.ic_light
+            "switch" -> R.drawable.ic_power
+            "script" -> R.drawable.ic_play
+            else -> R.drawable.ic_touch
+        }
+    }
+
+    private fun shortcut(label: String, iconRes: Int, onTap: (View) -> Unit) = TextView(this).apply {
+        text = label
+        textSize = 14f
+        setTextColor(Color.WHITE)
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        gravity = Gravity.CENTER
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+        minHeight = 48.dp()
+        setPadding(16.dp(), 6.dp(), 16.dp(), 6.dp())
+        val icon = getDrawable(iconRes)?.apply { setBounds(0, 0, 19.dp(), 19.dp()) }
+        setCompoundDrawablesRelative(icon, null, null, null)
+        compoundDrawablePadding = 8.dp()
+        background = RippleDrawable(
+            ColorStateList.valueOf(Color.argb(70, 255, 255, 255)),
+            GradientDrawable().apply {
+                cornerRadius = 32.dp().toFloat()
+                setColor(Color.argb(218, 27, 29, 34))
+                setStroke(1.dp(), Color.argb(70, 255, 255, 255))
+            },
+            null,
+        )
+        isFocusable = true
+        setOnClickListener(onTap)
+        // Measure the full label before choosing between a second shortcut and More.
+        measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
+    }
+
+    private fun refreshActions() {
+        if (!::actionsRow.isInitialized) return
+        actions = if (activeCameraEntityId.isEmpty()) emptyList()
+        else HomeAssistantAuth.actionsForCamera(this, activeCameraEntityId)
+        actionsRow.visibility = if (actions.isEmpty()) View.GONE else View.VISIBLE
+        layoutShortcuts()
+    }
+
+    private fun layoutShortcuts() {
+        actionMenu?.dismiss()
+        actionsRow.removeAllViews()
+        actionButtons.clear()
+        val width = actionsRow.width
+        if (actions.isEmpty() || width == 0) return
+
+        fun button(action: ActionInfo) = shortcut(action.name, iconFor(action)) { runAction(action) }
+        val first = button(actions.first())
+        val gap = 8.dp()
+        val second = if (actions.size == 2) button(actions[1]) else null
+        val fits = second != null && first.measuredWidth + gap + second.measuredWidth <= width
+        val trailing = when {
+            actions.size == 1 -> null
+            fits -> second
+            else -> shortcut("More", R.drawable.ic_more, ::showMoreActions)
+        }
+        val reserved = if (trailing == null) 0 else trailing.measuredWidth + gap
+        actionButtons[actions.first().entityId] = first
+        val firstWidth = minOf(first.measuredWidth, (width - reserved).coerceAtLeast(0))
+        actionsRow.addView(first, firstWidth, LinearLayout.LayoutParams.WRAP_CONTENT)
+        if (trailing != null) {
+            if (fits) actionButtons[actions[1].entityId] = trailing
+            actionsRow.addView(
+                trailing,
+                LinearLayout.LayoutParams(trailing.measuredWidth, LinearLayout.LayoutParams.WRAP_CONTENT)
+                    .apply { marginStart = gap },
+            )
+        }
+        for ((id, view) in actionButtons) {
+            if (pendingActions.isPending(id)) showPending(view)
+        }
+    }
+
+    private fun showMoreActions(anchor: View) {
+        val popup = PopupMenu(this, anchor)
+        for (action in actions.drop(1)) {
+            val pending = pendingActions.isPending(action.entityId)
+            val item = popup.menu.add(if (pending) "${action.name} · Sending…" else action.name)
+            item.isEnabled = !pending
+            item.setOnMenuItemClickListener { runAction(action); true }
+        }
+        popup.setOnDismissListener { actionMenu = null }
+        actionMenu = popup
+        popup.show()
+    }
+
+    // Keep short labels (e.g. "Gate") from clipping the result or moving the next shortcut.
+    private fun TextView.showStatus(label: String, symbol: String) {
+        contentDescription = label
+        val available = layoutParams.width - compoundPaddingLeft - compoundPaddingRight
+        text = if (paint.measureText(label) <= available) label else symbol
+    }
+
+    private fun showPending(button: TextView) {
+        button.showStatus("Sending…", "…")
+        button.isEnabled = false
+        button.alpha = 0.65f
+    }
+
+    private fun runAction(action: ActionInfo) {
+        if (pendingActions.isPending(action.entityId)) return
+        // The call shows over the lock screen, so every action needs the phone to be unlocked first,
+        // unless the user allowed that action on the lock screen in Settings.
+        val keyguard = getSystemService(KeyguardManager::class.java)
+        if (keyguard.isKeyguardLocked && !HomeAssistantAuth.allowsLockScreen(this, action.entityId)) {
+            keyguard.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {
+                override fun onDismissSucceeded() = sendAction(action)
+            })
+            return
+        }
+        sendAction(action)
+    }
+
+    private fun sendAction(action: ActionInfo) {
+        if (!pendingActions.tryStart(action.entityId)) return
+        actionButtons[action.entityId]?.let(::showPending)
+            ?: Toast.makeText(this, "${action.name} · Sending…", Toast.LENGTH_SHORT).show()
+        val appContext = applicationContext
+        HomeAssistantAuth.ioExecutor.execute {
+            val error = try {
+                HomeAssistantAuth.runAction(appContext, action.entityId)
+                null
+            } catch (e: Exception) {
+                Log.w("DoorbellCompanion", "Action ${action.entityId} failed: ${e.message}")
+                e.message ?: "Action failed"
+            }
+            // Every open call screen listening on the shared tracker shows the result, see [actionFinished].
+            pendingActions.finish(action.entityId, error)
+        }
+    }
+
     private fun dismissCall() {
         if (!answered) {
             if (ringId != 0L) {
@@ -206,6 +400,7 @@ class CallActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingActions.addListener(actionFinished)
         val sameProcessState = savedInstanceState?.takeIf { it.getInt("pid", -1) == Process.myPid() }
         val adoptedRing = if (savedInstanceState != null && sameProcessState == null) {
             RingNotification.currentRing() ?: run {
@@ -361,6 +556,16 @@ class CallActivity : Activity() {
             addView(answer.view, slot())
         }
 
+        actionsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        actionsRow.visibility = View.GONE
+        actionsRow.addOnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
+            // Adding children during the first layout can leave the row at zero height.
+            if (right - left != oldRight - oldLeft) actionsRow.post { layoutShortcuts() }
+        }
+
         val bottomOverlay = FrameLayout(this).apply {
             background = GradientDrawable(
                 GradientDrawable.Orientation.BOTTOM_TOP,
@@ -368,7 +573,23 @@ class CallActivity : Activity() {
             )
             setPadding(20.dp(), 32.dp(), 20.dp(), 32.dp())
             addView(
-                buttonRow,
+                LinearLayout(this@CallActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(
+                        actionsRow,
+                        LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                        ).apply { bottomMargin = 20.dp() },
+                    )
+                    addView(
+                        buttonRow,
+                        LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                        ),
+                    )
+                },
                 FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
                     FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -458,6 +679,7 @@ class CallActivity : Activity() {
         automaticRetryUsed = false
         retryButton.visibility = View.GONE
         activeCameraEntityId = ""
+        refreshActions()
         snapshotView.visibility = View.GONE
         snapshotView.setImageDrawable(null)
         closeCameraConnection()
@@ -521,6 +743,7 @@ class CallActivity : Activity() {
             return
         }
         activeCameraEntityId = entityId
+        refreshActions()
 
         WebRtcEngine.ensureReady(applicationContext)
         val prewarmed = if (usePrewarm) HomeAssistantPrewarm.take(entityId) else null
@@ -710,6 +933,7 @@ class CallActivity : Activity() {
     }
 
     override fun onDestroy() {
+        pendingActions.removeListener(actionFinished)
         timing?.mark("activity_destroyed")
         if (Build.VERSION.SDK_INT >= 33) {
             backCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
