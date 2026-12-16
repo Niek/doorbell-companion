@@ -431,11 +431,12 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
 
   func test(_ bell: Doorbell) {
     guard active == nil, joining == nil else { return }
-    openCamera(bell, id: UUID(), shared: nil)
+    openCamera(bell, id: UUID(), shared: nil, startMuted: true)
   }
 
-  private func openCamera(_ bell: Doorbell, id: UUID, shared: SharedCall?) {
+  private func openCamera(_ bell: Doorbell, id: UUID, shared: SharedCall?, startMuted: Bool) {
     let media = makeMedia(bell)
+    media.setMuted(startMuted)
     active = Incoming(id: id, media: media, usesCallKit: false, shared: shared, answered: true)
     configureAudioSession()
     do {
@@ -762,7 +763,7 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
         Task { @MainActor in call.finish() }
         return
       }
-      openCamera(bell, id: id, shared: call)
+      openCamera(bell, id: id, shared: call, startMuted: false)
     }
     call.start()
   }

@@ -46,7 +46,8 @@ Doorbell Companion rings your phone like a real call instead—a full-screen cal
 1. Open the app on your home Wi-Fi and tap your Home Assistant instance (or enter its URL).
 2. Sign in. Doorbell Companion discovers your doorbells and sets up one shared Home Assistant automation.
 3. Allow **Notifications** (plus **Full-screen calls** on Android) and **Microphone** for talkback.
-4. Tap a doorbell preview or **View live** to verify video and audio, then tap **Test ring** and lock your phone during the 3-second countdown.
+4. Tap a doorbell preview or **View live** to verify video and audio. Your microphone starts muted. Tap **Unmute** to talk if your doorbell supports it.
+5. Tap **Test ring** and lock your phone during the 3-second countdown.
 
 **Android ringing options:**
 

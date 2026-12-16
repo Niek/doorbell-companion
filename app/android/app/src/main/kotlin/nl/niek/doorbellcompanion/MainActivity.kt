@@ -281,6 +281,7 @@ class MainActivity : FlutterActivity() {
                             .putExtra("doorbell_name", doorbellName)
                             .putExtra("camera_entity_id", camId)
                             .putExtra("answer", true)
+                            .putExtra("start_muted", true)
                     )
                     result.success(null)
                 }

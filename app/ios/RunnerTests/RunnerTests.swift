@@ -23,6 +23,7 @@ final class RunnerTests: XCTestCase {
       XCTAssertFalse(session.isAudioEnabled)
       if activateFirst { call.answer() } else { call.setAudioActive(true) }
       XCTAssertTrue(session.isAudioEnabled)
+      XCTAssertFalse(call.muted)
       call.setMuted(true)
       XCTAssertTrue(session.isAudioEnabled)
       call.setAudioActive(false)
@@ -32,6 +33,18 @@ final class RunnerTests: XCTestCase {
       call.close()
       XCTAssertFalse(session.isAudioEnabled)
     }
+
+    // View live sets mute before audio activation and pickup.
+    let live = CameraCall(bell: bell, home: home)
+    defer { live.close() }
+    live.setMuted(true)
+    live.setAudioActive(true)
+    live.answer()
+    XCTAssertTrue(live.muted)
+    XCTAssertTrue(session.isAudioEnabled)
+    live.setMuted(false)
+    XCTAssertFalse(live.muted)
+    XCTAssertTrue(session.isAudioEnabled)
   }
 
   @MainActor

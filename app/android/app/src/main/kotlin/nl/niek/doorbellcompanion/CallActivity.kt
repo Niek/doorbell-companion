@@ -451,7 +451,8 @@ class CallActivity : Activity() {
         ringId = adoptedRing?.ringId
             ?: sameProcessState?.getLong("ring_id", 0L)
             ?: intent.getLongExtra(RingNotification.EXTRA_RING_ID, 0L)
-        muted = sameProcessState?.getBoolean("muted", false) == true
+        muted = sameProcessState?.getBoolean("muted")
+            ?: (adoptedRing == null && intent.getBooleanExtra("start_muted", false))
         val startAnswered = adoptedRing == null && (
             (sameProcessState?.getBoolean("answered", false) == true) ||
                 intent.getBooleanExtra("answer", false)
@@ -666,9 +667,7 @@ class CallActivity : Activity() {
 
         setContentView(root)
 
-        if (muted) {
-            muteBtn.update(R.drawable.ic_mic_off, "Unmute")
-        }
+        updateMuteButton()
         val retained = lastNonConfigurationInstance as? RetainedCall
         if (adoptedRing == null && !startAnswered && intent.hasExtra(RingNotification.EXTRA_JOIN_RING)) {
             joinCall(retained?.shared)
@@ -704,6 +703,11 @@ class CallActivity : Activity() {
         }
         sharedCall?.finish()
         sharedCall = null
+        // A notification's Answer can reuse a muted View live screen.
+        if (!answered || this.intent.getBooleanExtra("start_muted", false)) {
+            muted = intent.getBooleanExtra("start_muted", false)
+            updateMuteButton()
+        }
         setIntent(intent)
         ringId = incomingRingId
         callStart = SystemClock.elapsedRealtime()
@@ -720,12 +724,10 @@ class CallActivity : Activity() {
             answerCall()
         } else {
             answered = false
-            muted = false
             title.text = doorbellName
             setStatus("Connecting camera…")
             answer.visibility = View.VISIBLE
             muteBtn.visibility = View.GONE
-            muteBtn.update(R.drawable.ic_mic, "Mute")
             dismiss.update(R.drawable.ic_call_end, "Decline")
             releaseWebRtcView()
             startHomeAssistantCamera(incomingCamera)
@@ -909,6 +911,10 @@ class CallActivity : Activity() {
         val remote = haRemote ?: return
         muted = !muted
         remote.setMicMuted(muted)
+        updateMuteButton()
+    }
+
+    private fun updateMuteButton() {
         muteBtn.update(if (muted) R.drawable.ic_mic_off else R.drawable.ic_mic, if (muted) "Unmute" else "Mute")
     }
 
