@@ -125,6 +125,8 @@ class CallActivity : Activity() {
     private var firstFrameRendered = false
     private var fillScreen = true
     private var sharedCall: SharedCall? = null
+    private data class RetainedCall(val shared: SharedCall?, val retryNeeded: Boolean)
+    private val audioRetryNeeded get() = answered && focus.playback == CallPlayback.OFF
     private var answered = false
     private var muted = false
     private var ringId: Long = 0L
@@ -429,7 +431,7 @@ class CallActivity : Activity() {
         super.onSaveInstanceState(outState)
         outState.putInt("pid", Process.myPid())
         outState.putBoolean("answered", answered)
-        outState.putBoolean("audio_retry_needed", answered && focus.playback == CallPlayback.OFF)
+        outState.putBoolean("audio_retry_needed", audioRetryNeeded)
         outState.putBoolean("muted", muted)
         outState.putLong("ring_id", ringId)
     }
@@ -667,18 +669,21 @@ class CallActivity : Activity() {
         if (muted) {
             muteBtn.update(R.drawable.ic_mic_off, "Unmute")
         }
+        val retained = lastNonConfigurationInstance as? RetainedCall
         if (adoptedRing == null && !startAnswered && intent.hasExtra(RingNotification.EXTRA_JOIN_RING)) {
-            joinCall(lastNonConfigurationInstance as? SharedCall)
+            joinCall(retained?.shared)
             return
         }
         startHomeAssistantCamera(adoptedRing?.cameraEntityId ?: intent.getStringExtra("camera_entity_id"))
         if (startAnswered) {
             val restored = sameProcessState?.getBoolean("answered") == true
             if (restored) {
-                sharedCall = lastNonConfigurationInstance as? SharedCall
+                sharedCall = retained?.shared
                 sharedCall?.elsewhere = ::answeredElsewhere
             }
-            answerCall(restored, retryNeeded = restored && sameProcessState?.getBoolean("audio_retry_needed") == true)
+            // Focus can change after Android saves the stopped activity's state.
+            val retryNeeded = retained?.retryNeeded ?: (sameProcessState?.getBoolean("audio_retry_needed") == true)
+            answerCall(restored, retryNeeded = restored && retryNeeded)
         }
     }
 
@@ -1037,7 +1042,7 @@ class CallActivity : Activity() {
         getSystemService(AudioManager::class.java).abandonAudioFocusRequest(request)
     }
 
-    override fun onRetainNonConfigurationInstance(): Any? = sharedCall
+    override fun onRetainNonConfigurationInstance(): Any = RetainedCall(sharedCall, audioRetryNeeded)
 
     internal fun acceptSharedCall(call: SharedCall) {
         sharedCall = call
