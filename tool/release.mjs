@@ -4,9 +4,11 @@ import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { verifyArchive, verifyBundle } from './release/artifacts.mjs';
+import { githubReleases } from './release/github.mjs';
 import { playStore } from './release/play.mjs';
 import { appleKey, appleRequest, testFlight } from './release/testflight.mjs';
 import { prepareTools, workflowVersions } from './release/toolchain.mjs';
@@ -27,7 +29,7 @@ export const app = Object.freeze({
 
 const usage = `Doorbell Companion releases (Node 22+, macOS)
   node tool/release.mjs --dry-run                      Preview the next patch and changes
-  node tool/release.mjs --patch --notes "Changes"      Test, bump, push and release
+  node tool/release.mjs --patch --notes "Changes"      Test, bump, push and release (Android also tags for GitHub)
   node tool/release.mjs --resume --notes "Changes"     Finish the current pushed release
   node tool/release.mjs --status                       Read current build and group states
   node tool/release.mjs --prepare-tools                Cache workflow SDKs
@@ -66,6 +68,7 @@ export function nextPatch(current, playNext, appleHighest) {
 }
 
 const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+const github = githubReleases(git);
 let buildEnv;
 const run = (cmd, ...args) => {
   try { execFileSync(cmd, args, { cwd: dir, stdio: 'inherit', env: buildEnv }); }
@@ -147,7 +150,7 @@ function buildIos(key, target, check) {
     '-exportOptionsPlist', 'ios/TestFlightExportOptions.plist', ...auth);
 }
 
-async function report(target, play, apple, sha) {
+async function report(target, play, apple, sha, waitForGithub = false) {
   let ok = true;
   if (play) {
     try {
@@ -157,6 +160,12 @@ async function report(target, play, apple, sha) {
         row.track === 'beta' && row.lifecycle === 'RELEASE_LIFECYCLE_STATE_IN_REVIEW'));
     } catch (error) {
       console.error('Google Play', error.message);
+      ok = false;
+    }
+    try {
+      console.log('GitHub Release', await github.downloadUrl(target, sha, waitForGithub && sleep));
+    } catch (error) {
+      console.error('GitHub Release', error.message);
       ok = false;
     }
   }
@@ -175,7 +184,7 @@ async function report(target, play, apple, sha) {
   }
   try {
     console.log('Hosted CI for', sha, execFileSync('gh', ['run', 'list', '--repo', 'Niek/doorbell-companion', '--commit', sha,
-      '--json', 'status,conclusion,name,url'], { encoding: 'utf8', stdio: 'pipe' }).trim());
+      '--json', 'status,conclusion,name,headBranch,url'], { encoding: 'utf8', stdio: 'pipe' }).trim());
   } catch { console.warn('Check hosted CI for ' + sha); }
   if (!ok) throw Error('Some destinations are incomplete or unverified. Check the report before resuming.');
 }
@@ -221,7 +230,8 @@ async function main(opts) {
   }
   const android = opts.android ? play.plan(play.tracks(), target) : null;
   const ios = opts.ios ? await apple.inspect(target) : null;
-  console.log('Release plan', { target, android, ios: ios?.state, workflow: workflowVersions(root) });
+  const tag = opts.android ? github.plan(target, patch ? null : bumpCommit) : null;
+  console.log('Release plan', { target, android, github: tag, ios: ios?.state, workflow: workflowVersions(root) });
   if (ios && !['ABSENT','PROCESSING','VALID'].includes(ios.state)) throw Error('Review failed Apple upload before proceeding');
   if (android?.upload && !patch && play.nextCode() > target.build) throw Error('Play build number already used. Check Play Console.');
   if (opts.dry) return;
@@ -254,7 +264,15 @@ async function main(opts) {
     check();
     await apple.distribute(target, groups, opts.test || opts.notes);
   }
-  await report(target, opts.android && play, opts.ios && apple, releaseCommit);
+  let pushedTag = false;
+  if (android) {
+    try { pushedTag = await github.publish(target, releaseCommit, opts.notes, play, check); }
+    catch (error) {
+      console.error('GitHub Release:', error.message);
+      process.exitCode = 1;
+    }
+  }
+  await report(target, opts.android && play, opts.ios && apple, releaseCommit, pushedTag);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

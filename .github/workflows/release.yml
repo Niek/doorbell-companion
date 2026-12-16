@@ -1,0 +1,41 @@
+name: GitHub Release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    if: github.event.created
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      APK: Doorbell-Companion.apk
+    steps:
+      - name: Check the draft and download the Play APK
+        run: |
+          gh release view "$GITHUB_REF_NAME" --json isDraft,targetCommitish,assets |
+            jq -e '.isDraft and .targetCommitish == env.GITHUB_SHA and
+              (.assets | length == 1 and .[0].name == env.APK and .[0].state == "uploaded")'
+          gh release download "$GITHUB_REF_NAME" --pattern "$APK"
+
+      - name: Verify the Play signature, package, version and build
+        run: |
+          tools=$(printf '%s\n' "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$tools/apksigner" verify --print-certs "$APK" > signer.txt
+          grep -Fx 'Signer #1 certificate SHA-256 digest: 8eaf026a71d155e5ccbc3e8388fe38c494fec72faaea08077430afa84cd2e34d' signer.txt
+          gh api "repos/$GH_REPO/contents/app/pubspec.yaml?ref=$GITHUB_SHA" -H 'Accept: application/vnd.github.raw+json' > pubspec.yaml
+          version=$(sed -n 's/^version: //p' pubspec.yaml)
+          test "v${version%+*}" = "$GITHUB_REF_NAME"
+          "$tools/aapt2" dump badging "$APK" > badging.txt
+          grep -F "package: name='nl.niek.doorbellcompanion' versionCode='${version#*+}' versionName='${version%+*}'" badging.txt
+
+      - name: Publish the verified draft
+        run: |
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha)" = "$GITHUB_SHA"
+          gh release edit "$GITHUB_REF_NAME" --draft=false

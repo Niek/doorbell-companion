@@ -1,10 +1,78 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { app, checkRelay, nextPatch, options, parseVersion } from './release.mjs';
+import { githubReleases } from './release/github.mjs';
 import { playStore } from './release/play.mjs';
 import { testFlight } from './release/testflight.mjs';
 
 const target = { version: '0.1.4', build: 5, previous: 4 };
+
+test('wait for the universal APK for this build and reject ambiguous signing keys', async () => {
+  const universal = { generatedUniversalApk: { downloadId: 'universal' } };
+  const responses = [[], [{}], [universal], [universal, universal]];
+  const play = playStore(app, args => {
+    assert.equal(args[args.indexOf('--version-code') + 1], '5');
+    if (args[2] === 'list') return JSON.stringify({ generatedApks: responses.shift() });
+    assert.deepEqual(args.slice(2, 8), ['download', 'universal', '--version-code', '5', '--dest', 'file.apk']);
+    return 'downloaded';
+  });
+  const download = () => play.downloadApk(target, 'file.apk', () => {});
+  assert.equal(await download(), 'downloaded');
+  await assert.rejects(download, /Multiple Play signing keys/);
+  await assert.rejects(download, /universal APK/);
+});
+
+test('release tags are read-only in preview and cannot be moved on resume', () => {
+  assert.deepEqual(githubReleases(() => '').plan(target, null), { tag: 'v0.1.4', push: true });
+  const git = command => { assert.equal(command, 'ls-remote'); return 'abc\trefs/tags/v0.1.4'; };
+  const github = githubReleases(git);
+  assert.equal(github.plan(target, 'abc').push, false);
+  assert.throws(() => github.plan(target, 'def'), /Unexpected existing tag/);
+  assert.throws(() => github.plan(target, null), /Unexpected existing tag/);
+});
+
+test('stage the Play APK before tagging, reuse a draft and never replace existing assets', async () => {
+  const calls = [];
+  let remote = '', draft;
+  const git = (command, ...args) => {
+    if (command === 'ls-remote') return remote;
+    assert.deepEqual([command, ...args], ['push', '--no-follow-tags', 'origin', 'abc:refs/tags/v0.1.4']);
+    calls.push('push');
+  };
+  const release = (command, tag, ...args) => {
+    assert.equal(tag, 'v0.1.4');
+    if (command === 'view') {
+      if (!draft) throw Object.assign(Error(), { stderr: 'release not found\n' });
+      return JSON.stringify(draft);
+    }
+    assert.ok(args[0].endsWith('/Doorbell-Companion.apk'));
+    if (command === 'create') assert.deepEqual(args.slice(1, 4), ['--draft', '--target', 'abc']);
+    calls.push(command);
+  };
+  const play = { downloadApk: () => calls.push('download') };
+  const github = githubReleases(git, release);
+  const publish = () => github.publish(target, 'abc', 'Notes', play, () => calls.push('guard'));
+  await publish();
+  assert.deepEqual(calls.splice(0), ['download', 'guard', 'create', 'guard', 'push']);
+  draft = { isDraft: true, targetCommitish: 'abc', assets: [] };
+  await publish();
+  assert.deepEqual(calls.splice(0), ['download', 'guard', 'upload', 'guard', 'push']);
+  draft.assets = [{ name: 'Doorbell-Companion.apk', state: 'uploaded' }];
+  await publish();
+  assert.deepEqual(calls.splice(0), ['guard', 'push']);
+  remote = 'abc\trefs/tags/v0.1.4';
+  await assert.rejects(github.downloadUrl(target, 'abc'), /still a draft/);
+  const url = 'https://example.com/Doorbell-Companion.apk';
+  assert.equal(await github.downloadUrl(target, 'abc', () => {
+    draft.isDraft = false;
+    draft.assets[0].url = url;
+  }), url);
+  await publish();
+  draft.isDraft = true;
+  draft.targetCommitish = 'def';
+  await assert.rejects(publish(), /existing GitHub release/);
+  assert.deepEqual(calls, []);
+});
 
 test('an explicit mode is required and conflicting modes fail closed', () => {
   for (const args of [[], ['--resume', '--patch'], ['--android', '--ios', '--patch'],

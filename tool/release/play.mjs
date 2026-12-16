@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 function gplay(args) {
   try {
@@ -14,6 +15,18 @@ export function playStore(app, run = gplay) {
   const json = (...args) => JSON.parse(call(...args, '--output', 'json'));
   const tracks = () => json('tracks', 'list').tracks;
   const releases = (list, track) => list.find(t => t.track === track)?.releases ?? [];
+
+  async function downloadApk(target, dest, wait = sleep) {
+    const version = ['--version-code', String(target.build)];
+    for (const delay of [0, 10000, 20000, 30000]) {
+      if (delay) await wait(delay);
+      const { generatedApks = [] } = json('releases', 'generated', 'list', ...version);
+      if (generatedApks.length > 1) throw Error('Multiple Play signing keys. Review the APK signing certificate.');
+      const id = generatedApks[0]?.generatedUniversalApk?.downloadId;
+      if (id) return call('releases', 'generated', 'download', id, ...version, '--dest', dest);
+    }
+    throw Error('Play has not generated a universal APK yet. Check Play before resuming.');
+  }
 
   function nextCode() {
     run(['auth', 'status', ...account]);
@@ -91,5 +104,5 @@ export function playStore(app, run = gplay) {
       return row;
     });
   }
-  return { nextCode, tracks, plan, publish, status };
+  return { nextCode, tracks, plan, publish, status, downloadApk };
 }

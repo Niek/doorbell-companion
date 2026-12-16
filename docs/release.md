@@ -1,6 +1,6 @@
 # Releasing Doorbell Companion
 
-Run [the release script](../tool/release.mjs) from the repository root on macOS with Node.js 22 or later. It has no npm dependencies. Routine releases target Google Play Internal and Open testing (`beta`) and TestFlight Internal and Private Beta. The script leaves production, store listings, tester lists and public invitation settings alone.
+Run [the release script](../tool/release.mjs) from the repository root on macOS with Node.js 22 or later. It has no npm dependencies. Routine releases target Google Play Internal and Open testing (`beta`), a public APK on GitHub Releases and TestFlight Internal and Private Beta. The script leaves store production tracks, listings, tester lists and public invitation settings alone.
 
 The existing [app/release.mjs](../app/release.mjs) remains available for manual version bumps, `--check`, `--skip-build`, `--no-wait` and `--retry-ios-upload`. Use one release path at a time. Never start a second patch for a partially published build.
 
@@ -24,6 +24,7 @@ The script requires a clean checkout of the latest `main` or a detached worktree
 
 - **Google Play** — Build a fresh AAB, check package, version, signature and pinned upload certificate, preview the upload and publish to Internal. Check the promotion plan before replacing Open testing. Unexpected releases and changes that would cancel a pending review stop the run.
 - **TestFlight** — Archive with automatic signing, verify the signature, bundle, team and version, then upload with the [export options](../app/ios/TestFlightExportOptions.plist). Allow ten minutes for processing. The script uses the app’s current encryption declaration, fills missing en-GB What to Test, enables notifications, assigns Private Beta and submits for review when ready. Internal must contain the build and reach `IN_BETA_TESTING`.
+- **GitHub Releases** — After store submissions, Android releases use `gplay releases generated` to download [Google Play’s signed universal APK](https://support.google.com/googleplay/android-developer/answer/9842756). The script stages it and the public release notes in a draft, then pushes a lightweight `vX.Y.Z` tag on the version commit. The [tag workflow](../.github/workflows/release.yml) checks the draft, Play certificate, package, version and build before publishing. The APK can go live while store review is pending. An iOS-only release skips this step.
 
 ## Check or resume
 
@@ -37,10 +38,14 @@ After an interruption, check the exact version and build before retrying. A new 
 
 The report separates hosted CI for the version commit from store states. A nonzero exit can mean that verification is incomplete. Play’s `completed` rollout can still be waiting for review. If the lifecycle response is empty, quota-limited or inconclusive, open Doorbell Companion in Play Console and check the Internal track or Publishing overview. Avoid repeated queries. Check Play Open testing availability separately before announcing it. TestFlight uses the existing Private Beta group.
 
+Check [GitHub Releases](https://github.com/Niek/doorbell-companion/releases) and the tag workflow separately. Verify the exact tag and download `Doorbell-Companion.apk`. The [latest APK link](https://github.com/Niek/doorbell-companion/releases/latest/download/Doorbell-Companion.apk) works after the first publication.
+
+If Play has not generated the universal APK yet, wait and resume. The script reuses a matching draft and pushes a missing tag on the original version commit. A tag alone cannot supply the APK. For a failed tag workflow, fix the cause and rerun the original job. Never move a published tag.
+
 ## Set up the release Mac
 
-- Install Git, GitHub CLI, Xcode, CocoaPods, the Android SDK and `gplay` (tested with 2.9.0). Configure Git push access, GitHub CLI and the Play publisher profile named in the script. Store signing credentials outside Git. Keep private key files readable only by the owner.
-- Restore `app/android/key.properties` and `app/android/upload-keystore.jks`. Confirm the SHA-256 pin against the **upload key** in Play Console before updating it after a key rotation. CI’s debug-signed APKs cannot be used for Play.
+- Install Git, GitHub CLI, Xcode, CocoaPods, the Android SDK and `gplay` (tested with 2.9.0). Configure Git push access, GitHub CLI with release write access and the Play publisher profile named in the script. GitHub Actions uses only its built-in token. Store signing credentials outside Git. Keep private key files readable only by the owner.
+- Restore `app/android/key.properties` and `app/android/upload-keystore.jks`. Confirm the SHA-256 pin against the **upload key** in Play Console before updating it after a key rotation. The tag workflow separately pins the **app signing certificate** that Play uses for installed APKs. Review that pin if Play rotates its signing key.
 - Use automatic signing for the Doorbell Companion App ID with Push Notifications enabled. Place the team App Manager key in `~/.config/doorbell-companion/testflight/AuthKey_<key ID>.p8` with `ASC_KEY_ID` and `ASC_ISSUER_ID` in the adjacent `config` file. Revisit the encryption declaration if the app’s use of encryption changes.
 - Run `node tool/release.mjs --prepare-tools` to warm the cache. Releases also do this automatically before building. Flutter and Java versions come from [Android CI](../.github/workflows/android-apk.yml). The script reuses matching installations or caches the Flutter tag and checksum-verified Temurin JDK under `~/Library/Caches/companion-release`. Flutter uses isolated settings for release builds. Resolve any incompatible legacy `~/.flutter_settings` manually.
 

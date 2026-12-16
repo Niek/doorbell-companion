@@ -29,22 +29,24 @@ Use the isolated Fly Home Assistant instance for sign-in, camera playback, and p
 
 ## GitHub Actions
 
-Workflows use path filters so pushes and pull requests only run jobs for the area they touch (both also support manual `workflow_dispatch`).
+Path filters apply to branch pushes and pull requests. The Android APK and Worker workflows also support manual `workflow_dispatch`.
 
-- [Android APK](.github/workflows/android-apk.yml) runs `flutter analyze`, builds a release-mode APK, and uploads `app-release.apk` as an artifact when `app/**` changes.
+- [Android APK](.github/workflows/android-apk.yml) runs analysis and tests and uploads a debug-signed CI artifact. Never distribute this APK to users.
+- [GitHub Release](.github/workflows/release.yml) runs on new `vX.Y.Z` tags. It verifies the staged APK's Play signing certificate, package, version and build before publishing the draft.
 - [Deploy Worker](.github/workflows/worker-deploy.yml) runs the Worker unit tests and a Wrangler `--dry-run` check on PRs and pushes when `worker/**` changes, and deploys the production `doorbell-companion` Worker on pushes to `main`. The workflow uses the Worker-scoped GitHub Actions secret `CLOUDFLARE_WORKER_DEPLOY_TOKEN`. Firebase and APNs credentials are runtime secrets in Cloudflare. [Relay setup](worker/README.md)
 
 ## Release a new version
 
-When asked to **release a new version**, publish to **Internal testing** and **Open testing** (`beta`) on Google Play, and distribute to **Internal** and **Private Beta** on TestFlight. Follow both platforms unless the request specifies a narrower scope.
+When asked to **release a new version**, publish to **Internal testing** and **Open testing** (`beta`) on Google Play, publish the Android APK on **GitHub Releases**, and distribute to **Internal** and **Private Beta** on TestFlight. Follow both platforms unless the request specifies a narrower scope. An iOS-only release skips tagging and GitHub publication.
 
-The Mac is usually locked, so routine releases finish with store-side API verification. Only check native TestFlight or install on a device when specifically requested and the device is accessible.
+The Mac is usually locked, so verify releases through the store and GitHub APIs. Only check native TestFlight or install on a device when specifically requested and the device is accessible.
 
 1. **Update the checkout.** Run `git switch main && git pull --ff-only origin main`. If there are unrelated changes, fetch `origin/main` and use a clean, detached worktree at that exact commit. For Android, copy the Git-ignored `app/android/key.properties` and `app/android/upload-keystore.jks` into it.
 2. **Preview the release.** Read the [release guide](docs/release.md), unset custom relay URLs in the environment and Gradle properties, then run `node tool/release.mjs --dry-run` from the root on macOS with Node.js 22+. Review the changes, planned version and build, and the encryption declaration in [the script](tool/release.mjs). Use `--android` or `--ios` throughout for single-platform delivery. New patches still check both stores for a shared build number.
-3. **Publish an authorised patch.** Run `node tool/release.mjs --patch --notes "…"` with concise English (UK) notes of at most 500 characters. The script bumps the version, runs Flutter analysis and tests plus the C motion tests, pushes the version commit, then signs and publishes. Stop before replacing unexpected builds or cancelling a pending review.
+3. **Publish an authorised patch.** Run `node tool/release.mjs --patch --notes "…"` with concise English (UK) notes of at most 500 characters. The script bumps the version, runs Flutter analysis and tests plus the C motion tests, pushes the version commit, then signs and publishes. After the requested store submissions, Android releases stage the Play-signed universal APK and public notes in a GitHub draft, then push `vX.Y.Z` on the version commit. This publishes the APK even if store review is still pending. Never move or force-push a release tag. Stop before replacing unexpected builds or cancelling a pending review.
 4. **Recover an interrupted release.** Check `node tool/release.mjs --status` and `node tool/release.mjs --resume --dry-run`. Confirm the exact build and any pending uploads before running `node tool/release.mjs --resume --notes "Original release notes"`. Never start another patch for a partial release. A fresh upload requires the original version commit at the tip of `main`. Do not run the [manual script](app/release.mjs) alongside this workflow.
 5. **Verify each requested destination.** Report the exact version, build and actual store state. Report hosted CI for the version commit separately. A nonzero exit can mean verification is incomplete even after a successful upload.
+   - **GitHub Releases** requires the tag on the version commit, a successful tag workflow and a published release with a downloadable `Doorbell-Companion.apk`. Include its download link. If the tag exists but publishing failed, fix the cause and rerun the failed job on the original tag run.
    - **Google Play** requires a `completed` rollout for the exact code on both tracks. Check the script’s `lifecycle` field for each. Internal must be published. Open testing may be in review or published. If results are missing or quota-limited, check the Internal track or **Publishing overview** in Play Console instead of polling. Use **Send for review** if Open testing still needs submission unless quick checks indicate automatic submission. Confirm availability before announcing it. [Google Play publishing guide](https://support.google.com/googleplay/android-developer/answer/9859654)
    - **TestFlight** requires a `VALID` build in both groups, matching encryption, en-GB test notes and automatic notifications. Confirm **Internal** is `IN_BETA_TESTING` and report whether **Private Beta** is awaiting review, in review, approved or available to testers.
 
