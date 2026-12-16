@@ -8,6 +8,33 @@ final class RunnerTests: XCTestCase {
   private let ring = "r20261216113200987654123456"
 
   @MainActor
+  func testAudioRequiresBothPickupAndActivationInEitherOrder() throws {
+    let suite = "nl.niek.doorbellcompanion.test.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let home = HomeAssistant(defaults: defaults, loadStoredCredentials: { nil },
+                             saveStoredCredentials: { _ in }, deleteStoredCredentials: {})
+    let bell = Doorbell(camera: "camera.front", name: "Front", triggers: [], talkback: true)
+    let session = RTCAudioSession.sharedInstance()
+    XCTAssertTrue(session.useManualAudio)
+    for activateFirst in [true, false] {
+      let call = CameraCall(bell: bell, home: home)
+      if activateFirst { call.setAudioActive(true) } else { call.answer() }
+      XCTAssertFalse(session.isAudioEnabled)
+      if activateFirst { call.answer() } else { call.setAudioActive(true) }
+      XCTAssertTrue(session.isAudioEnabled)
+      call.setMuted(true)
+      XCTAssertTrue(session.isAudioEnabled)
+      call.setAudioActive(false)
+      XCTAssertFalse(session.isAudioEnabled)
+      call.setAudioActive(true)
+      XCTAssertTrue(session.isAudioEnabled)
+      call.close()
+      XCTAssertFalse(session.isAudioEnabled)
+    }
+  }
+
+  @MainActor
   func testMuteDetachesOnlyTalkbackAndUnmuteRestoresIt() async throws {
     // Negotiate locally with the app's manual audio session still inactive.
     let session = RTCAudioSession.sharedInstance()

@@ -1,0 +1,107 @@
+package nl.niek.doorbellcompanion
+
+import android.app.NotificationManager
+import android.media.AudioManager
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class CallPlaybackTest {
+    private fun playback(
+        answered: Boolean = false,
+        visible: Boolean = true,
+        hasAudio: Boolean = true,
+        ringer: Int = AudioManager.RINGER_MODE_NORMAL,
+        ringtone: Boolean = true,
+        filter: Int = NotificationManager.INTERRUPTION_FILTER_ALL,
+        throughDnd: Boolean = false,
+        mode: Int = AudioManager.MODE_NORMAL,
+        music: Boolean = false,
+    ) = CallPlayback.requested(answered, visible, hasAudio) {
+        CallPlayback.previewAllowed(ringer, ringtone, filter, throughDnd, mode, music)
+    }
+
+    @Test fun onlyPreviewVisibleCallsWithVisitorAudio() {
+        assertEquals(CallPlayback.PREVIEW, playback())
+        assertEquals(CallPlayback.OFF, playback(visible = false))
+        assertEquals(CallPlayback.OFF, playback(hasAudio = false))
+    }
+
+    @Test fun silentVibrateAndNoRingtoneOnlySuppressPreview() {
+        for (ringer in listOf(AudioManager.RINGER_MODE_SILENT, AudioManager.RINGER_MODE_VIBRATE)) {
+            assertEquals(CallPlayback.OFF, playback(ringer = ringer))
+            assertEquals(CallPlayback.ANSWERED, playback(ringer = ringer, answered = true))
+        }
+        assertEquals(CallPlayback.OFF, playback(ringtone = false))
+        assertEquals(CallPlayback.ANSWERED, playback(ringtone = false, answered = true))
+    }
+
+    @Test fun priorityOverrideStillRespectsVibrateAndTotalSilence() {
+        val priority = NotificationManager.INTERRUPTION_FILTER_PRIORITY
+        assertEquals(CallPlayback.OFF, playback(filter = priority))
+        assertEquals(CallPlayback.PREVIEW, playback(filter = priority, throughDnd = true))
+        assertEquals(CallPlayback.OFF, playback(filter = priority, throughDnd = true, ringer = AudioManager.RINGER_MODE_VIBRATE))
+        for (filter in listOf(NotificationManager.INTERRUPTION_FILTER_NONE, NotificationManager.INTERRUPTION_FILTER_ALARMS)) {
+            assertEquals(CallPlayback.OFF, playback(filter = filter, throughDnd = true))
+            assertEquals(CallPlayback.ANSWERED, playback(filter = filter, answered = true))
+        }
+    }
+
+    @Test fun previewLeavesOtherCallsAndMusicAlone() {
+        for (mode in listOf(AudioManager.MODE_IN_CALL, AudioManager.MODE_IN_COMMUNICATION, AudioManager.MODE_RINGTONE)) {
+            assertEquals(CallPlayback.OFF, playback(mode = mode))
+        }
+        assertEquals(CallPlayback.OFF, playback(music = true))
+    }
+
+    @Test fun pickupAndReconnectDoNotConsultPreviewSettings() {
+        val result = CallPlayback.requested(answered = true, visible = false, hasAudio = false) {
+            error("Ringer settings must never gate an answered call")
+        }
+        assertEquals(CallPlayback.ANSWERED, result)
+    }
+
+    @Test fun deniedPreviewDoesNotOwnAudioAndPickupRequestsFocusAgain() {
+        val requests = mutableListOf<CallPlayback>()
+        val releases = mutableListOf<CallPlayback>()
+        val focus = CallAudioFocus(
+            request = { requests.add(it); it == CallPlayback.ANSWERED },
+            release = { releases.add(it) },
+        )
+        focus.update(CallPlayback.PREVIEW)
+        assertEquals(false, focus.audible)
+        assertEquals(CallPlayback.OFF, focus.playback)
+        focus.update(CallPlayback.ANSWERED)
+        assertEquals(true, focus.audible)
+        focus.update(CallPlayback.ANSWERED)
+        focus.update(CallPlayback.OFF)
+        assertEquals(listOf(CallPlayback.PREVIEW, CallPlayback.ANSWERED), requests)
+        assertEquals(listOf(CallPlayback.ANSWERED), releases)
+    }
+
+    @Test fun interruptedPreviewReleasesRouteAndIgnoresLateGain() {
+        val releases = mutableListOf<CallPlayback>()
+        val focus = CallAudioFocus({ true }, { releases.add(it) })
+        focus.update(CallPlayback.PREVIEW)
+        assertEquals(true, focus.audible)
+        focus.onChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK)
+        focus.onChange(AudioManager.AUDIOFOCUS_GAIN)
+        assertEquals(false, focus.audible)
+        assertEquals(listOf(CallPlayback.PREVIEW), releases)
+    }
+
+    @Test fun pickupReplacesPreviewAndResumesAfterTransientInterruption() {
+        val releases = mutableListOf<CallPlayback>()
+        val focus = CallAudioFocus({ true }, { releases.add(it) })
+        focus.update(CallPlayback.PREVIEW)
+        focus.update(CallPlayback.ANSWERED)
+        focus.onChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+        assertEquals(false, focus.audible)
+        assertEquals(listOf(CallPlayback.PREVIEW), releases)
+        focus.onChange(AudioManager.AUDIOFOCUS_GAIN)
+        assertEquals(true, focus.audible)
+        focus.onChange(AudioManager.AUDIOFOCUS_LOSS)
+        focus.update(CallPlayback.OFF)
+        assertEquals(false, focus.audible)
+        assertEquals(listOf(CallPlayback.PREVIEW, CallPlayback.ANSWERED), releases)
+    }
+}

@@ -81,6 +81,7 @@ object WebRtcEngine {
     lateinit var factory: PeerConnectionFactory
         private set
     private lateinit var adm: JavaAudioDeviceModule
+    internal val microphone = MicrophoneCapture(PeerConnection::setAudioRecording)
 
     fun isReady(): Boolean = initialized
 
@@ -161,6 +162,7 @@ class HomeAssistantRemote(
     @Volatile private var ringSnapshotListener: ((Bitmap) -> Unit)? = null,
 ) {
     @Volatile private var onVideo: (VideoTrack) -> Unit = {}
+    @Volatile private var onAudioAvailable: () -> Unit = {}
     @Volatile private var status: (String) -> Unit = {}
     @Volatile private var onMicState: (Boolean) -> Unit = {}
     @Volatile private var onSnapshot: (Bitmap) -> Unit = {}
@@ -198,7 +200,8 @@ class HomeAssistantRemote(
     private var peer: PeerConnection? = null
     private var audioTransceiver: RtpTransceiver? = null
     private var dataChannel: DataChannel? = null
-    private var remoteAudio: AudioTrack? = null
+    @Volatile private var remoteAudio: AudioTrack? = null
+    private var listening = false
     private var localAudio: AudioTrack? = null
     private var audioSource: AudioSource? = null
 
@@ -257,6 +260,7 @@ class HomeAssistantRemote(
 
     fun attachListeners(
         videoListener: (VideoTrack) -> Unit,
+        audioListener: () -> Unit,
         statusListener: (String) -> Unit,
         failureListener: (Failure) -> Unit,
         micStateListener: (Boolean) -> Unit = {},
@@ -264,6 +268,7 @@ class HomeAssistantRemote(
         ringSnapshotListener: ((Bitmap) -> Unit)? = null,
     ) {
         onVideo = videoListener
+        onAudioAvailable = audioListener
         status = statusListener
         onFailure = failureListener
         onMicState = micStateListener
@@ -673,10 +678,13 @@ class HomeAssistantRemote(
                 override fun onTrack(transceiver: RtpTransceiver) {
                     when (transceiver.mediaType) {
                         MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO -> {
-                            val audioTrack = transceiver.receiver.track() as? AudioTrack
+                            val audioTrack = transceiver.receiver.track() as? AudioTrack ?: return
+                            // Receivers start enabled. Never leak a preview from a background prewarm.
+                            audioTrack.setEnabled(false)
                             schedule {
                                 remoteAudio = audioTrack
-                                remoteAudio?.setEnabled(answered)
+                                audioTrack.setEnabled(listening)
+                                onAudioAvailable()
                             }
                         }
                         MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO -> {
@@ -707,6 +715,9 @@ class HomeAssistantRemote(
             }) ?: error("Could not create PeerConnection")
 
             peer = connection
+            // Negotiating SEND_RECV can start capture even with no local track.
+            // Disable input before adding streams without touching playout.
+            updateMicrophone()
             val audioDirection = if (HomeAssistantAuth.supportsTwoWayAudio(context, cameraEntityId)) {
                 RtpTransceiver.RtpTransceiverDirection.SEND_RECV
             } else {
@@ -830,13 +841,22 @@ class HomeAssistantRemote(
         )
     }
 
+    fun hasVisitorAudio(): Boolean = remoteAudio != null
+
+    fun setListening(enabled: Boolean) {
+        schedule {
+            listening = enabled
+            remoteAudio?.setEnabled(enabled)
+            updateMicrophone()
+        }
+    }
+
     fun answer(allowMicrophone: Boolean) {
         answered = true
         ringSnapshotListener = null
         if (!needsSnapshot()) cancelSnapshotCalls()
         microphoneAllowed = allowMicrophone
         schedule {
-            remoteAudio?.setEnabled(true)
             if (remoteDescriptionSet) {
                 applyAnsweredAudioState()
             }
@@ -845,30 +865,39 @@ class HomeAssistantRemote(
 
     fun setMicMuted(muted: Boolean) {
         micMuted = muted
-        schedule { localAudio?.setEnabled(!muted) }
+        schedule { updateMicrophone() }
     }
 
     fun isMicAttached(): Boolean = micAttached
 
+    private fun updateMicrophone() {
+        val connection = peer ?: return
+        val attached = micAttached && microphoneAllowed && listening && !closed
+        val muted = micMuted
+        localAudio?.setEnabled(answered && attached && !muted)
+        WebRtcEngine.microphone.update(connection, answered, attached, muted)
+    }
+
+    private fun setMicAttached(attached: Boolean) {
+        micAttached = attached
+        updateMicrophone()
+        onMicState(attached)
+    }
+
     private fun applyAnsweredAudioState() {
-        remoteAudio?.setEnabled(true)
         val haTwoWay = HomeAssistantAuth.supportsTwoWayAudio(context, cameraEntityId)
         if (!haTwoWay || !serverAcceptsMic) {
-            micAttached = false
-            onMicState(false)
+            setMicAttached(false)
             reportStatus("Connected • Live audio (1-way)")
             return
         }
         if (!microphoneAllowed) {
-            micAttached = false
-            onMicState(false)
+            setMicAttached(false)
             reportStatus("Connected • Live audio (mic off)")
             return
         }
         if (localAudio != null) {
-            localAudio?.setEnabled(!micMuted)
-            micAttached = true
-            onMicState(true)
+            setMicAttached(true)
             reportStatus("Connected • Two-way audio")
             return
         }
@@ -876,23 +905,21 @@ class HomeAssistantRemote(
             val transceiver = audioTransceiver ?: return
             val src = WebRtcEngine.factory.createAudioSource(MediaConstraints())
             val track = WebRtcEngine.factory.createAudioTrack("ha-talkback-mic", src)
+            track.setEnabled(false)
             val attached = transceiver.sender.setTrack(track, true)
             if (attached) {
                 audioSource = src
                 localAudio = track
-                track.setEnabled(!micMuted)
             } else {
                 try { track.dispose() } catch (_: Exception) {}
                 try { src.dispose() } catch (_: Exception) {}
             }
-            micAttached = attached
-            onMicState(attached)
+            setMicAttached(attached)
             Log.i("DoorbellCompanion", "HA talkback microphone attached: $attached")
             reportStatus(if (attached) "Connected • Two-way audio" else "Connected • Live audio (1-way)")
         } catch (e: Exception) {
             Log.w("DoorbellCompanion", "HA microphone attach failed: ${e.javaClass.simpleName}")
-            micAttached = false
-            onMicState(false)
+            setMicAttached(false)
             reportStatus("Connected • Live audio")
         }
     }
@@ -987,7 +1014,7 @@ class HomeAssistantRemote(
         try {
             executor.execute {
                 try {
-                    localAudio?.setEnabled(false)
+                    updateMicrophone()
                     ws?.close(1000, null)
                     racingSockets.forEach { if (it !== ws) it.cancel() }
                     racingSockets.clear()

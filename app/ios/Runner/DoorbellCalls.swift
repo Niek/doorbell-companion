@@ -280,7 +280,6 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
   private var timeout: Task<Void, Never>?
   private var prewarmBackgroundTask: UIBackgroundTaskIdentifier = .invalid
   private weak var cameraView: CameraCallViewController?
-  private var audioActive = false
   private(set) var pushToken: String?
   var tokenChanged: (() -> Void)?
 
@@ -441,7 +440,7 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
     configureAudioSession()
     do {
       try AVAudioSession.sharedInstance().setActive(true)
-      setAudioActive(true)
+      media.setAudioActive(true)
     } catch {
       NSLog("Doorbell Companion test audio: %@", error.localizedDescription)
     }
@@ -456,8 +455,7 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
   }
 
   private func makeMedia(_ bell: Doorbell, workerTimeMs: Int64? = nil, eventTimeMs: Int64? = nil) -> CameraCall {
-    CameraCall(bell: bell, home: home, audioReady: { [weak self] in self?.audioActive == true },
-               workerTimeMs: workerTimeMs, eventTimeMs: eventTimeMs)
+    CameraCall(bell: bell, home: home, workerTimeMs: workerTimeMs, eventTimeMs: eventTimeMs)
   }
 
   func showCameraIfReady() {
@@ -523,11 +521,11 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
 
   func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
     RTCAudioSession.sharedInstance().audioSessionDidActivate(audioSession)
-    setAudioActive(true)
+    active?.media.setAudioActive(true)
   }
 
   func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {
-    setAudioActive(false)
+    active?.media.setAudioActive(false)
     RTCAudioSession.sharedInstance().audioSessionDidDeactivate(audioSession)
   }
 
@@ -539,12 +537,6 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
     } catch {
       NSLog("Doorbell Companion audio: %@", error.localizedDescription)
     }
-  }
-
-  private func setAudioActive(_ active: Bool) {
-    audioActive = active
-    RTCAudioSession.sharedInstance().isAudioEnabled = active
-    self.active?.media.updateMicrophone()
   }
 
   private func toggleActiveMute() {
@@ -598,7 +590,6 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
     cameraView?.dismiss(animated: true)
     cameraView = nil
     self.active = nil
-    setAudioActive(false)
     if !active.usesCallKit {
       try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }

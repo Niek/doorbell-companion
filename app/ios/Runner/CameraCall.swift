@@ -12,7 +12,7 @@ private final class NoOpVideoEncoderFactory: NSObject, RTCVideoEncoderFactory {
 final class CameraCall: NSObject, RTCPeerConnectionDelegate {
   let bell: Doorbell
   private let home: HomeAssistant
-  private let audioReady: () -> Bool
+  private var audioActive = false
   private static let factory = RTCPeerConnectionFactory(
     encoderFactory: NoOpVideoEncoderFactory(),
     decoderFactory: RTCDefaultVideoDecoderFactory()
@@ -57,13 +57,11 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
   init(
     bell: Doorbell,
     home: HomeAssistant,
-    audioReady: @escaping () -> Bool,
     workerTimeMs: Int64? = nil,
     eventTimeMs: Int64? = nil
   ) {
     self.bell = bell
     self.home = home
-    self.audioReady = audioReady
     super.init()
     let wallMs = Int64(Date().timeIntervalSince1970 * 1000)
     NSLog("Doorbell Companion timing: push_received elapsed_ms=0 wall_ms=%lld event_ms=%lld worker_ms=%lld",
@@ -392,12 +390,24 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
   func answer() {
     answered = true
     mark("answered")
+    updateAudioSession()
+  }
+
+  func setAudioActive(_ active: Bool) {
+    audioActive = active
+    updateAudioSession()
+  }
+
+  private func updateAudioSession() {
+    // The iOS audio unit handles both input and output. CallKit activation
+    // alone must never start it for a still-ringing call.
+    RTCAudioSession.sharedInstance().isAudioEnabled = answered && audioActive
     updateMicrophone()
   }
 
   func updateMicrophone() {
     let authorized = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
-    canMute = answered && bell.talkback && acceptsAudio && authorized && audioReady() && audioSender != nil
+    canMute = answered && audioActive && bell.talkback && acceptsAudio && authorized && audioSender != nil
     if canMute && !muted && microphone == nil {
       let source = Self.factory.audioSource(with: RTCMediaConstraints(
         mandatoryConstraints: nil, optionalConstraints: nil
@@ -433,6 +443,8 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
     retryTask?.cancel()
     retryTask = nil
     resetConnection()
+    audioActive = false
+    RTCAudioSession.sharedInstance().isAudioEnabled = false
     snapshot = nil
     canRetry = false
     didChange = nil

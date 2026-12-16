@@ -489,6 +489,14 @@ object RingNotification {
         return "allowPriorityChannels=true" in nm.consolidatedNotificationPolicy.toString()
     }
 
+    // Priority DND masks the ringer mode. Even with the channel override,
+    // respect the phone's actual Silent/Vibrate setting.
+    fun effectiveRingerMode(context: Context, throughDnd: Boolean): Int {
+        val mode = context.getSystemService(AudioManager::class.java).ringerMode
+        return if (throughDnd) Settings.Global.getInt(context.contentResolver, Settings.Global.MODE_RINGER, mode)
+        else mode
+    }
+
     /** Opens the system settings for the Doorbell ringtone channel, where its sound is chosen. */
     fun ringtoneSettingsIntent(context: Context): Intent {
         createChannel(context)
@@ -600,16 +608,8 @@ class RingtoneService : Service() {
         }
         startForeground(RingNotification.ID, notification)
 
-        val audio = getSystemService(AudioManager::class.java)
-        // In priority Do Not Disturb, apps are told the ringer is silent and ringtone audio is muted.
-        // If the user let Doorbell calls override Do Not Disturb, follow the ringer mode they set
-        // (Settings.Global.MODE_RINGER keeps it) and ring as an alarm, which priority mode lets through.
         val throughDnd = RingNotification.ringsThroughDnd(this)
-        val ringerMode = if (throughDnd) {
-            Settings.Global.getInt(contentResolver, Settings.Global.MODE_RINGER, audio.ringerMode)
-        } else {
-            audio.ringerMode
-        }
+        val ringerMode = RingNotification.effectiveRingerMode(this, throughDnd)
         val usage = if (throughDnd) AudioAttributes.USAGE_ALARM else AudioAttributes.USAGE_NOTIFICATION_RINGTONE
         if (throughDnd) Log.i("DoorbellCompanion", "Ringing through Do Not Disturb (ringer mode $ringerMode)")
         if (player == null && ringerMode == AudioManager.RINGER_MODE_NORMAL) {
