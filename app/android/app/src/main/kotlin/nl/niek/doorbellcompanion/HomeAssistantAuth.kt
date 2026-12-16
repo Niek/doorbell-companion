@@ -38,8 +38,22 @@ internal fun String.hasMdnsHost(): Boolean =
     toHttpUrlOrNull()?.host?.endsWith(".local", ignoreCase = true) == true
 
 /** A Home Assistant entity that can be triggered with one tap from the call screen. */
-data class ActionInfo(val entityId: String, val name: String, val supportsOpen: Boolean = false) {
+data class ActionInfo(
+    val entityId: String,
+    val name: String,
+    val supportsOpen: Boolean = false,
+    val homeIcon: String? = null,
+) {
     val domain: String get() = entityId.substringBefore('.')
+}
+
+internal class ActionSource(val cameraEntityId: String, private val doorbellName: String) {
+    fun serviceData(action: ActionInfo): Map<String, Any> = buildMap {
+        put("entity_id", action.entityId)
+        if (action.domain == "script") {
+            put("variables", mapOf("camera_entity_id" to cameraEntityId, "doorbell_name" to doorbellName))
+        }
+    }
 }
 
 data class DoorbellInfo(
@@ -110,7 +124,7 @@ object HomeAssistantAuth {
             !p.getString("ha_notify_service", null).isNullOrBlank() &&
             p.getString("ha_push_url", null) == PUSH_RELAY_URL &&
             p.getString("ha_registered_push_token", null) == fcmToken &&
-            p.contains(SYNCED_SUBSCRIPTION)
+            p.getString(SYNCED_SUBSCRIPTION, null) == subscriptionFingerprint(context)
     }
 
     fun getBaseUrl(context: Context): String? = prefs(context).getString("ha_url", null)
@@ -669,6 +683,7 @@ object HomeAssistantAuth {
             actionsJson.put(
                 JSONObject().put("entity_id", action.entityId).put("name", action.name)
                     .put("supports_open", action.supportsOpen)
+                    .put("icon", action.homeIcon)
             )
         }
         editor.putString("ha_actions_available", actionsJson.toString())
@@ -960,7 +975,7 @@ object HomeAssistantAuth {
         return doorbells.sortedBy { it.name.lowercase() }
     }
 
-    private val actionDomains = setOf("lock", "cover", "light", "switch", "button", "input_button", "script")
+    private val actionDomains = setOf("lock", "cover", "light", "switch", "button", "input_button", "script", "automation")
 
     /** Key under which actions shown for every doorbell are stored. */
     const val GLOBAL_ACTIONS = "*"
@@ -975,7 +990,7 @@ object HomeAssistantAuth {
             val name = attributes?.optNonBlankString("friendly_name") ?: entityId
             // LockEntityFeature.OPEN is bit 0: those locks expose the lock.open service.
             val supportsOpen = (attributes?.optInt("supported_features", 0) ?: 0) and 1 != 0
-            actions.add(ActionInfo(entityId, name, supportsOpen))
+            actions.add(ActionInfo(entityId, name, supportsOpen, attributes?.optNonBlankString("icon")))
         }
         return actions.sortedBy { it.name.lowercase() }
     }
@@ -987,7 +1002,7 @@ object HomeAssistantAuth {
             (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
                 val id = o.optNonBlankString("entity_id") ?: return@mapNotNull null
-                ActionInfo(id, o.optString("name", id), o.optBoolean("supports_open", false))
+                ActionInfo(id, o.optString("name", id), o.optBoolean("supports_open", false), o.optNonBlankString("icon"))
             }
         } catch (_: Exception) {
             emptyList()
@@ -1061,12 +1076,28 @@ object HomeAssistantAuth {
     fun serviceFor(action: ActionInfo): Pair<String, String> = when (action.domain) {
         "lock" -> "lock" to (if (action.supportsOpen) "open" else "unlock")
         "cover" -> "cover" to "open_cover"
-        "light", "switch" -> action.domain to "toggle"
+        "light", "switch", "automation" -> action.domain to "toggle"
         "button", "input_button" -> action.domain to "press"
         else -> "script" to "turn_on"
     }
 
-    fun runAction(context: Context, entityId: String) {
+    fun callConnection(context: Context): Pair<String, String> {
+        check(!isPendingDisconnect(context))
+        val token = getAccessToken(context) ?: error("Not authenticated")
+        val urls = endpoints(context)
+        val endpoint = urls.singleOrNull() ?: firstReachableEndpoint(urls, token)
+            ?: error("Could not reach Home Assistant")
+        return endpoint to token
+    }
+
+    fun postCallEvent(context: Context, data: JSONObject) {
+        val (endpoint, token) = callConnection(context)
+        val request = haRequest(endpoint, token, "/api/events/doorbell_companion_call")
+            .post(data.toString().toRequestBody(jsonMedia)).build()
+        cleanupCall(request).use { check(it.isSuccessful) }
+    }
+
+    internal fun runAction(context: Context, entityId: String, source: ActionSource) {
         val action = getAvailableActions(context).firstOrNull { it.entityId == entityId }
             ?: error("This action is no longer available in Home Assistant")
         val (domain, service) = serviceFor(action)
@@ -1076,7 +1107,7 @@ object HomeAssistantAuth {
         val endpoint = candidates.singleOrNull() ?: firstReachableEndpoint(candidates, token)
             ?: error("Could not reach Home Assistant")
         val request = haRequest(endpoint, token, "/api/services/$domain/$service")
-            .post(JSONObject().put("entity_id", entityId).toString().toRequestBody(jsonMedia))
+            .post(JSONObject(source.serviceData(action)).toString().toRequestBody(jsonMedia))
             .build()
         httpClient.newCall(request).execute().use { resp ->
             Log.i("DoorbellCompanion", "Action $domain.$service -> HTTP ${resp.code}")
@@ -1170,7 +1201,7 @@ object HomeAssistantAuth {
                 routes[ringEntity] = "${db.cameraEntityId}|${db.name}"
             }
         }
-        return routes.entries.joinToString(";") { "${it.key}=${it.value}" }
+        return "shared-calls-v2:" + routes.entries.joinToString(";") { "${it.key}=${it.value}" }
     }
 
     fun setupPushAutomation(context: Context, refreshTriggers: Boolean = false): String = synchronized(pushLock) {
@@ -1315,7 +1346,13 @@ object HomeAssistantAuth {
                 else -> error("Could not read the shared Home Assistant automation (HTTP ${resp.code})")
             }
         }
-        if (!refreshTriggers && existing != null) return
+        // Preserve the household's triggers when upgrading the automation from cached settings.
+        if (!refreshTriggers && existing != null) {
+            if (jsonEquals(config.opt("actions"), existing.opt("actions"))) return
+            config.put("triggers", existing.getJSONArray("triggers"))
+            saveAutomation(baseUrl, token, path, config)
+            return
+        }
         val triggers = config.getJSONArray("triggers")
         val ringTriggers = sortedMapOf<String, JSONObject>()
         for (db in getSavedDoorbells(context)) {
@@ -1343,6 +1380,10 @@ object HomeAssistantAuth {
                 it == "id" || jsonEquals(config.opt(it), existing.opt(it))
             }
         ) return
+        saveAutomation(baseUrl, token, path, config)
+    }
+
+    private fun saveAutomation(baseUrl: String, token: String, path: String, config: JSONObject) {
         val request = haRequest(baseUrl, token, path).post(config.toString().toRequestBody(jsonMedia)).build()
         httpClient.newCall(request).execute().use { resp ->
             if (!resp.isSuccessful) error("Could not save HA automation (HTTP ${resp.code})")

@@ -21,3 +21,11 @@ flutter:
   assets:
     - assets/doorbell_automation.json
     - assets/icon/app_logo.png
+    # @mdi/font 7.4.47. mdi.json maps mdi:<name> to the glyph from scss/_variables.scss.
+    - assets/fonts/mdi.json
+    - assets/fonts/MDI-LICENSE
+    - assets/fonts/Apache-2.0.txt
+  fonts:
+    - family: MDI
+      fonts:
+        - asset: assets/fonts/materialdesignicons-webfont.ttf

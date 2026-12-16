@@ -22,7 +22,7 @@ import UserNotifications
   private var pushSetupError: String?
   private var pushReady = false
   private var didRefreshOnLaunch = false
-  /// Notifications only carry ring snapshots on iOS. CallKit rings without them.
+  /// Notifications show snapshots and offer Join call. CallKit rings without them.
   private var notificationStatus: UNAuthorizationStatus?
 
   override func application(

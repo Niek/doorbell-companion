@@ -27,9 +27,10 @@ Doorbell Companion rings your phone like a real call instead—a full-screen cal
 - **Instant video.** Displays a snapshot right away, pre-warms WebRTC while ringing so live video takes over at the first frame, and races your local and external Home Assistant addresses in parallel.
 - **Follow motion.** Turn on **Settings → Video → Follow motion** to pan toward nearby movement without changing the zoom. Processing stays on your phone. Tap the video to see the full frame and pause tracking.
 - **Two-way audio.** Hear visitors immediately, and talk back when your camera supports two-way audio.
-- **Call actions.** In **Settings → Doorbells**, tap a doorbell name or **Actions for all doorbells** to choose Home Assistant shortcuts. The call screen shows up to two shortcuts above the call controls. If they don’t all fit, tap **More** for the rest. Locks and covers open (`lock.open` or `lock.unlock`, `cover.open_cover`), lights and switches toggle, buttons are pressed and scripts run. Each button shows its progress and result. On Android, every action asks you to unlock the phone first by default; to run a specific action from the lock screen, turn on **Allow on lock screen** for it in the action picker.
+- **Call actions.** In **Settings → Doorbells**, add shortcuts for one or all doorbells. Open locks and covers, toggle lights, switches or automations, press buttons or run scripts. Scripts receive `camera_entity_id` and `doorbell_name`. Android requires unlocking unless you enable **Allow on lock screen** for that action.
 - **Zero-config onboarding.** Finds Home Assistant on your Wi-Fi, signs in via Home Assistant's own login page, and creates one shared ring automation for every phone in your household.
 - **Per-phone doorbell toggles.** Choose which doorbells ring each phone independently in **Settings**.
+- **Shared calls.** Answer on one phone to silence the others. Tap **Join call** on the **Answered elsewhere** notification to join. Declining silences only your phone.
 - **Private by design.** Video, audio, snapshots, and Home Assistant credentials stay strictly between your phone and your Home Assistant. The stateless push relay only forwards ring notifications and stores no user data ([Privacy Policy](PRIVACY.md)).
 
 ## Setup
@@ -101,6 +102,12 @@ Doorbell Companion pairs a camera with a button on the same Home Assistant devic
 2. In Doorbell Companion, open **Settings** and tap refresh.
 
 **Button only fires events (no on/off sensor)?** Create a [Toggle helper](https://www.home-assistant.io/integrations/input_boolean/), add an automation that turns it on and back off when the button is pressed, and use that `input_boolean.*` entity in **State** above.
+
+## Home Assistant call events
+
+Trigger automations on `doorbell_companion_call` with `action` set to `answered`, `declined` or `ended`. For physical rings, `answered` fires on the first pickup and `ended` on the last hang-up. Both carry the same `camera_entity_id`, `ring_id` and `call_id`.
+
+Open the updated app on each phone with a Home Assistant admin account. The app updates the shared automation automatically. If you self-host, update the [push relay](worker/README.md) too.
 
 ## Troubleshooting
 

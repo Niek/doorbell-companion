@@ -46,25 +46,47 @@ struct HAHTTPError: LocalizedError {
 
 /// A Home Assistant entity that can be triggered with one tap from the call screen.
 struct HAAction: Codable {
-  static let domains: Set<String> = ["lock", "cover", "light", "switch", "button", "input_button", "script"]
+  static let domains: Set<String> = ["lock", "cover", "light", "switch", "button", "input_button", "script", "automation"]
 
   let entityId: String
   let name: String
   /// Whether a lock supports the `lock.open` service (LockEntityFeature.OPEN).
   let supportsOpen: Bool
+  var homeIcon: String?
+
+  private static let glyphs: [String: String] = {
+    guard let url = Bundle.main.privateFrameworksURL?
+      .appendingPathComponent("App.framework/flutter_assets/assets/fonts/mdi.json"),
+          let data = try? Data(contentsOf: url) else { return [:] }
+    return (try? JSONDecoder().decode([String: String].self, from: data)) ?? [:]
+  }()
+
+  var mdiGlyph: String? { homeIcon.flatMap { Self.glyphs[$0] } }
 
   var domain: String { String(entityId.split(separator: ".").first ?? "") }
-  var flutterValue: JSON { ["entityId": entityId, "name": name, "domain": domain] }
+  var flutterValue: JSON {
+    var value: JSON = ["entityId": entityId, "name": name, "domain": domain]
+    value["mdiGlyph"] = mdiGlyph
+    return value
+  }
 
   /// The Home Assistant service that triggers this entity with a single tap.
   var service: (domain: String, name: String) {
     switch domain {
     case "lock": ("lock", supportsOpen ? "open" : "unlock")
     case "cover": ("cover", "open_cover")
-    case "light", "switch": (domain, "toggle")
+    case "light", "switch", "automation": (domain, "toggle")
     case "button", "input_button": (domain, "press")
     default: ("script", "turn_on")
     }
+  }
+
+  func serviceData(for bell: Doorbell) -> JSON {
+    var data: JSON = ["entity_id": entityId]
+    if domain == "script" {
+      data["variables"] = ["camera_entity_id": bell.camera, "doorbell_name": bell.name]
+    }
+    return data
   }
 
   static func discover(states: [JSON]) -> [HAAction] {
@@ -74,7 +96,7 @@ struct HAAction: Codable {
       let attributes = state["attributes"] as? JSON
       let features = attributes?["supported_features"] as? Int ?? 0
       return HAAction(entityId: id, name: attributes?["friendly_name"] as? String ?? id,
-                      supportsOpen: features & 1 != 0)
+                      supportsOpen: features & 1 != 0, homeIcon: attributes?["icon"] as? String)
     }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
   }
 }
@@ -697,13 +719,13 @@ final class HomeAssistant {
     }
   }
 
-  func runAction(_ action: HAAction) async throws {
+  func runAction(_ action: HAAction, for bell: Doorbell) async throws {
     let token = try await accessToken()
     let candidates = endpoints
     let endpoint = candidates.count == 1 ? candidates[0] : try await reachableEndpoint(token: token)
     let service = action.service
     _ = try await request(at: endpoint, path: "api/services/\(service.domain)/\(service.name)",
-                          token: token, json: ["entity_id": action.entityId])
+                          token: token, json: action.serviceData(for: bell))
   }
 
   func setupPush(token pushToken: String, force: Bool = false) async throws {
@@ -712,7 +734,7 @@ final class HomeAssistant {
     let enabled = doorbells.filter { $0.enabled && !$0.triggers.isEmpty }
     let encoder = JSONEncoder()
     encoder.outputFormatting = .sortedKeys
-    let subscriptionState = try encoder.encode(enabled)
+    let subscriptionState = try Data("shared-calls-v2:".utf8) + encoder.encode(enabled)
     if !force, deviceRegistration != nil, registeredPushToken == pushToken, instanceID != nil,
        defaults.data(forKey: syncKey) == subscriptionState {
       return
@@ -796,7 +818,13 @@ final class HomeAssistant {
     let path = "api/config/automation/config/\(id)"
     let data = try await request(at: endpoint, path: path, token: token, allowMissing: true)
     let existing = (try? JSONSerialization.jsonObject(with: data)) as? JSON ?? [:]
-    if !refreshTriggers, existing["triggers"] != nil { return }
+    // Upgrade the actions without replacing the household's triggers with a cached device list.
+    if !refreshTriggers, let triggers = existing["triggers"] as? [JSON] {
+      guard !(existing["actions"] as? NSArray ?? []).isEqual(config["actions"]) else { return }
+      config["triggers"] = triggers
+      _ = try await request(at: endpoint, path: path, token: token, json: config)
+      return
+    }
     var ringTriggers: [String: JSON] = [:]
     for bell in doorbells {
       for entity in bell.triggers {
@@ -810,6 +838,14 @@ final class HomeAssistant {
       key == "id" || (value as? NSObject)?.isEqual(current[key]) == true
     }) { return }
     _ = try await request(at: endpoint, path: path, token: token, json: config)
+  }
+
+  func postCallEvent(_ data: JSON) async throws {
+    guard !pendingDisconnect else { return }
+    let token = try await accessToken()
+    let endpoint = try await reachableEndpoint(token: token)
+    _ = try await request(at: endpoint, path: "api/events/doorbell_companion_call",
+                          token: token, json: data)
   }
 
   func testPush(bell: Doorbell) async throws {

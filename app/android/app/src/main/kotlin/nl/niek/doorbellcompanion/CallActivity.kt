@@ -3,11 +3,13 @@ package nl.niek.doorbellcompanion
 import android.Manifest
 import android.app.Activity
 import android.app.KeyguardManager
+import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.media.AudioAttributes
@@ -110,6 +112,7 @@ class CallActivity : Activity() {
     private var rendererInitialized = false
     private var firstFrameRendered = false
     private var fillScreen = true
+    private var sharedCall: SharedCall? = null
     private var answered = false
     private var muted = false
     private var ringId: Long = 0L
@@ -199,7 +202,7 @@ class CallActivity : Activity() {
         }
     }
 
-    private fun iconFor(action: ActionInfo): Int {
+    private fun iconFor(action: ActionInfo): Drawable? {
         val chosen = when (HomeAssistantAuth.getActionIcon(this, action.entityId)) {
             "lock_open" -> R.drawable.ic_lock_open
             "lock" -> R.drawable.ic_lock
@@ -215,17 +218,19 @@ class CallActivity : Activity() {
             "home" -> R.drawable.ic_home
             else -> null
         }
-        return chosen ?: when (action.domain) {
+        if (chosen != null) return getDrawable(chosen)
+        MaterialDesignIcons.drawable(this, action.homeIcon, 19.dp())?.let { return it }
+        return getDrawable(when (action.domain) {
             "lock" -> R.drawable.ic_lock_open
             "cover" -> R.drawable.ic_cover_open
             "light" -> R.drawable.ic_light
-            "switch" -> R.drawable.ic_power
+            "switch", "automation" -> R.drawable.ic_power
             "script" -> R.drawable.ic_play
             else -> R.drawable.ic_touch
-        }
+        })
     }
 
-    private fun shortcut(label: String, iconRes: Int, onTap: (View) -> Unit) = TextView(this).apply {
+    private fun shortcut(label: String, icon: Drawable?, onTap: (View) -> Unit) = TextView(this).apply {
         text = label
         textSize = 14f
         setTextColor(Color.WHITE)
@@ -235,7 +240,7 @@ class CallActivity : Activity() {
         ellipsize = TextUtils.TruncateAt.END
         minHeight = 48.dp()
         setPadding(16.dp(), 6.dp(), 16.dp(), 6.dp())
-        val icon = getDrawable(iconRes)?.apply { setBounds(0, 0, 19.dp(), 19.dp()) }
+        icon?.setBounds(0, 0, 19.dp(), 19.dp())
         setCompoundDrawablesRelative(icon, null, null, null)
         compoundDrawablePadding = 8.dp()
         background = RippleDrawable(
@@ -276,7 +281,7 @@ class CallActivity : Activity() {
         val trailing = when {
             actions.size == 1 -> null
             fits -> second
-            else -> shortcut("More", R.drawable.ic_more, ::showMoreActions)
+            else -> shortcut("More", getDrawable(R.drawable.ic_more), ::showMoreActions)
         }
         val reserved = if (trailing == null) 0 else trailing.measuredWidth + gap
         actionButtons[actions.first().entityId] = first
@@ -297,9 +302,12 @@ class CallActivity : Activity() {
 
     private fun showMoreActions(anchor: View) {
         val popup = PopupMenu(this, anchor)
+        if (Build.VERSION.SDK_INT >= 29) popup.setForceShowIcon(true)
+        val iconColor = TextView(this).currentTextColor
         for (action in actions.drop(1)) {
             val pending = pendingActions.isPending(action.entityId)
             val item = popup.menu.add(if (pending) "${action.name} · Sending…" else action.name)
+            item.icon = iconFor(action)?.mutate()?.apply { setTint(iconColor) }
             item.isEnabled = !pending
             item.setOnMenuItemClickListener { runAction(action); true }
         }
@@ -322,27 +330,30 @@ class CallActivity : Activity() {
     }
 
     private fun runAction(action: ActionInfo) {
-        if (pendingActions.isPending(action.entityId)) return
+        if (activeCameraEntityId.isBlank() || pendingActions.isPending(action.entityId)) return
+        // A new ring can replace the call while the phone is being unlocked.
+        val source = ActionSource(activeCameraEntityId, doorbellName)
         // The call shows over the lock screen, so every action needs the phone to be unlocked first,
         // unless the user allowed that action on the lock screen in Settings.
         val keyguard = getSystemService(KeyguardManager::class.java)
         if (keyguard.isKeyguardLocked && !HomeAssistantAuth.allowsLockScreen(this, action.entityId)) {
             keyguard.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {
-                override fun onDismissSucceeded() = sendAction(action)
+                override fun onDismissSucceeded() = sendAction(action, source)
             })
             return
         }
-        sendAction(action)
+        sendAction(action, source)
     }
 
-    private fun sendAction(action: ActionInfo) {
+    private fun sendAction(action: ActionInfo, source: ActionSource) {
+        if (isFinishing || isDestroyed || !isShowingCamera(source.cameraEntityId)) return
         if (!pendingActions.tryStart(action.entityId)) return
         actionButtons[action.entityId]?.let(::showPending)
             ?: Toast.makeText(this, "${action.name} · Sending…", Toast.LENGTH_SHORT).show()
         val appContext = applicationContext
         HomeAssistantAuth.ioExecutor.execute {
             val error = try {
-                HomeAssistantAuth.runAction(appContext, action.entityId)
+                HomeAssistantAuth.runAction(appContext, action.entityId, source)
                 null
             } catch (e: Exception) {
                 Log.w("DoorbellCompanion", "Action ${action.entityId} failed: ${e.message}")
@@ -354,9 +365,11 @@ class CallActivity : Activity() {
     }
 
     private fun dismissCall() {
+        sharedCall?.finish()
+        sharedCall = null
         if (!answered) {
             if (ringId != 0L) {
-                RingNotification.decline(this, onlyIfRingId = ringId, activity = this)
+                RingNotification.decline(this, ringId)
             } else {
                 RingNotification.detachCall(this)
                 if (!RingNotification.hasActiveRing()) HomeAssistantPrewarm.cancel()
@@ -629,22 +642,38 @@ class CallActivity : Activity() {
         if (muted) {
             muteBtn.update(R.drawable.ic_mic_off, "Unmute")
         }
+        if (adoptedRing == null && !startAnswered && intent.hasExtra(RingNotification.EXTRA_JOIN_RING)) {
+            joinCall(lastNonConfigurationInstance as? SharedCall)
+            return
+        }
         startHomeAssistantCamera(adoptedRing?.cameraEntityId ?: intent.getStringExtra("camera_entity_id"))
-        if (startAnswered) answerCall()
+        if (startAnswered) {
+            val restored = sameProcessState?.getBoolean("answered") == true
+            if (restored) {
+                sharedCall = lastNonConfigurationInstance as? SharedCall
+                sharedCall?.elsewhere = ::answeredElsewhere
+            }
+            answerCall(restored)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        // A notification from a previous visitor must never interrupt a newer call.
+        if (intent.hasExtra(RingNotification.EXTRA_JOIN_RING)) return
         val incomingRingId = intent.getLongExtra(RingNotification.EXTRA_RING_ID, 0L)
         val incomingAnswer = intent.getBooleanExtra("answer", false)
         val incomingCamera = intent.getStringExtra("camera_entity_id")
-        if (answered && !incomingAnswer) {
+        if (incomingRingId != 0L && !RingNotification.isRingActive(incomingRingId)) return
+        if (answered && (!incomingAnswer || incomingRingId == 0L)) {
             return
         }
         if (!incomingAnswer && incomingRingId != 0L && !RingNotification.attachUnansweredCall(incomingRingId, this)) {
             if (!answered) finishFromRingEnd()
             return
         }
+        sharedCall?.finish()
+        sharedCall = null
         setIntent(intent)
         ringId = incomingRingId
         callStart = SystemClock.elapsedRealtime()
@@ -899,12 +928,65 @@ class CallActivity : Activity() {
         audioFocusRequest = null
     }
 
-    private fun answerCall() {
+    override fun onRetainNonConfigurationInstance(): Any? = sharedCall
+
+    internal fun acceptSharedCall(call: SharedCall) {
+        sharedCall = call
+        call.elsewhere = ::answeredElsewhere
+        call.answer()
+    }
+
+    private fun joinCall(restored: SharedCall?) {
+        val notificationId = intent.getIntExtra(RingNotification.EXTRA_JOIN_NOTIFICATION, 0)
+        if (notificationId != 0) getSystemService(NotificationManager::class.java).cancel(notificationId)
+        val ring = intent.getStringExtra(RingNotification.EXTRA_JOIN_RING).orEmpty()
+        val camera = intent.getStringExtra("camera_entity_id")
+        if (!ring.matches(Regex("r[0-9]{26}")) || camera == null || RingNotification.hasActiveRing() ||
+            HomeAssistantAuth.isPendingDisconnect(this) ||
+            HomeAssistantAuth.getEnabledDoorbells(this).none { it.cameraEntityId == camera }
+        ) {
+            restored?.finish()
+            joinUnavailable()
+            return
+        }
+        answer.visibility = View.GONE
+        dismiss.update(R.drawable.ic_call_end, "Cancel")
+        setStatus("Joining call…")
+        val call = restored ?: SharedCall(applicationContext, ring, camera, joining = true)
+        sharedCall = call
+        call.joinResult = { accepted ->
+            if (!accepted) {
+                sharedCall = null
+                joinUnavailable()
+            } else if (isFinishing || isDestroyed || RingNotification.hasActiveRing()) {
+                main.post { call.finish() }
+                finish()
+            } else {
+                startHomeAssistantCamera(camera, usePrewarm = false)
+                answerCall()
+            }
+        }
+        if (restored == null) call.start()
+    }
+
+    private fun joinUnavailable() {
+        Toast.makeText(this, "This call is no longer available", Toast.LENGTH_SHORT).show()
+        finish()
+    }
+
+    private fun answeredElsewhere(active: Boolean) {
+        val join = sharedCall.takeIf { active }
+        sharedCall = null
+        if (isFinishing || isDestroyed) return
+        RingNotification.showCallResult(this, doorbellName, null, elsewhere = true, join = join)
+        finish()
+    }
+
+    private fun answerCall(restored: Boolean = false) {
         RingNotification.detachCall(this)
-        if (ringId != 0L) {
-            RingNotification.stopIfCurrent(this, ringId)
-        } else {
-            RingNotification.stop(this)
+        if (!restored && ringId != 0L && !RingNotification.answer(ringId, this)) {
+            finishFromRingEnd()
+            return
         }
         HomeAssistantPrewarm.cancel()
         if (!answered) {
@@ -939,6 +1021,7 @@ class CallActivity : Activity() {
             backCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
         }
         RingNotification.detachCall(this)
+        if (isFinishing) sharedCall?.finish()
         if (isFinishing && !answered) {
             val stopped = RingNotification.stopIfCurrent(this, ringId)
             if (stopped || (ringId == 0L && !RingNotification.hasActiveRing())) {
