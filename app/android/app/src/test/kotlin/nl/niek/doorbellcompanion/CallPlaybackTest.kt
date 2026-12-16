@@ -164,4 +164,16 @@ class CallPlaybackTest {
         focus.answerOrRetry()
         assertEquals(true, focus.audible)
     }
+
+    @Test fun answeringAnotherRingReusesFocusOrRequestsItAfterLoss() {
+        var requests = 0
+        val focus = CallAudioFocus({ requests++; AudioManager.AUDIOFOCUS_REQUEST_GRANTED }, {}) { _, _ -> }
+        focus.answerOrRetry()
+        focus.answerOrRetry()
+        assertEquals(1, requests)
+        focus.onChange(AudioManager.AUDIOFOCUS_LOSS)
+        focus.answerOrRetry()
+        assertEquals(2, requests)
+        assertEquals(true, focus.audible)
+    }
 }

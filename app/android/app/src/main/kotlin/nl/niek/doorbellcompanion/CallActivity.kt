@@ -429,6 +429,7 @@ class CallActivity : Activity() {
         super.onSaveInstanceState(outState)
         outState.putInt("pid", Process.myPid())
         outState.putBoolean("answered", answered)
+        outState.putBoolean("audio_retry_needed", answered && focus.playback == CallPlayback.OFF)
         outState.putBoolean("muted", muted)
         outState.putLong("ring_id", ringId)
     }
@@ -677,7 +678,7 @@ class CallActivity : Activity() {
                 sharedCall = lastNonConfigurationInstance as? SharedCall
                 sharedCall?.elsewhere = ::answeredElsewhere
             }
-            answerCall(restored)
+            answerCall(restored, retryNeeded = restored && sameProcessState?.getBoolean("audio_retry_needed") == true)
         }
     }
 
@@ -1090,18 +1091,18 @@ class CallActivity : Activity() {
         finish()
     }
 
-    private fun answerCall(restored: Boolean = false) {
+    private fun answerCall(restored: Boolean = false, retryNeeded: Boolean = false) {
         RingNotification.detachCall(this)
         if (!restored && ringId != 0L && !RingNotification.answer(ringId, this)) {
             finishFromRingEnd()
             return
         }
         HomeAssistantPrewarm.cancel()
-        if (!answered) {
-            answered = true
-            startAnsweredAudio()
-            timing?.mark("answered")
-        }
+        if (!answered) timing?.mark("answered")
+        answered = true
+        // A new notification's Answer can reuse this activity after focus loss.
+        // A restored activity must preserve the user's pending Retry audio instead.
+        if (retryNeeded) updateAudioControls() else startAnsweredAudio()
         val twoWay = HomeAssistantAuth.supportsTwoWayAudio(this, activeCameraEntityId)
         val hasMic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         haRemote?.setMicMuted(muted)
