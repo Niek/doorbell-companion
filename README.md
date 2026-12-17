@@ -1,6 +1,6 @@
-<p align="center"><img src="app/assets/icon/app_logo.png" width="96" alt=""></p>
-
-<h1 align="center">Doorbell Companion</h1>
+<h1 align="center">
+  <img src="docs/screenshots/banner.jpg" width="100%" alt="Doorbell Companion">
+</h1>
 
 <p align="center">
   From doorbell press to talking with your visitor in under a second.<br>
@@ -11,10 +11,6 @@
   <a href="https://play.google.com/store/apps/details?id=nl.niek.doorbellcompanion"><img src="docs/badges/google-play.svg" height="44" alt="Get Doorbell Companion on Google Play"></a>
   <a href="https://apps.apple.com/app/id6839501329"><img src="docs/badges/app-store.svg" height="44" alt="Download Doorbell Companion on the App Store"></a>
   <a href="https://github.com/Niek/doorbell-companion/releases/latest/download/Doorbell-Companion.apk"><img src="docs/badges/download-apk.svg" height="44" alt="Download the latest Doorbell Companion APK"></a>
-</p>
-
-<p align="center">
-  <img src="docs/screenshots/call.jpg" width="300" alt="Call screen with live doorbell video">
 </p>
 
 Doorbell manufacturer apps are painfully slow. A quiet notification arrives late, unlocking your phone and opening the app takes 10 seconds of loading spinners, and by the time the camera connects your visitor is already walking away.

@@ -1,0 +1,1 @@
+Answer your Home Assistant doorbell with live video from the lock screen.

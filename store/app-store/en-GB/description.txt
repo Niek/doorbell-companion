@@ -1,0 +1,21 @@
+Your doorbell rings like a call on your iPhone or iPad. Answer from the familiar system call screen and see who’s at the door. With a camera that supports two-way audio, you can tell the courier where to leave a parcel while you open the gate.
+
+A call for the whole household
+Choose which doors ring on each device. Decline on yours and the others keep ringing. When someone answers, the other devices go quiet. Tap Join call on the “Answered elsewhere” notification to join in.
+
+Your shortcuts, right on the call
+Open the gate, switch on the porch light or run your own Home Assistant parcel drop-off script. Set up different actions for each door or share them across all your doorbells.
+
+A look outside, any time
+See fresh snapshots when you open the app. Tap a preview to watch live with your microphone muted. Tap Unmute to speak on supported cameras. Turn on Follow motion to keep nearby movement in view, or tap the video to see the full frame. Motion processing stays on your device.
+
+Made for Home Assistant
+Sign in to your own server. Doorbell Companion finds supported doorbells and sets up the ring automation. Send a test ring to try it with your screen locked. You can also use Home Assistant to run automations when a call is answered, declined or ended.
+
+Private by design
+Doorbell Companion is open source, with no ads or extra account. The app doesn’t record calls. The push relay forwards ring details and never receives your camera images, audio, video or Home Assistant password.
+
+What you need
+• Your own Home Assistant installation with a compatible camera and doorbell press sensor or event.
+• A WebRTC camera stream for live video. Audio and talkback depend on the camera and integration. UniFi Protect works through Home Assistant with listen-only audio in the standard setup.
+• A remotely accessible Home Assistant address for calls away from home.

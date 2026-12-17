@@ -1,0 +1,1 @@
+intercom,doorstep,camera,visitor,ringing,gate,porch,parcel,delivery,automation,talkback,webrtc

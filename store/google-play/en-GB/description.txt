@@ -1,0 +1,22 @@
+When someone presses your doorbell, your Android phone rings like a call. See who’s there on the lock screen and answer in a tap. With a compatible camera, you can hear your visitor while the phone rings. Your microphone stays off until you answer.
+
+Expecting a parcel?
+Put your Home Assistant actions on the call screen. Open the gate, switch on the porch light or run your own parcel drop-off script while you talk. Choose different shortcuts for each door, and decide which ones can run without unlocking your phone.
+
+Share the doorbell
+Choose which doors ring each phone. If you decline, everyone else can still answer. Once someone picks up, the other phones go quiet. Tap Join call on the notification to join in.
+
+Check the door any time
+See fresh snapshots when you open the app. Tap a preview to watch live with your microphone muted. On cameras with two-way audio, tap Unmute to speak. Follow motion keeps nearby movement in view by panning the picture on your phone. Tap the video to see the full frame.
+
+Make it yours
+Pick a ringtone, try a test ring with your phone locked, or use Home Assistant to turn on a light when a call is answered and switch it off when the last person hangs up.
+
+Private by design
+Doorbell Companion is open source, with no ads or extra account. The app doesn’t record calls. The push relay forwards ring details and never receives your camera images, audio, video or Home Assistant password.
+
+What you need
+• Your own Home Assistant installation with a compatible camera and doorbell press sensor or event. The app finds supported doorbells and sets up the ring automation.
+• Android 8.1 or later with Google Play services. Allow notifications and full-screen calls for the lock screen experience. Audio previews depend on your sound settings.
+• A WebRTC camera stream for live video. Audio and talkback depend on the camera and integration. UniFi Protect works through Home Assistant with listen-only audio in the standard setup.
+• A remotely accessible Home Assistant address for calls away from home.

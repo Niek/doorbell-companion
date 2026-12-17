@@ -1,0 +1,3 @@
+• Answer on one device to silence the others. Tap Join call on another device to join the conversation.
+• View live now starts with your microphone muted. Tap Unmute when you’re ready to talk.
+• Call shortcuts use your Home Assistant icons. Scripts can tell which doorbell rang.

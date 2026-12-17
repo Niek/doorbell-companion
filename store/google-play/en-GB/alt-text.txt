@@ -1,0 +1,20 @@
+Feature graphic
+Doorbell Companion shows an incoming Office door call with live video and buttons to answer or decline.
+
+01
+An incoming Office door call shows the driveway, with Parcel drop-off and Open gate shortcuts above Decline and Answer.
+
+02
+Office door and Front door snapshots each have View live and Test ring controls.
+
+03
+During a call, Parcel drop-off and Open gate appear above the Hang up and Mute buttons.
+
+04
+The Office door action picker has Parcel drop-off and Open gate selected. Both require unlocking the phone.
+
+05
+The Front door live view shows a Porch light shortcut and an Unmute button. The microphone is off.
+
+06
+Office door and Front door ring this phone. Garden gate is off and Follow motion is on.
