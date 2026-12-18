@@ -9,7 +9,7 @@ import { githubReleases } from './release/github.mjs';
 import { playStore } from './release/play.mjs';
 import { testFlight } from './release/testflight.mjs';
 
-const target = { version: '0.1.4', build: 5, previous: 4 };
+const target = { version: '0.1.4', build: 5 };
 
 test('wait for the universal APK for this build and reject ambiguous signing keys', async () => {
   const universal = { generatedUniversalApk: { downloadId: 'universal' } };
@@ -101,55 +101,121 @@ test('one build number clears the local version, Play next code and Apple upload
   assert.throws(() => nextPatch(local, NaN, 0));
 });
 
-const release = code => ({ versionCodes: [String(code)], status: 'completed' });
+const release = code => ({ name: `0.1.${code - 1} (${code})`, versionCodes: [String(code)], status: 'completed' });
 const tracks = (internal, beta) => [
-  { track: 'internal', releases: [release(internal)] },
-  { track: 'beta', releases: [release(beta)] },
+  { track: 'internal', releases: internal ? [release(internal)] : [] },
+  { track: 'beta', releases: beta ? [release(beta)] : [] },
 ];
+const history = new Map([2, 3, 4].map(n => [n, release(n).name]));
+const lifecycle = (code, state) => JSON.stringify({ releases: [
+  { activeArtifacts: [{ versionCode: code }], releaseLifecycleState: 'RELEASE_LIFECYCLE_STATE_' + state },
+] });
 
-test('a completed release is a no-op, conflicting releases block promotion', () => {
+test('a completed release is a no-op, conflicting or unknown releases block promotion', () => {
   const play = playStore(app, args => {
+    if (args[1] === 'lifecycle') return lifecycle(5, 'PUBLISHED');
     assert.deepEqual(args.slice(0, 2), ['tracks', 'list']);
     return JSON.stringify({ tracks: tracks(5, 5) });
   });
-  play.publish(target, null, null, assert.fail);
-  for (const list of [tracks(6, 4), tracks(4, 5), tracks(5, 2)]) {
-    assert.throws(() => play.plan(list, target));
+  const plan = list => play.plan(list, target, 6, history);
+  play.publish(target, plan(tracks(5, 5)), null, null, assert.fail);
+  for (const list of [tracks(6, 4), tracks(4, 5), tracks(5, 1), tracks(4, 4)]) {
+    assert.throws(() => plan(list), /Unexpected/);
   }
+  assert.throws(() => play.plan(tracks(4, 5), target, 5, history), /newer/);
   const multiple = tracks(5, 4);
   multiple[1].releases.push(release(3));
-  assert.throws(() => play.plan(multiple, target));
+  assert.throws(() => plan(multiple), /Unexpected/);
   const pending = tracks(5, 4);
   pending[1].releases[0].status = 'draft';
-  assert.throws(() => play.plan(pending, target));
+  assert.throws(() => plan(pending), /Unexpected/);
+  const other = tracks(5, 4);
+  other[1].releases[0].name = 'other';
+  assert.throws(() => plan(other), /Unexpected/);
 });
 
-function fakePlay(internal, replaced = 4) {
+function fakePlay(internal, beta, states = ['PUBLISHED', 'PUBLISHED'], replaced = beta) {
   const calls = [];
+  let live = tracks(internal, beta);
   const play = playStore(app, args => {
     assert.deepEqual(args.slice(-4), ['--account', app.publisher, '--package', app.pkg]);
-    if (args[0] === 'tracks') return JSON.stringify({ tracks: tracks(internal, 4) });
+    if (args[0] === 'tracks') return JSON.stringify({ tracks: live });
+    if (args[1] === 'lifecycle') {
+      assert.equal(args[args.indexOf('--track') + 1], 'beta');
+      return lifecycle(beta, states.shift());
+    }
     assert.equal(args[args.indexOf('--changes-in-review') + 1], 'error');
     calls.push(args[1] + (args.includes('--dry-run') || args.includes('--plan') ? ' preview' : ''));
     if (args[1] === 'upload') assert.ok(args.includes('--strict-preflight'));
     if (args.includes('--plan')) return JSON.stringify({
       plan: true, from: 'internal', to: 'beta', status: 'completed',
-      source: release(5), replaced: [release(replaced)],
+      source: release(5), replaced: replaced ? [release(replaced)] : [],
     });
   });
-  return { calls, publish: () => play.publish(target, 'verified.aab', 'Changes', () => calls.push('guard')) };
+  const steps = play.plan(live, target, internal + 1, history);
+  const publish = () => play.publish(target, steps, 'verified.aab', 'Changes', () => calls.push('guard'));
+  return { calls, steps, publish, changeTracks: rows => { live = rows; } };
 }
 
-test('Play checks the payload, promotion plan and commit before publishing', () => {
-  const full = fakePlay(4);
-  full.publish();
-  assert.deepEqual(full.calls, ['upload preview', 'guard', 'upload', 'promote preview', 'guard', 'promote']);
-  const retry = fakePlay(5);
+test('Play allows iOS-only gaps and pins the exact Internal and Open codes before publishing', () => {
+  for (const previous of [3, 4]) {
+    const full = fakePlay(previous, previous);
+    full.publish();
+    assert.deepEqual(full.calls, ['upload preview', 'guard', 'upload', 'promote preview', 'guard', 'promote']);
+  }
+  const retry = fakePlay(5, 2);
   retry.publish();
   assert.deepEqual(retry.calls, ['promote preview', 'guard', 'promote']);
-  const changed = fakePlay(5, 6);
+  const changed = fakePlay(5, 4, ['PUBLISHED'], 3);
   assert.throws(changed.publish, /Unexpected/);
   assert.deepEqual(changed.calls, ['promote preview']);
+  const drift = fakePlay(3, 2);
+  drift.changeTracks(tracks(4, 2));
+  assert.throws(drift.publish, /tracks changed/);
+  assert.deepEqual(drift.calls, []);
+});
+
+test('preserve Open review across an iOS-only gap, then allow promotion on a later resume', () => {
+  const frozen = fakePlay(3, 2, ['IN_REVIEW']);
+  assert.equal(frozen.steps.promote, false);
+  frozen.publish();
+  assert.deepEqual(frozen.calls, ['upload preview', 'guard', 'upload']);
+  const waiting = fakePlay(5, 2, ['IN_REVIEW']);
+  waiting.publish();
+  assert.deepEqual(waiting.calls, []);
+  const resumed = fakePlay(5, 2);
+  resumed.publish();
+  assert.deepEqual(resumed.calls, ['promote preview', 'guard', 'promote']);
+  const drift = fakePlay(5, 2, ['PUBLISHED', 'IN_REVIEW']);
+  assert.throws(drift.publish, /review state changed/);
+  assert.deepEqual(drift.calls, ['promote preview']);
+  for (const state of ['REJECTED', 'APPROVED_NOT_PUBLISHED', 'UNKNOWN']) {
+    assert.throws(() => fakePlay(3, 2, [state]), /Open testing/);
+  }
+});
+
+test('distinguish empty tracks from missing tracks and reject ambiguous lifecycle results', () => {
+  const play = playStore(app, assert.fail);
+  const empty = play.plan(tracks(null, null), target, 1, history);
+  assert.ok(empty.upload && empty.promote);
+  assert.throws(() => play.plan([], target, 1, history), /Missing/);
+  const stale = JSON.parse(lifecycle(3, 'PUBLISHED')).releases[0];
+  const current = JSON.parse(lifecycle(2, 'PUBLISHED')).releases[0];
+  for (const releases of [[], [stale], [current, current]]) {
+    const unknown = playStore(app, () => JSON.stringify({ releases }));
+    assert.throws(() => unknown.plan(tracks(3, 2), target, 4, history), /unverified/);
+  }
+});
+
+test('status shows an older review without crediting it to the target', () => {
+  const play = playStore(app, args => args[0] === 'tracks'
+    ? JSON.stringify({ tracks: tracks(5, 2) })
+    : args.includes('beta') ? lifecycle(2, 'IN_REVIEW') : lifecycle(5, 'PUBLISHED'));
+  const [internal, open] = play.status(target);
+  assert.equal(internal.rollout, 'completed');
+  assert.equal(open.rollout, 'absent');
+  assert.deepEqual(open.codes, ['2']);
+  assert.equal(open.lifecycle, 'RELEASE_LIFECYCLE_STATE_IN_REVIEW');
 });
 
 test('Play quota, empty responses and stale active builds never count as published', () => {

@@ -66,7 +66,7 @@ export function nextPatch(current, playNext, appleHighest) {
   const version = current.version.replace(/\d+$/, n => String(Number(n) + 1));
   const build = Math.max(current.build + 1, playNext, appleHighest + 1);
   if (!Number.isSafeInteger(build) || build > 2100000000) throw Error('Invalid build number');
-  return { version, build, previous: current.build };
+  return { version, build };
 }
 
 const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
@@ -77,6 +77,15 @@ const run = (cmd, ...args) => {
   catch { throw Error(`${cmd} ${args[0]} failed`); } // Never log Xcode auth arguments.
 };
 const subject = t => `Bump ${app.name} to ${t.version} (${t.build})`;
+
+function playHistory() {
+  const versions = git('log', '--first-parent', '--format=', '-G', '^version:', '-U0', '--', 'app/pubspec.yaml');
+  const history = new Map();
+  for (const [, version, code] of versions.matchAll(/^\+version: (\d+\.\d+\.\d+)\+(\d+)$/gm)) {
+    if (!history.has(Number(code))) history.set(Number(code), `${version} (${code})`);
+  }
+  return history;
+}
 
 function assertMain() {
   // A temporary detached worktree is safe only at the exact origin/main commit.
@@ -221,16 +230,15 @@ async function main(opts) {
 
   const groups = opts.ios && await apple.groups();
   let target = current;
+  const next = play?.nextCode();
   if (patch) {
     const changes = git('log', '--no-merges', '--format=- %s', bumpCommit + '..HEAD');
     console.log('Changes since the last version commit\n' + (changes || '(none)'));
-    const next = play.nextCode();
     const version = nextPatch(current, next, 0).version;
     const { highest } = await apple.inventory(version);
     target = nextPatch(current, next, highest);
   } else {
     if (git('log', '-1', '--format=%s', bumpCommit) !== subject(current)) throw Error('Expected a release commit');
-    target.previous = parseVersion(git('show', bumpCommit + '^:app/pubspec.yaml')).build;
   }
   const ios = opts.ios ? await apple.inspect(target) : null;
   const declaration = ios ? await apple.declaration() : null;
@@ -238,10 +246,14 @@ async function main(opts) {
   console.log('Release plan', {
     target, github: tag, ios: ios?.state, encryption: declaration?.state, workflow: workflowVersions(root),
   });
-  const android = opts.android ? play.plan(play.tracks(), target) : null;
-  if (android) console.log('Google Play', android);
+  const android = opts.android ? play.plan(play.tracks(), target, next, playHistory()) : null;
+  if (android) {
+    console.log('Google Play', android);
+    if (!android.promote && android.beta !== target.build) {
+      console.log('Preserving Open testing review for build', android.beta, '— resume after publication.');
+    }
+  }
   if (ios && !['ABSENT','PROCESSING','VALID'].includes(ios.state)) throw Error('Review failed Apple upload before proceeding');
-  if (android?.upload && !patch && play.nextCode() > target.build) throw Error('Play build number already used. Check Play Console.');
   if (opts.dry) return;
   if (ios) {
     requireApproval(declaration);
@@ -269,7 +281,7 @@ async function main(opts) {
       run('flutter', 'build', 'appbundle', '--release', '--no-pub');
       verifyBundle(aab, app, target, buildEnv);
     }
-    play.publish(target, android.upload ? aab : null, opts.notes, check);
+    play.publish(target, android, android.upload ? aab : null, opts.notes, check);
   }
   if (ios) {
     if (ios.state === 'ABSENT' && (await apple.inspect(target)).state === 'ABSENT') buildIos(key, target, check, declaration);

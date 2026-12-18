@@ -26,6 +26,12 @@ The script requires a clean checkout of the latest `main` or a detached worktree
 - **TestFlight** — Archive with automatic signing, verify the signature, bundle, team and version, then upload with the [export options](../app/ios/TestFlightExportOptions.plist). Allow ten minutes for processing. The script uses the app’s current encryption declaration, fills missing en-GB What to Test, enables notifications, assigns Private Beta and submits for review when ready. Internal must contain the build and reach `IN_BETA_TESTING`.
 - **GitHub Releases** — After store submissions, Android releases use `gplay releases generated` to download [Google Play’s signed universal APK](https://support.google.com/googleplay/android-developer/answer/9842756). The script stages it and the public release notes in a draft, then pushes a lightweight `vX.Y.Z` tag on the version commit. The [tag workflow](../.github/workflows/release.yml) checks the draft, Play certificate, package, version and build before publishing. The APK can go live while store review is pending. An iOS-only release skips this step.
 
+## When Play tracks differ
+
+An iOS-only release advances the shared version. The next Android release checks Internal against Play’s highest uploaded code and matches the release names and codes on both tracks to this repository’s version history. It can skip numbers used only on iOS. A draft, an unexpected build or a change to the planned track codes stops the release.
+
+If an older Open testing build is in review, the script leaves that review in place. Internal and the other requested destinations can proceed. The report still marks Open testing incomplete. After publication, preview `--resume --android --dry-run` for the same version and confirm the promotion plan before resuming. Unverified review states block promotion. Never cancel a review to advance a track.
+
 ## iOS export compliance
 
 The preview shows the iOS declaration state. Before bumping a version or publishing to either store, a release that includes iOS requires one active, approved French declaration for this app and a valid compliance code. If Apple is still reviewing it, rerun the preview after approval. Android-only releases skip this check.
