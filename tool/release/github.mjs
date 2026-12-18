@@ -3,11 +3,12 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const apkName = 'Doorbell-Companion.apk';
-const gh = (...args) => execFileSync('gh', ['release', ...args, '--repo', 'Niek/doorbell-companion'],
-  { encoding: 'utf8', stdio: 'pipe' }).trim();
+export function githubReleases(app, runGit, release) {
+  const apkName = app.name.replaceAll(' ', '-') + '.apk';
+  release ??= (...args) => {
+    return execFileSync('gh', ['release', ...args, '--repo', app.repo], { encoding: 'utf8', stdio: 'pipe' }).trim();
+  };
 
-export function githubReleases(runGit, release = gh) {
   function plan(target, commit) {
     const tag = `v${target.version}`;
     const ref = `refs/tags/${tag}`;
@@ -35,13 +36,13 @@ export function githubReleases(runGit, release = gh) {
       throw Error(`Check the existing GitHub release for ${tag} before resuming`);
     }
     if (!existing?.assets.length) {
-      const temp = mkdtempSync(join(tmpdir(), 'doorbell-apk-'));
+      const temp = mkdtempSync(join(tmpdir(), 'companion-apk-'));
       try {
         const apk = join(temp, apkName);
         await play.downloadApk(target, apk);
         check();
         if (existing) release('upload', tag, apk);
-        else release('create', tag, apk, '--draft', '--target', commit, '--title', `Doorbell Companion ${tag}`,
+        else release('create', tag, apk, '--draft', '--target', commit, '--title', `${app.name} ${tag}`,
           ...(notes ? ['--notes', notes] : ['--generate-notes']));
       } finally {
         rmSync(temp, { recursive: true, force: true });

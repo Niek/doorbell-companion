@@ -8,6 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { verifyArchive, verifyBundle } from './release/artifacts.mjs';
+import { requireApproval, withExportConfig } from './release/encryption.mjs';
 import { githubReleases } from './release/github.mjs';
 import { playStore } from './release/play.mjs';
 import { appleKey, appleRequest, testFlight } from './release/testflight.mjs';
@@ -23,7 +24,8 @@ export const app = Object.freeze({
   pkg: 'nl.niek.doorbellcompanion', publisher: 'doorbell-play-publisher',
   uploadCertificate: 'DB:14:CF:9F:3F:EE:E2:5C:9C:EF:F0:35:A8:38:E3:B0:4D:F9:02:A0:FB:DA:7E:E4:F4:2A:89:A2:1F:24:1A:78',
   appleId: '6839501329', team: 'N577R5DT64', externalGroup: 'Private Beta',
-  nonExemptEncryption: false, locale: 'en-GB',
+  name: 'Doorbell Companion', repo: 'Niek/doorbell-companion',
+  internalStates: ['IN_BETA_TESTING'], locale: 'en-GB',
   console: { internal: consoleUrl, beta: consoleUrl },
 });
 
@@ -68,13 +70,13 @@ export function nextPatch(current, playNext, appleHighest) {
 }
 
 const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
-const github = githubReleases(git);
+const github = githubReleases(app, git);
 let buildEnv;
 const run = (cmd, ...args) => {
   try { execFileSync(cmd, args, { cwd: dir, stdio: 'inherit', env: buildEnv }); }
   catch { throw Error(`${cmd} ${args[0]} failed`); } // Never log Xcode auth arguments.
 };
-const subject = t => `Bump Doorbell Companion to ${t.version} (${t.build})`;
+const subject = t => `Bump ${app.name} to ${t.version} (${t.build})`;
 
 function assertMain() {
   // A temporary detached worktree is safe only at the exact origin/main commit.
@@ -137,14 +139,16 @@ function bump(text, target, opts) {
   return git('rev-parse', 'HEAD');
 }
 
-function buildIos(key, target, check) {
+function buildIos(key, target, check, declaration) {
   const auth = ['-allowProvisioningUpdates', '-authenticationKeyPath', key.path,
     '-authenticationKeyID', key.keyId, '-authenticationKeyIssuerID', key.issuer];
   run('flutter', 'build', 'ios', '--release', '--config-only', '--no-codesign', '--no-pub');
-  run('xcodebuild', '-quiet', 'archive', '-workspace', 'ios/Runner.xcworkspace', '-scheme', 'Runner',
-    '-configuration', 'Release', '-destination', 'generic/platform=iOS', '-archivePath', archive,
-    ...auth, 'DEVELOPMENT_TEAM=' + app.team, 'CODE_SIGN_STYLE=Automatic');
-  verifyArchive(archive, app, target);
+  withExportConfig(declaration, file => {
+    run('xcodebuild', '-quiet', 'archive', '-workspace', 'ios/Runner.xcworkspace', '-scheme', 'Runner',
+      '-configuration', 'Release', '-destination', 'generic/platform=iOS', '-archivePath', archive,
+      '-xcconfig', file, ...auth, 'DEVELOPMENT_TEAM=' + app.team, 'CODE_SIGN_STYLE=Automatic');
+  });
+  verifyArchive(archive, app, target, declaration);
   check();
   run('xcodebuild', '-exportArchive', '-archivePath', archive, '-exportPath', join(dir, 'build/ios/testflight'),
     '-exportOptionsPlist', 'ios/TestFlightExportOptions.plist', ...auth);
@@ -174,8 +178,8 @@ async function report(target, play, apple, sha, waitForGithub = false) {
       const result = await apple.status(target, await apple.groups());
       console.log('TestFlight', result);
       ok = ok && result.state === 'VALID' && result.internal && result.external && result.notes &&
-        result.autoNotifyEnabled && result.encryption === app.nonExemptEncryption &&
-        result.internalBuildState === 'IN_BETA_TESTING' &&
+        result.autoNotifyEnabled && result.encryption === true && result.declarationLinked &&
+        app.internalStates.includes(result.internalBuildState) &&
         ['WAITING_FOR_BETA_REVIEW', 'IN_BETA_REVIEW', 'BETA_APPROVED', 'IN_BETA_TESTING'].includes(result.externalBuildState);
     } catch (error) {
       console.error('TestFlight', error.message);
@@ -183,7 +187,7 @@ async function report(target, play, apple, sha, waitForGithub = false) {
     }
   }
   try {
-    console.log('Hosted CI for', sha, execFileSync('gh', ['run', 'list', '--repo', 'Niek/doorbell-companion', '--commit', sha,
+    console.log('Hosted CI for', sha, execFileSync('gh', ['run', 'list', '--repo', app.repo, '--commit', sha,
       '--json', 'status,conclusion,name,headBranch,url'], { encoding: 'utf8', stdio: 'pipe' }).trim());
   } catch { console.warn('Check hosted CI for ' + sha); }
   if (!ok) throw Error('Some destinations are incomplete or unverified. Check the report before resuming.');
@@ -203,7 +207,7 @@ async function main(opts) {
   }
   const text = readFileSync(pubspec, 'utf8');
   const current = parseVersion(text);
-  console.log('Doorbell Companion', current, 'HEAD', commit);
+  console.log(app.name, current, 'HEAD', commit);
   if (opts.mode === 'verify-artifacts') {
     if (opts.android) verifyBundle(aab, app, current);
     if (opts.ios) verifyArchive(archive, app, current);
@@ -228,13 +232,21 @@ async function main(opts) {
     if (git('log', '-1', '--format=%s', bumpCommit) !== subject(current)) throw Error('Expected a release commit');
     target.previous = parseVersion(git('show', bumpCommit + '^:app/pubspec.yaml')).build;
   }
-  const android = opts.android ? play.plan(play.tracks(), target) : null;
   const ios = opts.ios ? await apple.inspect(target) : null;
+  const declaration = ios ? await apple.declaration() : null;
   const tag = opts.android ? github.plan(target, patch ? null : bumpCommit) : null;
-  console.log('Release plan', { target, android, github: tag, ios: ios?.state, workflow: workflowVersions(root) });
+  console.log('Release plan', {
+    target, github: tag, ios: ios?.state, encryption: declaration?.state, workflow: workflowVersions(root),
+  });
+  const android = opts.android ? play.plan(play.tracks(), target) : null;
+  if (android) console.log('Google Play', android);
   if (ios && !['ABSENT','PROCESSING','VALID'].includes(ios.state)) throw Error('Review failed Apple upload before proceeding');
   if (android?.upload && !patch && play.nextCode() > target.build) throw Error('Play build number already used. Check Play Console.');
   if (opts.dry) return;
+  if (ios) {
+    requireApproval(declaration);
+    if (ios.encryption === false) throw Error('This build declares exempt encryption. Check App Store Connect.');
+  }
   if (patch && !opts.notes && process.stdin.isTTY) {
     const prompt = createInterface({ input: process.stdin, output: process.stdout });
     try { opts.notes = (await prompt.question('English (UK) release notes: ')).trim(); }
@@ -260,7 +272,7 @@ async function main(opts) {
     play.publish(target, android.upload ? aab : null, opts.notes, check);
   }
   if (ios) {
-    if (ios.state === 'ABSENT' && (await apple.inspect(target)).state === 'ABSENT') buildIos(key, target, check);
+    if (ios.state === 'ABSENT' && (await apple.inspect(target)).state === 'ABSENT') buildIos(key, target, check, declaration);
     check();
     await apple.distribute(target, groups, opts.test || opts.notes);
   }

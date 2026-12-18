@@ -2,6 +2,7 @@ import { sign } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { declarationFor, ensureDeclaration, linkedDeclaration, matchesDeclaration } from './encryption.mjs';
 
 export function appleKey(directory) {
   const config = readFileSync(join(directory, 'config'), 'utf8');
@@ -52,6 +53,8 @@ export function testFlight(app, request) {
     return rows;
   }
 
+  const declaration = () => declarationFor(app.appleId, all);
+
   async function groups() {
     const identity = await get('apps/' + app.appleId);
     if (identity.id !== app.appleId || identity.attributes.bundleId !== app.pkg) throw Error('Wrong TestFlight app');
@@ -90,13 +93,14 @@ export function testFlight(app, request) {
   const patch = (type, id, attributes) => request('PATCH', `${type}/${id}`, { type, id, attributes });
 
   async function status(target, groups) {
-    const build = await inspect(target);
+    const [build, approved] = await Promise.all([inspect(target), declaration()]);
+    build.declarationState = approved.state;
     if (build.state !== 'VALID') return build;
     const { id } = build;
-    const [detail, internal, external, loc, submission] = await Promise.all([
-      details(id), has(groups.internal, id), has(groups.external, id), notesFor(id), review(id),
+    const [detail, internal, external, loc, submission, link] = await Promise.all([
+      details(id), has(groups.internal, id), has(groups.external, id), notesFor(id), review(id), linkedDeclaration(request, id),
     ]);
-    return { ...build, internal, group: app.externalGroup, external, ...detail.attributes,
+    return { ...build, declarationLinked: matchesDeclaration(link, approved), internal, group: app.externalGroup, external, ...detail.attributes,
       notes: Boolean(loc?.attributes.whatsNew), review: submission?.attributes.betaReviewState ?? null };
   }
 
@@ -111,8 +115,7 @@ export function testFlight(app, request) {
     if (build.state !== 'VALID') throw Error(`TestFlight build is ${build.state}. Check --status before resuming.`);
     const { id } = build;
     const relationships = { build: { data: { type: 'builds', id } } };
-    if (build.encryption == null) await patch('builds', id, { usesNonExemptEncryption: app.nonExemptEncryption });
-    else if (build.encryption !== app.nonExemptEncryption) throw Error('Unexpected encryption declaration');
+    await ensureDeclaration(request, build, await declaration());
 
     const loc = await notesFor(id);
     if (!loc?.attributes.whatsNew) {
@@ -130,12 +133,12 @@ export function testFlight(app, request) {
     if ((await details(id)).attributes.externalBuildState === 'READY_FOR_BETA_SUBMISSION' && !await review(id)) {
       await request('POST', 'betaAppReviewSubmissions', { type: 'betaAppReviewSubmissions', relationships });
     }
-    // Doorbell requires both Internal membership and an active testing state.
+    // Apple assigns Internal asynchronously. The accepted states depend on the app.
     const until = Date.now() + 180000;
     while (Date.now() < until) {
-      if (await has(groups.internal, id) && (await details(id)).attributes.internalBuildState === 'IN_BETA_TESTING') break;
+      if (await has(groups.internal, id) && app.internalStates.includes((await details(id)).attributes.internalBuildState)) break;
       await sleep(15000);
     }
   }
-  return { groups, inventory, inspect, status, distribute };
+  return { groups, declaration, inventory, inspect, status, distribute };
 }

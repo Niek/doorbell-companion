@@ -43,7 +43,8 @@ export function playStore(app, run = gplay) {
       const codes = row?.versionCodes;
       if (rows.length !== 1 || row?.status !== 'completed' || codes?.length !== 1 ||
           ![target.build, target.previous].includes(Number(codes[0]))) {
-        throw Error(`Unexpected ${track} release. Check Play Console before replacing it.`);
+        const actual = rows.map(r => `${r.versionCodes?.join(',')} (${r.status})`).join(', ');
+        throw Error(`Unexpected ${track} release: ${actual}. Expected completed build ${target.previous} or ${target.build}. Check Play Console before replacing it.`);
       }
       return Number(codes[0]) === target.build;
     };

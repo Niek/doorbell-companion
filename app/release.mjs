@@ -17,6 +17,7 @@
 //
 // Env: FLUTTER_BIN, TESTFLIGHT_CONFIG_DIR, TESTFLIGHT_WAIT_SECS, ASC_API_BASE_URL
 
+import { declarationFor, ensureDeclaration, requireApproval, verifyExportPlist, withExportConfig } from '../tool/release/encryption.mjs';
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -282,6 +283,8 @@ export function createAscClient(cfg = loadAscConfig(), baseUrl = ASC_BASE) {
     }
     return items;
   };
+  const declaration = appId => declarationFor(appId, p => paginate('/v1/' + p));
+  const request = (method, p, data) => req(method, '/v1/' + p, data && { data });
   const mapBuild = (b, inc) => {
     const prv = b.relationships?.preReleaseVersion?.data;
     const det = b.relationships?.buildBetaDetail?.data;
@@ -290,6 +293,7 @@ export function createAscClient(cfg = loadAscConfig(), baseUrl = ASC_BASE) {
       id: b.id,
       version: prv ? inc.get(`${prv.type}:${prv.id}`)?.attributes?.version ?? null : null,
       buildNumber: b.attributes?.version ?? null,
+      encryption: b.attributes?.usesNonExemptEncryption,
       processingState: b.attributes?.processingState ?? null,
       uploadedDate: b.attributes?.uploadedDate ?? null,
       autoNotifyEnabled: detail?.attributes?.autoNotifyEnabled ?? null,
@@ -357,6 +361,7 @@ export function createAscClient(cfg = loadAscConfig(), baseUrl = ASC_BASE) {
       return { ok: false, exitCode: state.status === 'NOT_FOUND' ? 2 : (state.status.includes('PROCESSING') ? 3 : 1), summary: { version, buildNumber, ...state } };
     }
     const b = state.build;
+    await ensureDeclaration(request, b, await declaration(app.id));
     const locale = app.attributes?.primaryLocale || 'en-US';
     const locs = (await req('GET', `/v1/builds/${b.id}/betaBuildLocalizations`)).data || [];
     const primaryLoc = locs.find((l) => l.attributes?.locale === locale);
@@ -435,13 +440,11 @@ export function createAscClient(cfg = loadAscConfig(), baseUrl = ASC_BASE) {
     };
   };
 
-  return { cfg, findApp, listBuilds, inspectTarget, distribute };
+  return { cfg, findApp, declaration, listBuilds, inspectTarget, distribute };
 }
 
-async function releaseIos({ version, build }, opts) {
+async function releaseIos({ version, build }, opts, { asc, app, declaration }) {
   console.log(`\n=== TestFlight: ${version} (${build}) ===`);
-  const asc = createAscClient();
-  const app = await asc.findApp();
   const current = await asc.inspectTarget(app.id, version, build);
   const ignoreFailedIds = new Set();
   let needUpload = false;
@@ -473,11 +476,14 @@ async function releaseIos({ version, build }, opts) {
     ];
     if (!opts.skipBuild) {
       run(FLUTTER, ['build', 'ios', '--release', '--config-only', '--no-codesign', '--no-pub'], { cwd: APP });
-      run('xcodebuild', ['archive', '-workspace', 'ios/Runner.xcworkspace', '-scheme', 'Runner',
-        '-configuration', 'Release', '-destination', 'generic/platform=iOS', '-archivePath', archive,
-        ...authArgs, `DEVELOPMENT_TEAM=${TEAM_ID}`, 'CODE_SIGN_STYLE=Automatic'], { cwd: APP });
+      withExportConfig(declaration, file => {
+        run('xcodebuild', ['-quiet', 'archive', '-workspace', 'ios/Runner.xcworkspace', '-scheme', 'Runner',
+          '-configuration', 'Release', '-destination', 'generic/platform=iOS', '-archivePath', archive,
+          '-xcconfig', file, ...authArgs, `DEVELOPMENT_TEAM=${TEAM_ID}`, 'CODE_SIGN_STYLE=Automatic'], { cwd: APP });
+      });
     }
     validateIosArchive(archive, { version, build });
+    verifyExportPlist(archive, declaration);
     run('xcodebuild', ['-exportArchive', '-archivePath', archive,
       '-exportPath', path.join(APP, 'build/ios/testflight'),
       '-exportOptionsPlist', 'ios/TestFlightExportOptions.plist', ...authArgs], { cwd: APP });
@@ -534,6 +540,7 @@ async function main() {
       console.log('\n=== App Store Connect / TestFlight ===');
       const asc = createAscClient();
       const app = await asc.findApp();
+      console.log('iOS encryption declaration:', (await asc.declaration(app.id)).state);
       console.log(JSON.stringify({ appId: app.id, primaryLocale: app.attributes?.primaryLocale, builds: await asc.listBuilds(app.id) }, null, 2));
     }
     return;
@@ -555,13 +562,20 @@ async function main() {
       if (!fs.existsSync(path.join(APP, f))) die(`Missing ${path.join(APP, f)}`);
     }
   }
-  if (opts.ios) loadAscConfig();
+  let ios;
+  if (opts.ios) {
+    const asc = createAscClient();
+    const app = await asc.findApp();
+    const declaration = await asc.declaration(app.id);
+    requireApproval(declaration);
+    ios = { asc, app, declaration };
+  }
   if (!opts.skipBuild) {
     console.log('\n=== Resolving Flutter dependencies ===');
     run(FLUTTER, ['pub', 'get'], { cwd: APP });
   }
   if (opts.android) releaseAndroid(target, opts);
-  if (opts.ios) await releaseIos(target, opts);
+  if (opts.ios) await releaseIos(target, opts, ios);
 }
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) {

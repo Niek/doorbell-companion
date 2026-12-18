@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { existsSync, readFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { ensureDeclaration, requireApproval, verifyExportPlist, withExportConfig } from './release/encryption.mjs';
 import { app, checkRelay, nextPatch, options, parseVersion } from './release.mjs';
 import { githubReleases } from './release/github.mjs';
 import { playStore } from './release/play.mjs';
@@ -23,9 +27,9 @@ test('wait for the universal APK for this build and reject ambiguous signing key
 });
 
 test('release tags are read-only in preview and cannot be moved on resume', () => {
-  assert.deepEqual(githubReleases(() => '').plan(target, null), { tag: 'v0.1.4', push: true });
+  assert.deepEqual(githubReleases(app, () => '').plan(target, null), { tag: 'v0.1.4', push: true });
   const git = command => { assert.equal(command, 'ls-remote'); return 'abc\trefs/tags/v0.1.4'; };
-  const github = githubReleases(git);
+  const github = githubReleases(app, git);
   assert.equal(github.plan(target, 'abc').push, false);
   assert.throws(() => github.plan(target, 'def'), /Unexpected existing tag/);
   assert.throws(() => github.plan(target, null), /Unexpected existing tag/);
@@ -46,11 +50,14 @@ test('stage the Play APK before tagging, reuse a draft and never replace existin
       return JSON.stringify(draft);
     }
     assert.ok(args[0].endsWith('/Doorbell-Companion.apk'));
-    if (command === 'create') assert.deepEqual(args.slice(1, 4), ['--draft', '--target', 'abc']);
+    if (command === 'create') {
+      assert.deepEqual(args.slice(1, 4), ['--draft', '--target', 'abc']);
+      assert.equal(args[args.indexOf('--title') + 1], `${app.name} ${tag}`);
+    }
     calls.push(command);
   };
   const play = { downloadApk: () => calls.push('download') };
-  const github = githubReleases(git, release);
+  const github = githubReleases(app, git, release);
   const publish = () => github.publish(target, 'abc', 'Notes', play, () => calls.push('guard'));
   await publish();
   assert.deepEqual(calls.splice(0), ['download', 'guard', 'create', 'guard', 'push']);
@@ -165,6 +172,75 @@ test('Play quota, empty responses and stale active builds never count as publish
   }
 });
 
+const approved = { id: 'ios-declaration', attributes: {
+  platform: 'ios', appEncryptionDeclarationState: 'APPROVED', codeValue: 'test-code',
+  exempt: false, availableOnFrenchStore: true, containsThirdPartyCryptography: true,
+  containsProprietaryCryptography: false,
+} };
+
+test('only use a single approved declaration for this app and pick up approval on the next run', async () => {
+  const pending = structuredClone(approved);
+  pending.attributes.appEncryptionDeclarationState = 'IN_REVIEW';
+  let rows = [pending];
+  const apple = testFlight(app, async (method, path) => {
+    assert.equal(method, 'GET');
+    if (path === 'second') return { data: rows };
+    assert.equal(path, `appEncryptionDeclarations?filter[app]=${app.appleId}&limit=200`);
+    return { data: [{ attributes: { platform: 'MAC_OS' } }], links: { next: 'second' } };
+  });
+  const first = await apple.declaration();
+  assert.throws(() => requireApproval(first), /IN_REVIEW/);
+  rows = [approved];
+  assert.equal((await apple.declaration()).code, 'test-code');
+  for (const invalid of [[], [pending, approved], [approved, approved],
+    ...[{ codeValue: '' }, { codeValue: 'x\nSETTING = bad' }, { exempt: true }, { availableOnFrenchStore: false },
+      { appEncryptionDeclarationState: 'EXPIRED' }].map(attrs => [{ id: 'wrong', attributes: { ...approved.attributes, ...attrs } }])]) {
+    rows = invalid;
+    const result = await apple.declaration();
+    assert.throws(() => requireApproval(result), /encryption declaration/);
+  }
+});
+
+test('refuse exempt builds, conflicting declarations and unconfirmed links before beta distribution', async () => {
+  const declaration = { state: 'APPROVED', id: approved.id, code: 'test-code' };
+  const b = { id: 'five', encryption: true };
+  await assert.rejects(ensureDeclaration(assert.fail, { ...b, encryption: false }, declaration), /exempt/);
+  const mismatch = async method => {
+    assert.equal(method, 'GET');
+    return { data: { ...approved, id: 'other' } };
+  };
+  await assert.rejects(ensureDeclaration(mismatch, b, declaration), /Unexpected/);
+  const missing = async () => ({ data: null });
+  await assert.rejects(ensureDeclaration(missing, b, declaration), /missing/);
+  const unconfirmed = async (method, path) => {
+    assert.equal(method, 'GET');
+    return { data: path.includes('?fields') ? { attributes: {} } : approved };
+  };
+  await assert.rejects(ensureDeclaration(unconfirmed, b, declaration), /not confirmed/);
+});
+
+test('temporary Xcode settings are removed on failure and the archive must contain the approved code', t => {
+  const declaration = { state: 'APPROVED', id: approved.id, code: 'test-code' };
+  let path;
+  assert.throws(() => withExportConfig(declaration, file => {
+    path = file;
+    assert.equal(readFileSync(file, 'utf8'), 'EXPORT_COMPLIANCE_CODE = test-code\n');
+    throw Error('archive failed');
+  }), /archive failed/);
+  assert.ok(!existsSync(path));
+  if (process.platform !== 'darwin') return;
+  const archive = mkdtempSync(join(tmpdir(), 'archive-test-'));
+  t.after(() => rmSync(archive, { recursive: true, force: true }));
+  const dir = join(archive, 'Products/Applications/Runner.app');
+  mkdirSync(dir, { recursive: true });
+  const template = readFileSync(new URL('../app/ios/Runner/Info.plist', import.meta.url), 'utf8');
+  for (const code of ['', '$(EXPORT_COMPLIANCE_CODE)', 'other', declaration.code]) {
+    writeFileSync(join(dir, 'Info.plist'), template.replace('$(EXPORT_COMPLIANCE_CODE)', code));
+    if (code === declaration.code) verifyExportPlist(archive, declaration);
+    else assert.throws(() => verifyExportPlist(archive, declaration), /export compliance/);
+  }
+});
+
 const build = { id: 'five', attributes: { version: '5', processingState: 'VALID' } };
 const groups = { internal: 'staff', external: 'private' };
 
@@ -199,6 +275,7 @@ test('Apple numbering includes paginated uploads before a build appears', async 
 test('TestFlight configures and submits a valid build once, preserving existing notes on retry', async () => {
   const writes = [];
   const current = structuredClone(build);
+  let link = null;
   const detail = { id: 'detail', attributes: { internalBuildState: 'IN_BETA_TESTING', externalBuildState: 'READY_FOR_BETA_SUBMISSION' } };
   const notes = [];
   const external = [];
@@ -206,6 +283,9 @@ test('TestFlight configures and submits a valid build once, preserving existing 
   const apple = testFlight(app, async (method, path, body) => {
     if (method === 'GET') {
       if (path.startsWith('builds?')) return { data: [current] };
+      if (path.startsWith('appEncryptionDeclarations?')) return { data: [approved] };
+      if (path === 'builds/five/appEncryptionDeclaration') return { data: link };
+      if (path.startsWith('builds/five?fields')) return { data: current };
       if (path.includes('/buildUploads?')) return { data: [] };
       if (path.endsWith('/betaBuildLocalizations')) return { data: notes };
       if (path.endsWith('/buildBetaDetail')) return { data: detail };
@@ -215,7 +295,11 @@ test('TestFlight configures and submits a valid build once, preserving existing 
       assert.fail(path);
     }
     writes.push(method + ' ' + path);
-    if (path === 'builds/five') Object.assign(current.attributes, body.attributes);
+    if (path === 'builds/five/relationships/appEncryptionDeclaration') {
+      assert.deepEqual(body, { type: 'appEncryptionDeclarations', id: approved.id });
+      link = approved;
+      current.attributes.usesNonExemptEncryption = true;
+    }
     if (path === 'betaBuildLocalizations') notes.push(body);
     if (path === 'buildBetaDetails/detail') Object.assign(detail.attributes, body.attributes);
     if (path === 'betaGroups/private/relationships/builds') external.push(...body);
@@ -223,12 +307,15 @@ test('TestFlight configures and submits a valid build once, preserving existing 
   });
   await apple.distribute(target, groups, 'Try the player');
   await apple.distribute(target, groups, 'Changed');
-  assert.deepEqual(writes, ['PATCH builds/five', 'POST betaBuildLocalizations', 'PATCH buildBetaDetails/detail',
+  assert.deepEqual(writes, ['PATCH builds/five/relationships/appEncryptionDeclaration', 'POST betaBuildLocalizations', 'PATCH buildBetaDetails/detail',
     'POST betaGroups/private/relationships/builds', 'POST betaAppReviewSubmissions']);
   assert.deepEqual(notes[0].attributes, { locale: 'en-GB', whatsNew: 'Try the player' });
   assert.deepEqual(external, [{ type: 'builds', id: 'five' }]);
   const status = await apple.status(target, groups);
-  assert.equal(status.encryption, false);
+  assert.equal(status.encryption, true);
+  assert.equal(status.declarationLinked, true);
+  assert.equal(status.declarationState, 'APPROVED');
+  assert.ok(!JSON.stringify(status).includes(approved.attributes.codeValue));
   assert.equal(status.autoNotifyEnabled, true);
   assert.equal(status.review, 'WAITING_FOR_REVIEW');
   assert.ok(status.internal && status.external);
@@ -237,6 +324,7 @@ test('TestFlight configures and submits a valid build once, preserving existing 
 test('release settings target Doorbell Companion and block relay overrides', () => {
   assert.equal(app.pkg, 'nl.niek.doorbellcompanion');
   assert.equal(app.appleId, '6839501329');
+  assert.equal(app.repo, 'Niek/doorbell-companion');
   assert.equal(app.externalGroup, 'Private Beta');
   checkRelay({});
   for (const key of ['RELAY_BASE_URL', 'ORG_GRADLE_PROJECT_RELAY_BASE_URL', 'ORG_GRADLE_PROJECT_relayBaseUrl']) {

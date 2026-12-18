@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { join } from 'node:path';
+import { verifyExportPlist } from './encryption.mjs';
 
 // Adapted from Doorbell Companion's AAB reader. The base manifest is an
 // Android resource protobuf, not text XML. No bundletool install required.
@@ -75,9 +76,10 @@ export function verifyBundle(file, app, target, env) {
   if (!signature.includes('jar verified.') || signature.includes('unsigned entries')) throw Error('Invalid AAB signature');
 }
 
-export function verifyArchive(archive, app, target) {
+export function verifyArchive(archive, app, target, declaration) {
   const p = JSON.parse(read('plutil', ['-extract', 'ApplicationProperties', 'json', '-o', '-', join(archive, 'Info.plist')]));
   verifyIdentity({ pkg: p.CFBundleIdentifier, version: p.CFBundleShortVersionString, build: p.CFBundleVersion }, app, target);
   if (p.Team !== app.team || p.ApplicationPath !== 'Applications/Runner.app') throw Error('Unexpected iOS archive team or path');
+  verifyExportPlist(archive, declaration);
   execFileSync('codesign', ['--verify', '--deep', '--strict', join(archive, 'Products', p.ApplicationPath)]);
 }
