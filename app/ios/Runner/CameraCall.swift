@@ -174,8 +174,7 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
     self.connection = connection
     let video = RTCRtpTransceiverInit()
     video.direction = .recvOnly
-    let audio = RTCRtpTransceiverInit()
-    audio.direction = bell.talkback ? .sendRecv : .recvOnly
+    let audio = Self.audioConfiguration(talkback: bell.talkback)
     if let dataChannelLabel {
       // Nest WebRTC cameras need audio, video and data channel sections, in that order.
       // libwebrtc always puts the data channel section last in the first offer.
@@ -420,6 +419,19 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
     didChange?()
   }
 
+  static func audioConfiguration(talkback: Bool) -> RTCRtpTransceiverInit {
+    let audio = RTCRtpTransceiverInit()
+    audio.direction = talkback ? .sendRecv : .recvOnly
+    if talkback {
+      // A fresh sendRecv sender can transmit captured audio with no track.
+      // Block outgoing RTP before negotiation, including on reconnect.
+      let encoding = RTCRtpEncodingParameters()
+      encoding.isActive = false
+      audio.sendEncodings = [encoding]
+    }
+    return audio
+  }
+
   static func updateTalkback(sender: RTCRtpSender, microphone: RTCAudioTrack?, enabled: Bool) {
     // Disabling an attached track makes WebRTC restart the shared iOS audio unit,
     // interrupting playback. Detach only the sender and keep the receiver running.
@@ -429,6 +441,13 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
     } else {
       if sender.track != nil { sender.track = nil }
       microphone?.isEnabled = false
+    }
+
+    let send = enabled && microphone != nil
+    let parameters = sender.parameters
+    if parameters.encodings.contains(where: { $0.isActive != send }) {
+      for encoding in parameters.encodings { encoding.isActive = send }
+      sender.parameters = parameters
     }
   }
 

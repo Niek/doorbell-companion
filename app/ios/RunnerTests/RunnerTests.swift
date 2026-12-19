@@ -61,7 +61,7 @@ final class RunnerTests: XCTestCase {
     let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
     let peer = try XCTUnwrap(factory.peerConnection(with: config, constraints: constraints, delegate: nil))
     defer { peer.close() }
-    let audio = try XCTUnwrap(peer.addTransceiver(of: .audio, init: RTCRtpTransceiverInit()))
+    let audio = try XCTUnwrap(peer.addTransceiver(of: .audio, init: CameraCall.audioConfiguration(talkback: true)))
     let visitor = try XCTUnwrap(audio.receiver.track)
     let microphone = factory.audioTrack(withTrackId: "test-talkback")
     let remoteFactory = RTCPeerConnectionFactory()
@@ -76,6 +76,10 @@ final class RunnerTests: XCTestCase {
     try await remote.setLocalDescription(answer)
     try await peer.setRemoteDescription(answer)
 
+    // A nil track alone does not silence the initial sendRecv stream.
+    // Check negotiated state before the first call to updateTalkback.
+    XCTAssertEqual(audio.sender.parameters.encodings.map(\.isActive), [false])
+
     // No ICE candidates are exchanged, so start playout without waiting for media.
     let device = factory.audioDeviceModule
     if !device.isPlayoutInitialized { XCTAssertEqual(device.initPlayout(), 0) }
@@ -88,6 +92,7 @@ final class RunnerTests: XCTestCase {
       CameraCall.updateTalkback(sender: audio.sender, microphone: microphone, enabled: speaking)
       XCTAssertEqual(audio.sender.track?.trackId, speaking ? microphone.trackId : nil)
       XCTAssertEqual(microphone.isEnabled, speaking)
+      XCTAssertEqual(audio.sender.parameters.encodings.map(\.isActive), [speaking])
       XCTAssertEqual(audio.receiver.track?.trackId, visitor.trackId)
       XCTAssertTrue(visitor.isEnabled)
       XCTAssertTrue(device.isPlaying)
