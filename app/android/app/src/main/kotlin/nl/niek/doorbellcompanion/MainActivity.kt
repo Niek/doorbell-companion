@@ -213,8 +213,9 @@ class MainActivity : FlutterActivity() {
                     val disconnectExecutor = if (forceLocal) HomeAssistantAuth.ioExecutor else syncExecutor
                     disconnectExecutor.execute {
                         try {
-                            HomeAssistantAuth.disconnect(applicationContext, forceLocal = forceLocal)
+                            val notice = HomeAssistantAuth.disconnect(applicationContext, forceLocal = forceLocal)
                             main.post {
+                                notice?.let { android.widget.Toast.makeText(applicationContext, it, android.widget.Toast.LENGTH_LONG).show() }
                                 if (!isDestroyed) {
                                     pushReady = false
                                     pushError = null

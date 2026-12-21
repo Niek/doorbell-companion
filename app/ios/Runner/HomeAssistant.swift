@@ -523,11 +523,13 @@ final class HomeAssistant {
       (type: "config/entity_registry/list", fields: [:], required: true),
       (type: "get_states", fields: [:], required: true),
       (type: "get_config", fields: [:], required: true),
+      (type: "auth/current_user", fields: [:], required: false),
     ])
     let devices = phase1[0] as? [JSON] ?? []
     let entities = phase1[1] as? [JSON] ?? []
     let states = phase1[2] as? [JSON] ?? []
     let config = phase1[3] as? JSON ?? [:]
+    let isAdmin = (phase1[4] as? JSON)?["is_admin"] as? Bool == true
 
     let disabled = Set(doorbells.filter { !$0.enabled }.map(\.camera))
     var discovered = Self.discoverDoorbells(devices: devices, entities: entities, states: states,
@@ -536,7 +538,8 @@ final class HomeAssistant {
     // Phase 2: disable preload_stream (faster IDR keyframe on Protect), warm ICE config, and read capabilities.
     if !discovered.isEmpty {
       var phase2Requests: [(type: String, fields: JSON, required: Bool)] = []
-      for bell in discovered {
+      // camera/update_prefs needs an administrator; other users keep the household's setting.
+      for bell in discovered where isAdmin {
         phase2Requests.append((
           type: "camera/update_prefs",
           fields: ["entity_id": bell.camera, "preload_stream": false],
@@ -584,6 +587,7 @@ final class HomeAssistant {
       discovered[index].actions = chosenActions[discovered[index].camera]
     }
     doorbells = discovered
+    defaults.set(isAdmin, forKey: "is_admin")
     availableActions = HAAction.discover(states: states)
     defaults.set(try? JSONEncoder().encode(availableActions), forKey: "available_actions")
     saveDoorbells()
@@ -742,12 +746,7 @@ final class HomeAssistant {
     let token = try await accessToken()
     let endpoint = try await reachableEndpoint(token: token)
     let pushURL = Self.relayURL.appendingPathComponent("push/ios").absoluteString
-    let appData = ["push_url": pushURL, "push_token": pushToken]
-    let deviceInfo: JSON = [
-      "device_name": name, "manufacturer": "Apple", "model": "iOS",
-      "app_version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") ?? "1.0",
-      "os_version": ProcessInfo.processInfo.operatingSystemVersionString, "app_data": appData,
-    ]
+    let deviceInfo = registrationInfo(appData: ["push_url": pushURL, "push_token": pushToken])
     if let registration = deviceRegistration, registeredPushToken != pushToken || force {
       do {
         _ = try await request(at: endpoint, path: "api/webhook/\(registration)", json: [
@@ -779,7 +778,16 @@ final class HomeAssistant {
       await saveInstanceID(at: endpoint, registration: registration)
     }
 
-    try await syncSharedAutomation(at: endpoint, token: token, refreshTriggers: force)
+    // The shared automation is household setup and needs an administrator. Everyone else only
+    // registers this phone, so an admin's first sign-in sets up calls for the whole household.
+    // Installs from before this check have no stored role: they keep the old behaviour.
+    let householdReady: Bool
+    if defaults.object(forKey: "is_admin") as? Bool ?? true {
+      try await syncSharedAutomation(at: endpoint, token: token, refreshTriggers: force)
+      householdReady = true
+    } else {
+      householdReady = try await sharedAutomationEnabled(at: endpoint, token: token)
+    }
     guard let registration = deviceRegistration else { throw DoorbellCompanionError("Missing phone registration") }
     var routes: [String: [String: String]] = [:]
     for bell in enabled {
@@ -798,7 +806,38 @@ final class HomeAssistant {
     guard (try JSONSerialization.jsonObject(with: result) as? JSON)?["success"] as? Bool == true else {
       throw DoorbellCompanionError("Home Assistant could not save this phone's doorbell subscriptions")
     }
+    // The phone is registered either way, so calls start as soon as an administrator signs in.
+    guard householdReady else {
+      defaults.removeObject(forKey: syncKey)
+      throw DoorbellCompanionError(Self.needsHouseholdSetup)
+    }
     defaults.set(subscriptionState, forKey: syncKey)
+  }
+
+  static let needsHouseholdSetup =
+    "Ask a Home Assistant administrator to sign in to Doorbell Companion once to set up doorbell calls"
+
+  private func registrationInfo(appData: JSON) -> JSON {
+    [
+      "device_name": name, "manufacturer": "Apple", "model": "iOS",
+      "app_version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") ?? "1.0",
+      "os_version": ProcessInfo.processInfo.operatingSystemVersionString, "app_data": appData,
+    ]
+  }
+
+  /// Whether an administrator has installed the shared automation and it is on. Automation
+  /// entities expose their config ID as the `id` attribute, which any user can read.
+  private func sharedAutomationEnabled(at endpoint: URL, token: String) async throws -> Bool {
+    guard let id = try Self.sharedAutomationTemplate()["id"] as? String else {
+      throw DoorbellCompanionError("Invalid doorbell automation template")
+    }
+    let data = try await request(at: endpoint, path: "api/states", token: token)
+    let states = try JSONSerialization.jsonObject(with: data) as? [JSON] ?? []
+    return states.contains { state in
+      (state["entity_id"] as? String)?.hasPrefix("automation.") == true &&
+        (state["attributes"] as? JSON)?["id"] as? String == id &&
+        state["state"] as? String == "on"
+    }
   }
 
   static func sharedAutomationTemplate() throws -> JSON {
@@ -865,8 +904,12 @@ final class HomeAssistant {
     ]]
   }
 
-  func disconnect(forceLocal: Bool = false) async throws {
-    guard let credentials else { return }
+  /// Signs out of Home Assistant. Returns a notice when this phone's Mobile App entry is still
+  /// listed because only an administrator can delete it; it no longer gets rings by then.
+  @discardableResult
+  func disconnect(forceLocal: Bool = false) async throws -> String? {
+    guard let credentials else { return nil }
+    var notice: String?
     if !forceLocal {
       let endpoint: URL
       if let pending = credentials.pendingRevocation {
@@ -878,12 +921,21 @@ final class HomeAssistant {
         } catch is HARefreshRejectedError {
           // Home Assistant already rejected this refresh token (for example, after a backup restore).
           try clearLocalSession()
-          return
+          return nil
         }
         endpoint = try await reachableEndpoint(token: token)
         let entryID = try await registrationEntryID(at: endpoint, token: token)
         if let entryID {
-          try await deleteRegistration(at: endpoint, token: token, entryID: entryID)
+          let deleted = try await deleteRegistration(at: endpoint, token: token, entryID: entryID)
+          if !deleted {
+            // Deactivating a user does not stop its webhook either, so clear the push target and
+            // subscriptions before the session is revoked.
+            if let registration = deviceRegistration {
+              try await retireRegistration(at: endpoint, registration: registration)
+            }
+            notice = "Signed out. A Home Assistant administrator can remove \"\(name)\" " +
+              "under Settings > Devices & services > Mobile App."
+          }
         }
         // The server may already have revoked the token when a retry runs.
         var pending = self.credentials ?? credentials
@@ -897,6 +949,23 @@ final class HomeAssistant {
       }
     }
     try clearLocalSession()
+    return notice
+  }
+
+  /// Leaves a registration that a standard user cannot delete without a push target or doorbells.
+  private func retireRegistration(at endpoint: URL, registration: String) async throws {
+    let subscription: JSON = ["service": "notify.\(notifyService)", "doorbells": [:] as JSON]
+    _ = try await request(at: endpoint, path: "api/webhook/\(registration)", json: [
+      "type": "register_sensor", "data": [
+        "type": "sensor", "unique_id": "doorbell_companion_subscription", "name": "Doorbell subscription",
+        "entity_category": "diagnostic", "state": 0,
+        "attributes": ["doorbell_companion_subscription": subscription],
+      ],
+    ])
+    // Home Assistant ignores update_registration without the device fields, so send them all.
+    _ = try await request(at: endpoint, path: "api/webhook/\(registration)", json: [
+      "type": "update_registration", "data": registrationInfo(appData: [:]),
+    ])
   }
 
   private func clearLocalSession() throws {
@@ -916,7 +985,7 @@ final class HomeAssistant {
     registrationServer = nil
     for key in ["doorbells", "available_actions", "global_actions", "action_icons", "local_url", "external_url", "instance_id", "ice_servers", "ice_servers_time",
                 "synced_doorbell_subscription", "registration", "registered_push_token",
-                "registration_server"] {
+                "registration_server", "is_admin"] {
       defaults.removeObject(forKey: key)
     }
   }
@@ -957,12 +1026,14 @@ final class HomeAssistant {
     return entryID
   }
 
-  private func deleteRegistration(at endpoint: URL, token: String, entryID: String) async throws {
+  /// Returns false when only an administrator may delete the entry.
+  private func deleteRegistration(at endpoint: URL, token: String, entryID: String) async throws -> Bool {
     do {
       _ = try await request(at: endpoint, path: "api/config/config_entries/entry/\(entryID)",
                             token: token, method: "DELETE", allowMissing: true)
+      return true
     } catch let error as HAHTTPError where error.status == 401 || error.status == 403 {
-      throw DoorbellCompanionError("A Home Assistant administrator must remove the phone registration")
+      return false
     } catch {
       throw DoorbellCompanionError("Could not remove the phone registration. \(error.localizedDescription)")
     }
