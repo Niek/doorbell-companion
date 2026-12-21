@@ -10,7 +10,7 @@ For installation, compatibility, and setup, see the [project README](../README.m
 2. **Doorbell discovery & warmup:** Pairs `camera.*` entities with press `binary_sensor.*` / `event.*` entities on the same device (matching the `doorbell` device class or translation key, an `_doorbell` entity ID suffix, or a Reolink **Visitor** sensor). Disables `preload_stream` so cameras such as UniFi Protect flush an immediate IDR keyframe on play, caches WebRTC ICE configuration, and refreshes expired OAuth tokens over the first reachable Home Assistant connection.
 3. **Pre-warmed sub-second WebRTC:** Races local LAN and external Home Assistant WebSockets in parallel with local SDP offer generation while the phone is still ringing, showing a snapshot immediately and switching to WebRTC at the first frame.
 4. **Two-way audio:** Negotiates send/receive audio upfront on supported cameras while keeping the microphone passive during ringing, then attaches the microphone as soon as you answer.
-5. **[Shared calls](../README.md#home-assistant-call-events):** The [automation](assets/doorbell_automation.json) tracks participants per press and reports the last hang-up. Each phone connects to the camera separately, so simultaneous talkback depends on camera support.
+5. **[Shared calls](../README.md#home-assistant-call-events):** The [automation](assets/doorbell_automation.json) tracks participants per press and reports the last hang-up. Phones signal through the [call script](assets/doorbell_call_script.json), which any signed-in user may run. Each phone connects to the camera separately, so simultaneous talkback depends on camera support.
 
 ## Android
 

@@ -20,6 +20,7 @@ flutter:
   uses-material-design: true
   assets:
     - assets/doorbell_automation.json
+    - assets/doorbell_call_script.json
     - assets/icon/app_logo.png
     # @mdi/font 7.4.47. mdi.json maps mdi:<name> to the glyph from scss/_variables.scss.
     - assets/fonts/mdi.json

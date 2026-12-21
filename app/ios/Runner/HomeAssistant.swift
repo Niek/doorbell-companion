@@ -589,6 +589,7 @@ final class HomeAssistant {
     let states = phase1[2] as? [JSON] ?? []
     let config = phase1[3] as? JSON ?? [:]
     let isAdmin = (phase1[4] as? JSON)?["is_admin"] as? Bool == true
+    let callScript = states.contains { $0["entity_id"] as? String == "script.\(Self.callScriptID)" }
 
     let disabled = Set(doorbells.filter { !$0.enabled }.map(\.camera))
     var discovered = Self.discoverDoorbells(devices: devices, entities: entities, states: states,
@@ -647,6 +648,7 @@ final class HomeAssistant {
     }
     doorbells = discovered
     defaults.set(isAdmin, forKey: "is_admin")
+    defaults.set(callScript, forKey: "call_script")
     availableActions = HAAction.discover(states: states)
     defaults.set(try? JSONEncoder().encode(availableActions), forKey: "available_actions")
     saveDoorbells()
@@ -842,6 +844,7 @@ final class HomeAssistant {
     let householdReady: Bool
     if defaults.object(forKey: "is_admin") as? Bool ?? true {
       try await syncSharedAutomation(at: endpoint, token: token, refreshTriggers: force)
+      try await syncCallScript(at: endpoint, token: token)
       householdReady = true
     } else {
       householdReady = try await sharedAutomationEnabled(at: endpoint, token: token)
@@ -935,6 +938,38 @@ final class HomeAssistant {
       key == "id" || (value as? NSObject)?.isEqual(current[key]) == true
     }) { return }
     _ = try await request(at: endpoint, path: path, token: token, json: config)
+  }
+
+  static let callScriptID = "doorbell_companion_call"
+  /// Whether Home Assistant has the call signalling script, refreshed on discovery.
+  var hasCallScript: Bool { defaults.bool(forKey: "call_script") }
+
+  /// Installs or updates the script that lets any signed-in user check, answer, join, leave and
+  /// decline calls (the general event APIs need an administrator). Older phones keep firing the
+  /// automation's events directly, so both can share a call.
+  private func syncCallScript(at endpoint: URL, token: String) async throws {
+    guard let assetURL = Bundle.main.privateFrameworksURL?
+      .appendingPathComponent("App.framework/flutter_assets/assets/doorbell_call_script.json"),
+          var config = try JSONSerialization.jsonObject(with: Data(contentsOf: assetURL)) as? JSON else {
+      throw DoorbellCompanionError("Doorbell call script template is missing")
+    }
+    config.removeValue(forKey: "id")
+    let path = "api/config/script/config/\(Self.callScriptID)"
+    let data = try await request(at: endpoint, path: path, token: token, allowMissing: true)
+    let existing = (try? JSONSerialization.jsonObject(with: data)) as? NSDictionary
+    if existing?.isEqual(to: config) != true {
+      _ = try await request(at: endpoint, path: path, token: token, json: config)
+    }
+    defaults.set(true, forKey: "call_script")
+  }
+
+  /// Runs one call signalling request without waiting for the call's state (used to decline).
+  func callScript(_ data: JSON) async throws {
+    guard !pendingDisconnect else { return }
+    let token = try await accessToken()
+    let endpoint = try await reachableEndpoint(token: token)
+    _ = try await request(at: endpoint, path: "api/services/script/\(Self.callScriptID)",
+                          token: token, json: data)
   }
 
   func postCallEvent(_ data: JSON) async throws {
@@ -1089,7 +1124,7 @@ final class HomeAssistant {
     registrationServer = nil
     for key in ["doorbells", "available_actions", "global_actions", "action_icons", "local_url", "external_url", "instance_id", "ice_servers", "ice_servers_time",
                 "synced_doorbell_subscription", "registration", "registered_push_token",
-                "registration_server", "is_admin"] {
+                "registration_server", "is_admin", "call_script"] {
       defaults.removeObject(forKey: key)
     }
   }

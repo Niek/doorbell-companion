@@ -1,0 +1,80 @@
+{
+  "id": "doorbell_companion_call",
+  "alias": "Doorbell Companion: Call signalling",
+  "description": "Lets phones check, answer, join, leave and decline shared doorbell calls without admin rights. Installed by Doorbell Companion.",
+  "mode": "parallel",
+  "max": 100,
+  "fields": {
+    "op": {"description": "check, answer, join, leave or decline", "required": true, "selector": {"text": {}}},
+    "ring": {"description": "Ring ID from the push", "required": true, "selector": {"text": {}}},
+    "phone": {"description": "This phone's participant ID for the call", "required": true, "selector": {"text": {}}},
+    "camera": {"description": "Doorbell camera entity", "required": true, "selector": {"text": {}}}
+  },
+  "sequence": [
+    {
+      "variables": {
+        "valid": "{{ op in ['check', 'answer', 'join', 'leave', 'decline'] and ring is string and ring is match('^r[0-9]+$') and phone is string and phone is match('^[A-Za-z0-9-]{1,64}$') and camera is string and camera is match('^camera[.][a-z0-9_]+$') }}",
+        "invalid": {"status": "invalid"},
+        "done": {"status": "ok"},
+        "timed_out": {"status": "timeout"}
+      }
+    },
+    {
+      "if": "{{ not valid }}",
+      "then": [{"stop": "Invalid call request", "response_variable": "invalid"}]
+    },
+    {
+      "if": "{{ op == 'decline' }}",
+      "then": [
+        {
+          "event": "doorbell_companion_call",
+          "event_data": {
+            "action": "declined",
+            "camera_entity_id": "{{ camera }}",
+            "ring_id": "{{ ring }}",
+            "call_id": "{{ phone }}"
+          }
+        },
+        {"stop": "Declined", "response_variable": "done"}
+      ]
+    },
+    {
+      "choose": [
+        {
+          "conditions": "{{ op == 'check' }}",
+          "sequence": [{"event": "doorbell_companion_check", "event_data": {"ring_id": "{{ ring }}", "call_id": "{{ phone }}", "camera_entity_id": "{{ camera }}"}}]
+        },
+        {
+          "conditions": "{{ op == 'answer' }}",
+          "sequence": [{"event": "doorbell_companion_answer", "event_data": {"ring_id": "{{ ring }}", "call_id": "{{ phone }}", "camera_entity_id": "{{ camera }}"}}]
+        },
+        {
+          "conditions": "{{ op == 'join' }}",
+          "sequence": [{"event": "doorbell_companion_join", "event_data": {"ring_id": "{{ ring }}", "call_id": "{{ phone }}", "camera_entity_id": "{{ camera }}"}}]
+        },
+        {
+          "conditions": "{{ op == 'leave' }}",
+          "sequence": [{"event": "doorbell_companion_leave", "event_data": {"ring_id": "{{ ring }}", "call_id": "{{ phone }}", "camera_entity_id": "{{ camera }}"}}]
+        }
+      ]
+    },
+    {
+      "alias": "Reply with the call's next state. A check waits longer, so a ringing phone learns about an answer at once.",
+      "wait_for_trigger": [
+        {
+          "trigger": "event",
+          "event_type": "doorbell_companion_owner",
+          "event_data": {"ring_id": "{{ ring }}"}
+        }
+      ],
+      "timeout": "{{ 10 if op == 'check' else 5 }}",
+      "continue_on_timeout": true
+    },
+    {
+      "variables": {
+        "reply": "{{ dict(wait.trigger.event.data, status='ok') if wait.trigger else timed_out }}"
+      }
+    },
+    {"stop": "Done", "response_variable": "reply"}
+  ]
+}

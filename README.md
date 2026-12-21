@@ -107,11 +107,13 @@ Doorbell Companion pairs a camera with a button on the same Home Assistant devic
 
 Trigger automations on `doorbell_companion_call` with `action` set to `answered`, `declined` or `ended`. For physical rings, `answered` fires on the first pickup and `ended` on the last hang-up. Both carry the same `camera_entity_id`, `ring_id` and `call_id`.
 
+Phones answer, join, leave and decline through `script.doorbell_companion_call`, which the app installs next to the shared automation when an administrator signs in. Phones on older app versions keep using the automation's events, so both can share a call.
+
 Open the updated app on a phone signed in with a Home Assistant admin account. The app updates the shared automation automatically. If you self-host, update the [push relay](worker/README.md) too.
 
 ## Household members
 
-Sign in once with a Home Assistant administrator account. The app installs the shared automation that rings every phone. Everyone else can sign in with their own standard account. Their phones register for calls without changing your Home Assistant setup.
+Sign in once with a Home Assistant administrator account. The app installs the shared automation that rings every phone and the script phones use to answer. Everyone else can sign in with their own standard account. Their phones register for calls without changing your Home Assistant setup.
 
 When you add a doorbell, open the app as an administrator and tap refresh so the automation includes it. Signing out with a standard account stops calls to that phone. An administrator can then remove it under **Settings → Devices & services → Mobile App**.
 

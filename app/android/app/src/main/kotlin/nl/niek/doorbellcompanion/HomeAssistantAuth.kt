@@ -73,6 +73,9 @@ object HomeAssistantAuth {
     private const val SYNCED_SUBSCRIPTION = "ha_synced_subscription"
     /** Whether the signed-in Home Assistant user is an administrator (refreshed on every discovery). */
     private const val IS_ADMIN = "ha_is_admin"
+    /** Whether Home Assistant has the call signalling script (protocol 2), refreshed on discovery. */
+    private const val CALL_SCRIPT = "ha_call_script"
+    const val CALL_SCRIPT_ID = "doorbell_companion_call"
     const val NEEDS_HOUSEHOLD_SETUP =
         "Ask a Home Assistant administrator to sign in to Doorbell Companion once to set up doorbell calls"
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
@@ -358,6 +361,7 @@ object HomeAssistantAuth {
                 .remove("last_ha_camera")
                 .remove(SYNCED_SUBSCRIPTION)
                 .remove(IS_ADMIN)
+                .remove(CALL_SCRIPT)
                 .remove(PENDING_REVOCATION)
                 .remove(PENDING_OUTCOME)
                 .apply()
@@ -775,6 +779,7 @@ object HomeAssistantAuth {
 
         val editor = p.edit().putString("ha_doorbells", arr.toString())
             .putBoolean(IS_ADMIN, finalWarmup.isAdmin)
+            .putBoolean(CALL_SCRIPT, finalWarmup.hasCallScript)
         val actionsJson = JSONArray()
         for (action in finalWarmup.actions) {
             actionsJson.put(
@@ -851,6 +856,7 @@ object HomeAssistantAuth {
         val actions: List<ActionInfo>,
         val config: JSONObject?,
         val isAdmin: Boolean,
+        val hasCallScript: Boolean,
         val capabilityResults: Map<String, JSONObject>,
         val clientConfigResults: Map<String, JSONObject>,
     )
@@ -974,6 +980,9 @@ object HomeAssistantAuth {
             actions = parseActions(results[3]?.optJSONArray("result") ?: JSONArray()),
             config = results[4]?.optJSONObject("result"),
             isAdmin = results[5]?.optJSONObject("result")?.optBoolean("is_admin") == true,
+            hasCallScript = (results[3]?.optJSONArray("result") ?: JSONArray()).let { states ->
+                (0 until states.length()).any { states.optJSONObject(it)?.optString("entity_id") == "script.$CALL_SCRIPT_ID" }
+            },
             capabilityResults = capIds.mapNotNull { (entityId, id) -> results[id]?.let { entityId to it } }.toMap(),
             clientConfigResults = configIds.mapNotNull { (entityId, id) -> results[id]?.let { entityId to it } }.toMap(),
         )
@@ -1378,6 +1387,7 @@ object HomeAssistantAuth {
         // Installs from before this check have no stored role: they keep the old behaviour.
         val householdReady = if (p.getBoolean(IS_ADMIN, true)) {
             syncSharedAutomation(context, endpoint, token, refreshTriggers)
+            syncCallScript(context, endpoint, token)
             true
         } else {
             sharedAutomationEnabled(context, endpoint, token)
@@ -1512,6 +1522,45 @@ object HomeAssistantAuth {
             }
         ) return
         saveAutomation(baseUrl, token, path, config)
+    }
+
+    /**
+     * Installs or updates the script that lets any signed-in user check, answer, join, leave and
+     * decline calls (the general event APIs need an administrator). Older phones keep firing the
+     * automation's events directly, so both can share a call.
+     */
+    private fun syncCallScript(context: Context, baseUrl: String, token: String) {
+        val asset = FlutterInjector.instance().flutterLoader().getLookupKeyForAsset("assets/doorbell_call_script.json")
+        val config = context.assets.open(asset).bufferedReader().use { JSONObject(it.readText()) }
+        config.remove("id")
+        val path = "/api/config/script/config/$CALL_SCRIPT_ID"
+        val existing = httpClient.newCall(haRequest(baseUrl, token, path).get().build()).execute().use { resp ->
+            val data = resp.body?.string().orEmpty()
+            when {
+                resp.isSuccessful -> JSONObject(data)
+                resp.code == 404 || resp.code == 400 -> null
+                else -> error("Could not read the Doorbell Companion call script (HTTP ${resp.code})")
+            }
+        }
+        if (existing != null && jsonEquals(config, existing)) {
+            prefs(context).edit().putBoolean(CALL_SCRIPT, true).apply()
+            return
+        }
+        val request = haRequest(baseUrl, token, path).post(config.toString().toRequestBody(jsonMedia)).build()
+        httpClient.newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) error("Could not save the Doorbell Companion call script (HTTP ${resp.code})")
+        }
+        prefs(context).edit().putBoolean(CALL_SCRIPT, true).apply()
+    }
+
+    fun hasCallScript(context: Context): Boolean = prefs(context).getBoolean(CALL_SCRIPT, false)
+
+    /** Runs one call signalling request without waiting for the call's state (used to decline). */
+    fun callScript(context: Context, data: JSONObject) {
+        val (endpoint, token) = callConnection(context)
+        val request = haRequest(endpoint, token, "/api/services/script/$CALL_SCRIPT_ID")
+            .post(data.toString().toRequestBody(jsonMedia)).build()
+        cleanupCall(request).use { check(it.isSuccessful) }
     }
 
     private fun saveAutomation(baseUrl: String, token: String, path: String, config: JSONObject) {
