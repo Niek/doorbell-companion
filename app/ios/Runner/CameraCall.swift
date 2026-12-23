@@ -10,7 +10,8 @@ private final class NoOpVideoEncoderFactory: NSObject, RTCVideoEncoderFactory {
 
 @MainActor
 final class CameraCall: NSObject, RTCPeerConnectionDelegate {
-  let bell: Doorbell
+  private(set) var bell: Doorbell
+  private var refreshTalkback: Bool
   private let home: HomeAssistant
   private var audioActive = false
   private static let factory = RTCPeerConnectionFactory(
@@ -57,11 +58,13 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
   init(
     bell: Doorbell,
     home: HomeAssistant,
+    refreshTalkback: Bool = false,
     workerTimeMs: Int64? = nil,
     eventTimeMs: Int64? = nil
   ) {
     self.bell = bell
     self.home = home
+    self.refreshTalkback = refreshTalkback
     super.init()
     let wallMs = Int64(Date().timeIntervalSince1970 * 1000)
     NSLog("Doorbell Companion timing: push_received elapsed_ms=0 wall_ms=%lld event_ms=%lld worker_ms=%lld",
@@ -289,10 +292,27 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
     ])
     mark("offer_sent")
 
+    // Live View can use a cached offer immediately. Never wait for this optional reply to start video.
+    var capabilityID: Int?
+    if refreshTalkback {
+      capabilityID = try? await socket.sendCommand("camera/capabilities", fields: ["entity_id": bell.camera])
+    }
+
     while !Task.isCancelled {
       let message = try await socket.receive()
       try requireAttempt(current)
       let msgID = message["id"] as? Int
+      if let id = capabilityID, msgID == id, message["type"] as? String == "result" {
+        capabilityID = nil
+        if applyLiveCapabilities(message) {
+          // Audio direction is fixed in the offer. Rebuild once with the new direction.
+          resetConnection()
+          requestMicrophoneIfNeeded()
+          reconnect()
+          return
+        }
+        continue
+      }
       if let configCommandID, msgID == configCommandID, message["type"] as? String == "result" {
         if let result = message["result"] as? JSON {
           if let servers = (result["configuration"] as? JSON)?["iceServers"] as? [JSON] {
@@ -348,6 +368,24 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
       default:
         break
       }
+    }
+  }
+
+  func applyLiveCapabilities(_ message: JSON) -> Bool {
+    guard refreshTalkback, message["success"] as? Bool == true,
+          let result = message["result"] as? JSON,
+          let supported = result["two_way_audio"] as? Bool else { return false }
+    refreshTalkback = false
+    home.saveTalkback(supported, camera: bell.camera)
+    guard bell.talkback != supported else { return false }
+    bell.talkback = supported
+    return true
+  }
+
+  func requestMicrophoneIfNeeded() {
+    guard bell.talkback, AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined else { return }
+    AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
+      Task { @MainActor in self?.updateMicrophone() }
     }
   }
 

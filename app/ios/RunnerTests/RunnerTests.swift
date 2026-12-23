@@ -8,6 +8,41 @@ final class RunnerTests: XCTestCase {
   private let ring = "r20261216113200987654123456"
 
   @MainActor
+  func testLiveViewRefreshesOnlyItsCameraAndKeepsTheMicrophoneMuted() throws {
+    let suite = "nl.niek.doorbellcompanion.test.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let front = Doorbell(camera: "camera.front", name: "Front", triggers: [], actions: ["light.porch"])
+    let back = Doorbell(camera: "camera.back", name: "Back", triggers: [], talkback: true)
+    defaults.set(try JSONEncoder().encode([front, back]), forKey: "doorbells")
+    let home = HomeAssistant(defaults: defaults, loadStoredCredentials: { nil },
+                             saveStoredCredentials: { _ in }, deleteStoredCredentials: {})
+    let enabled: JSON = ["success": true, "result": ["two_way_audio": true]]
+    let disabled: JSON = ["success": true, "result": ["two_way_audio": false]]
+    let live = CameraCall(bell: front, home: home, refreshTalkback: true)
+    live.setMuted(true)
+    XCTAssertTrue(live.applyLiveCapabilities(enabled))
+    XCTAssertTrue(live.bell.talkback)
+    XCTAssertTrue(live.muted)
+    XCTAssertFalse(live.applyLiveCapabilities(disabled), "Only rebuild once per Live View")
+    let saved = try JSONDecoder().decode([Doorbell].self, from: XCTUnwrap(defaults.data(forKey: "doorbells")))
+    XCTAssertTrue(saved[0].talkback)
+    XCTAssertEqual(saved[0].actions, front.actions)
+    XCTAssertTrue(saved[1].talkback)
+
+    let next = CameraCall(bell: live.bell, home: home, refreshTalkback: true)
+    XCTAssertFalse(next.applyLiveCapabilities(["success": false]))
+    XCTAssertFalse(next.applyLiveCapabilities(["success": true, "result": [:] as JSON]))
+    XCTAssertTrue(next.bell.talkback)
+    XCTAssertTrue(next.applyLiveCapabilities(disabled))
+    XCTAssertFalse(next.bell.talkback)
+    XCTAssertEqual(home.selectedDoorbell(camera: front.camera)?.talkback, false)
+    XCTAssertEqual(home.selectedDoorbell(camera: back.camera)?.talkback, true)
+    XCTAssertFalse(CameraCall(bell: front, home: home).applyLiveCapabilities(enabled))
+    XCTAssertFalse(CameraCall(bell: front, home: home, refreshTalkback: true).applyLiveCapabilities(disabled))
+  }
+
+  @MainActor
   func testAudioRequiresBothPickupAndActivationInEitherOrder() throws {
     let suite = "nl.niek.doorbellcompanion.test.\(UUID().uuidString)"
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

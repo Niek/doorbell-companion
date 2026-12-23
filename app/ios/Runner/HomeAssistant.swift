@@ -265,6 +265,13 @@ final class HomeAssistant {
     return servers
   }
 
+  func saveTalkback(_ supported: Bool, camera: String) {
+    guard let index = doorbells.firstIndex(where: { $0.camera == camera }),
+          doorbells[index].talkback != supported else { return }
+    doorbells[index].talkback = supported
+    saveDoorbells()
+  }
+
   /// Remembers a camera's data channel from a call's client config so the next prebuilt offer includes it.
   func saveDataChannel(_ label: String?, camera: String) {
     var changed = false
@@ -564,7 +571,8 @@ final class HomeAssistant {
       var savedICE = false
       for index in discovered.indices {
         let cap = phase2[capStartIndex + index] as? JSON
-        discovered[index].talkback = cap?["two_way_audio"] as? Bool == true
+        discovered[index].talkback = cap?["two_way_audio"] as? Bool
+          ?? selectedDoorbell(camera: discovered[index].camera)?.talkback ?? false
         let clientConfig = phase2[configStartIndex + index] as? JSON
         if !savedICE,
            let servers = (clientConfig?["configuration"] as? JSON)?["iceServers"] as? [JSON] {

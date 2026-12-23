@@ -156,6 +156,37 @@ object HomeAssistantPrewarm {
     }
 }
 
+// A prewarmed socket may authenticate before or after Live View attaches. Only send
+// once both are ready, without holding up WebRTC or querying during incoming calls.
+internal class LiveTalkbackRefresh {
+    private var request: (() -> Int)? = null
+    private var requestId: Int? = null
+    private var listener: ((Boolean) -> Unit)? = null
+
+    fun listen(onResult: (Boolean) -> Unit) {
+        if (requestId != null) return
+        listener = onResult
+        sendIfReady()
+    }
+
+    fun onAuthenticated(send: () -> Int) {
+        request = send
+        sendIfReady()
+    }
+
+    private fun sendIfReady() {
+        if (listener != null && requestId == null) requestId = request?.invoke()
+    }
+
+    fun handleResult(id: Int, capability: () -> Boolean?): Boolean {
+        if (id != requestId) return false
+        val callback = listener
+        listener = null
+        if (callback != null) capability()?.let(callback)
+        return true
+    }
+}
+
 class HomeAssistantRemote(
     private val context: Context,
     val cameraEntityId: String,
@@ -230,6 +261,8 @@ class HomeAssistantRemote(
     private val msgIdGen = AtomicInteger(1)
     private var offerMsgId = -1
     private var configMsgId = -1
+    private val talkbackRefresh = LiveTalkbackRefresh()
+    val talkback = HomeAssistantAuth.supportsTwoWayAudio(context, cameraEntityId)
     private val localCandidates = mutableListOf<IceCandidate>()
     private val pendingRemoteCandidates = mutableListOf<IceCandidate>()
 
@@ -503,6 +536,19 @@ class HomeAssistantRemote(
         losers.forEach { it.cancel() }
     }
 
+    fun refreshTalkback(listener: (Boolean) -> Unit) = schedule {
+        talkbackRefresh.listen(listener)
+    }
+
+    private fun requestCapabilities(socket: WebSocket): Int {
+        val id = msgIdGen.getAndIncrement()
+        socket.send(
+            JSONObject().put("id", id).put("type", "camera/capabilities")
+                .put("entity_id", cameraEntityId).toString()
+        )
+        return id
+    }
+
     private fun handleWsMessage(webSocket: WebSocket, label: String, text: String) {
         if (webSocket !in racingSockets) {
             webSocket.cancel()
@@ -546,9 +592,11 @@ class HomeAssistantRemote(
                             .put("entity_id", cameraEntityId)
                             .toString()
                     )
+                    talkbackRefresh.onAuthenticated { requestCapabilities(webSocket) }
                 }
                 "result" -> {
                     val id = msg.optInt("id")
+                    if (talkbackRefresh.handleResult(id) { HomeAssistantAuth.twoWayCapability(msg) }) return
                     if (id == configMsgId) {
                         msg.optJSONObject("result")?.let { result ->
                             // Applies to this call if the peer is not built yet, otherwise to the next call.
@@ -718,7 +766,7 @@ class HomeAssistantRemote(
             // Negotiating SEND_RECV can start capture even with no local track.
             // Disable input before adding streams without touching playout.
             updateMicrophone()
-            val audioDirection = if (HomeAssistantAuth.supportsTwoWayAudio(context, cameraEntityId)) {
+            val audioDirection = if (talkback) {
                 RtpTransceiver.RtpTransceiverDirection.SEND_RECV
             } else {
                 RtpTransceiver.RtpTransceiverDirection.RECV_ONLY
@@ -885,8 +933,7 @@ class HomeAssistantRemote(
     }
 
     private fun applyAnsweredAudioState() {
-        val haTwoWay = HomeAssistantAuth.supportsTwoWayAudio(context, cameraEntityId)
-        if (!haTwoWay || !serverAcceptsMic) {
+        if (!talkback || !serverAcceptsMic) {
             setMicAttached(false)
             reportStatus("Connected • Live audio (1-way)")
             return

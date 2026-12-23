@@ -94,6 +94,7 @@ class CallActivity : Activity() {
     private lateinit var retryButton: Button
     private val main = Handler(Looper.getMainLooper())
     private var automaticRetryUsed = false
+    private var liveTalkbackChecked = false
     private var retryDeadline = 0L
     private val retryWhenOnline = object : Runnable {
         override fun run() {
@@ -911,6 +912,20 @@ class CallActivity : Activity() {
         )
 
         if (!isCurrent()) return
+        if (!liveTalkbackChecked && ringId == 0L && !intent.hasExtra(RingNotification.EXTRA_JOIN_RING)) {
+            connection.refreshTalkback { supported ->
+                runOnUiThread {
+                    if (!isCurrent() || ringId != 0L) return@runOnUiThread
+                    liveTalkbackChecked = true
+                    HomeAssistantAuth.saveTwoWayAudio(this, entityId, supported)
+                    if (supported == connection.talkback) return@runOnUiThread
+                    // Audio direction is fixed in the offer. Rebuild once without answering again.
+                    closeCameraConnection()
+                    reconnectCamera()
+                    if (supported) requestMicrophoneIfNeeded()
+                }
+            }
+        }
         updateListening()
         if (answered) {
             connection.setMicMuted(muted)
@@ -1129,6 +1144,12 @@ class CallActivity : Activity() {
         finish()
     }
 
+    private fun requestMicrophoneIfNeeded() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 101)
+        }
+    }
+
     private fun answerCall(restored: Boolean = false, retryNeeded: Boolean = false) {
         RingNotification.detachCall(this)
         if (!restored && ringId != 0L && !RingNotification.answer(ringId, this)) {
@@ -1148,13 +1169,11 @@ class CallActivity : Activity() {
         // A new notification's Answer can reuse this activity after focus loss.
         // A restored activity must preserve the user's pending Retry audio instead.
         if (retryNeeded) updateAudioControls() else startAnsweredAudio()
-        val twoWay = HomeAssistantAuth.supportsTwoWayAudio(this, activeCameraEntityId)
+        val connection = haRemote
         val hasMic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        haRemote?.setMicMuted(muted)
-        haRemote?.answer(hasMic)
-        if (twoWay && !hasMic) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 101)
-        }
+        connection?.setMicMuted(muted)
+        connection?.answer(hasMic)
+        if (connection?.talkback == true) requestMicrophoneIfNeeded()
         title.text = doorbellName
         muteBtn.visibility = if (haRemote?.isMicAttached() == true) View.VISIBLE else View.GONE
         dismiss.update(R.drawable.ic_call_end, "Hang up")

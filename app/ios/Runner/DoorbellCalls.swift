@@ -365,7 +365,7 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
     // Report every VoIP invite immediately, even if the local configuration changed.
     let available = active == nil && bell != nil && home.url != nil && !home.pendingDisconnect
     if available, let bell {
-      let media = makeMedia(bell, workerTimeMs: workerTimeMs, eventTimeMs: eventTimeMs)
+      let media = CameraCall(bell: bell, home: home, workerTimeMs: workerTimeMs, eventTimeMs: eventTimeMs)
       media.snapshotReady = { [weak self] data in
         self?.handleSnapshot(data, callID: id, doorbellName: bell.name)
       }
@@ -435,7 +435,7 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
   }
 
   private func openCamera(_ bell: Doorbell, id: UUID, shared: SharedCall?, startMuted: Bool) {
-    let media = makeMedia(bell)
+    let media = CameraCall(bell: bell, home: home, refreshTalkback: shared == nil)
     media.setMuted(startMuted)
     active = Incoming(id: id, media: media, usesCallKit: false, shared: shared, answered: true)
     configureAudioSession()
@@ -445,18 +445,10 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
     } catch {
       NSLog("Doorbell Companion test audio: %@", error.localizedDescription)
     }
-    if bell.talkback, AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-      AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
-        Task { @MainActor in self?.active?.media.updateMicrophone() }
-      }
-    }
+    media.requestMicrophoneIfNeeded()
     media.answer()
     media.start()
     showCameraIfReady()
-  }
-
-  private func makeMedia(_ bell: Doorbell, workerTimeMs: Int64? = nil, eventTimeMs: Int64? = nil) -> CameraCall {
-    CameraCall(bell: bell, home: home, workerTimeMs: workerTimeMs, eventTimeMs: eventTimeMs)
   }
 
   func showCameraIfReady() {
