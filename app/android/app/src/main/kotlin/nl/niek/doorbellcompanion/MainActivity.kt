@@ -1,6 +1,7 @@
 package nl.niek.doorbellcompanion
 
 import android.Manifest
+import android.app.KeyguardManager
 import android.app.NotificationManager
 import android.content.ActivityNotFoundException
 import android.content.Intent
@@ -41,6 +42,90 @@ class MainActivity : FlutterActivity() {
             pushReady = false
             pushError = "Run Disconnect again to finish signing out of Home Assistant"
         }
+        if (savedInstanceState == null) {
+            handleDeepLink(intent)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleDeepLink(intent)
+    }
+
+    private fun handleDeepLink(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_VIEW) return
+        val uri = intent.data ?: return
+        if (uri.scheme != SignInActivity.REDIRECT_SCHEME) return
+        when (uri.host) {
+            "open" -> {
+                channel?.invokeMethod("showPreviews", null)
+            }
+            "camera" -> {
+                val cameraId = uri.pathSegments.firstOrNull()?.takeIf { it.isNotBlank() } ?: return
+                if (!HomeAssistantAuth.isConfigured(this) || HomeAssistantAuth.isPendingDisconnect(this)) return
+                val known = HomeAssistantAuth.getSavedDoorbells(this).any { it.cameraEntityId == cameraId }
+                if (!known) {
+                    Log.w("DoorbellCompanion", "Ignoring deep link for unknown camera: $cameraId")
+                    return
+                }
+                if (hasActiveCallOrRing()) {
+                    Log.i("DoorbellCompanion", "Ignoring camera deep link while a call or ring is active")
+                    return
+                }
+                val keyguard = getSystemService(KeyguardManager::class.java)
+                if (keyguard.isKeyguardLocked) {
+                    keyguard.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {
+                        override fun onDismissSucceeded() {
+                            if (!isFinishing && !isDestroyed && !keyguard.isKeyguardLocked) {
+                                openCameraDeepLink(cameraId)
+                            }
+                        }
+                    })
+                    return
+                }
+                openCameraDeepLink(cameraId)
+            }
+        }
+    }
+
+    private fun hasActiveCallOrRing(): Boolean =
+        RingNotification.hasActiveRing() || CallActivity.deepLinkGuard.isBusy()
+
+    private fun openCameraDeepLink(cameraId: String) {
+        if (!CallActivity.deepLinkGuard.tryBeginLaunch(RingNotification.hasActiveRing())) {
+            Log.i("DoorbellCompanion", "Ignoring camera deep link while a call or ring is active")
+            return
+        }
+        try {
+            openLiveView(cameraId)
+        } catch (t: Throwable) {
+            CallActivity.deepLinkGuard.onLaunchFailed()
+            HomeAssistantPrewarm.cancel()
+            throw t
+        }
+    }
+
+    private fun openLiveView(camera: String) {
+        CallTiming.start(System.currentTimeMillis().toString())
+        val (camId, doorbellName) = HomeAssistantAuth.resolveCameraForPush(
+            this,
+            mapOf("camera_entity_id" to camera),
+        )
+        HomeAssistantAuth.prefs(this).edit()
+            .putString("last_doorbell_name", doorbellName)
+            .apply { if (camId != null) putString("last_ha_camera", camId) }
+            .apply()
+        if (camId != null) {
+            HomeAssistantPrewarm.start(this, camId)
+        }
+        startActivity(
+            Intent(this, CallActivity::class.java)
+                .putExtra("doorbell_name", doorbellName)
+                .putExtra("camera_entity_id", camId)
+                .putExtra("answer", true)
+                .putExtra("start_muted", true)
+        )
     }
 
     @Deprecated("FlutterActivity is a plain Activity, so sign-in uses the platform result API")
@@ -263,26 +348,7 @@ class MainActivity : FlutterActivity() {
                 }
 
                 "testCall" -> {
-                    CallTiming.start(System.currentTimeMillis().toString())
-                    val camera = call.argument<String>("camera").orEmpty()
-                    val (camId, doorbellName) = HomeAssistantAuth.resolveCameraForPush(
-                        this,
-                        mapOf("camera_entity_id" to camera),
-                    )
-                    HomeAssistantAuth.prefs(this).edit()
-                        .putString("last_doorbell_name", doorbellName)
-                        .apply { if (camId != null) putString("last_ha_camera", camId) }
-                        .apply()
-                    if (camId != null) {
-                        HomeAssistantPrewarm.start(this, camId)
-                    }
-                    startActivity(
-                        Intent(this, CallActivity::class.java)
-                            .putExtra("doorbell_name", doorbellName)
-                            .putExtra("camera_entity_id", camId)
-                            .putExtra("answer", true)
-                            .putExtra("start_muted", true)
-                    )
+                    openLiveView(call.argument<String>("camera").orEmpty())
                     result.success(null)
                 }
 
