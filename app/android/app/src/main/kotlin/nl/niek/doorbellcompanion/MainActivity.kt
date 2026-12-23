@@ -41,6 +41,52 @@ class MainActivity : FlutterActivity() {
             pushReady = false
             pushError = "Run Disconnect again to finish signing out of Home Assistant"
         }
+        if (savedInstanceState == null) {
+            handleDeepLink(intent)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleDeepLink(intent)
+    }
+
+    private fun handleDeepLink(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_VIEW) return
+        val uri = intent.data ?: return
+        if (uri.scheme != SignInActivity.REDIRECT_SCHEME) return
+        if (uri.host != "camera") return
+        val cameraId = uri.pathSegments.firstOrNull()?.takeIf { it.isNotBlank() } ?: return
+        if (!HomeAssistantAuth.isConfigured(this) || HomeAssistantAuth.isPendingDisconnect(this)) return
+        val known = HomeAssistantAuth.getSavedDoorbells(this).any { it.cameraEntityId == cameraId }
+        if (!known) {
+            Log.w("DoorbellCompanion", "Ignoring deep link for unknown camera: $cameraId")
+            return
+        }
+        openLiveView(cameraId)
+    }
+
+    private fun openLiveView(camera: String) {
+        CallTiming.start(System.currentTimeMillis().toString())
+        val (camId, doorbellName) = HomeAssistantAuth.resolveCameraForPush(
+            this,
+            mapOf("camera_entity_id" to camera),
+        )
+        HomeAssistantAuth.prefs(this).edit()
+            .putString("last_doorbell_name", doorbellName)
+            .apply { if (camId != null) putString("last_ha_camera", camId) }
+            .apply()
+        if (camId != null) {
+            HomeAssistantPrewarm.start(this, camId)
+        }
+        startActivity(
+            Intent(this, CallActivity::class.java)
+                .putExtra("doorbell_name", doorbellName)
+                .putExtra("camera_entity_id", camId)
+                .putExtra("answer", true)
+                .putExtra("start_muted", true)
+        )
     }
 
     @Deprecated("FlutterActivity is a plain Activity, so sign-in uses the platform result API")
@@ -263,26 +309,7 @@ class MainActivity : FlutterActivity() {
                 }
 
                 "testCall" -> {
-                    CallTiming.start(System.currentTimeMillis().toString())
-                    val camera = call.argument<String>("camera").orEmpty()
-                    val (camId, doorbellName) = HomeAssistantAuth.resolveCameraForPush(
-                        this,
-                        mapOf("camera_entity_id" to camera),
-                    )
-                    HomeAssistantAuth.prefs(this).edit()
-                        .putString("last_doorbell_name", doorbellName)
-                        .apply { if (camId != null) putString("last_ha_camera", camId) }
-                        .apply()
-                    if (camId != null) {
-                        HomeAssistantPrewarm.start(this, camId)
-                    }
-                    startActivity(
-                        Intent(this, CallActivity::class.java)
-                            .putExtra("doorbell_name", doorbellName)
-                            .putExtra("camera_entity_id", camId)
-                            .putExtra("answer", true)
-                            .putExtra("start_muted", true)
-                    )
+                    openLiveView(call.argument<String>("camera").orEmpty())
                     result.success(null)
                 }
 
