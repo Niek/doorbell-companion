@@ -19,6 +19,23 @@ The Android application ID and iOS bundle ID are both `nl.niek.doorbellcompanion
 - From `worker/`, run `node --test index.test.mjs` and `npx wrangler deploy --dry-run` to test and check the relay bundle locally.
 - From the repository root, run `node --test tool/release.test.mjs` to test the release tooling offline.
 
+### Android UI checks on this Mac
+
+Check `adb devices -l` first. Prefer the POCO when attached. If it's absent, use APKSim for quick Flutter UI checks before starting an Android emulator. An already-running emulator is just as fast for relaunching the installed app.
+
+From `app/`, build the release APK and copy it outside `Documents` so APKSim can read it.
+
+```sh
+flutter build apk --release --target-platform android-arm64
+sim_dir=$(mktemp -d /private/tmp/doorbell.XXXXXX)
+cp build/app/outputs/flutter-apk/app-release.apk "$sim_dir/app.apk"
+apksim --headless --adb auto --fresh --device 400x840@2 "$sim_dir/app.apk"
+```
+
+In another terminal, run the printed `adb connect localhost:PORT` command and target `adb -s localhost:PORT` for screenshots and input. Verify the rendered Flutter screen. Stop APKSim and remove the temporary copy when done.
+
+Use the Android emulator or a phone for system UI, permissions and sign-in. Verify camera playback, audio, push delivery and locked-screen calls on a physical phone.
+
 ### Test with the Home Assistant demo
 
 Use the isolated Fly Home Assistant instance for sign-in, camera playback, and push checks. The Git-ignored `.env` at the repository root contains `REVIEW_HA_URL`, `REVIEW_HA_USERNAME`, and `REVIEW_HA_PASSWORD`. Use these values for the app's Home Assistant sign-in and keep the password out of logs, screenshots, and shared notes. The password is also stored in macOS Keychain under service `doorbell-companion-review` and account `doorbell-reviewer`.
