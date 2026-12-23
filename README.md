@@ -76,7 +76,7 @@ Checked against Home Assistant Core [2026.12.2](https://github.com/home-assistan
 | [August](https://www.home-assistant.io/integrations/august/) and [Yale Home](https://www.home-assistant.io/integrations/yale/) | None | **Snapshot only.** Video doorbells report rings, but the latest saved image may predate the ring. |
 
 > [!NOTE]
-> For [two-way audio](https://www.home-assistant.io/integrations/camera/#two-way-audio), enable **Settings → System → Labs → Two-way audio** in Home Assistant. Then open **Settings** in Doorbell Companion and tap refresh.
+> For [two-way audio](https://www.home-assistant.io/integrations/camera/#two-way-audio), enable **Settings → System → Labs → Two-way audio** in Home Assistant. Tap **View live** in Doorbell Companion to check for talkback automatically.
 
 <details>
 <summary>Custom or unlisted doorbells: how auto-discovery matches entities</summary>
@@ -101,6 +101,44 @@ Doorbell Companion pairs a camera with a button on the same Home Assistant devic
 
 **Button only fires events (no on/off sensor)?** Create a [Toggle helper](https://www.home-assistant.io/integrations/input_boolean/), add an automation that turns it on and back off when the button is pressed, and use that `input_boolean.*` entity in **State** above.
 
+## Only ring when nobody is home
+
+Create a **separate automation** in Home Assistant to turn **Doorbell Companion: Doorbell Call** off when someone arrives and back on when the last person leaves. This affects **all doorbells and phones**. Live View and **Test ring** still work at home.
+
+<details>
+<summary>Show the Home Assistant automation (YAML)</summary>
+
+Check that [`zone.home`](https://www.home-assistant.io/integrations/zone/#state) counts everyone you want to include. Paste this into the new automation's YAML editor and replace the shared automation's entity ID if yours differs.
+
+```yaml
+alias: Ring doorbells only when nobody is home
+triggers:
+  - trigger: homeassistant
+    event: start
+  - trigger: state
+    entity_id: zone.home
+    to: null
+actions:
+  - if:
+      - condition: numeric_state
+        entity_id: zone.home
+        above: 0
+    then:
+      - action: automation.turn_off
+        target:
+          entity_id: automation.doorbell_companion_doorbell_call
+        data:
+          stop_actions: false
+    else:
+      - action: automation.turn_on
+        target:
+          entity_id: automation.doorbell_companion_doorbell_call
+```
+
+After saving, **Run actions** once to apply the current occupancy. Use a real doorbell press to test it. With `stop_actions: false`, arriving home leaves calls already in progress alone.
+
+</details>
+
 ## Home Assistant call events
 
 Trigger automations on `doorbell_companion_call` with `action` set to `answered`, `declined` or `ended`. For physical rings, `answered` fires on the first pickup and `ended` on the last hang-up. Both carry the same `camera_entity_id`, `ring_id` and `call_id`.
@@ -119,7 +157,7 @@ Tap **View live** again on the network where it failed. No changes are needed in
 
 ### I can't talk back
 
-Check the **Audio** column and setup notes in the [doorbell compatibility table](#doorbell-compatibility). If your model supports talkback, enable **Settings → System → Labs → Two-way audio** in Home Assistant. In Doorbell Companion, open **Settings**, allow microphone access and tap refresh.
+Check the **Audio** column and setup notes in the [doorbell compatibility table](#doorbell-compatibility). If your model supports talkback, enable **Settings → System → Labs → Two-way audio** in Home Assistant. In Doorbell Companion, open **View live**, allow microphone access and tap **Unmute**. The stream may reconnect briefly if talkback support has changed.
 
 ## How it works
 

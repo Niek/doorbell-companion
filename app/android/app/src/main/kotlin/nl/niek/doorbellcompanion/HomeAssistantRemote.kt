@@ -156,6 +156,10 @@ object HomeAssistantPrewarm {
     }
 }
 
+// Live View may attach before or after the prewarmed socket authenticates.
+internal fun shouldRequestCapabilities(authenticated: Boolean, hasListener: Boolean, requestId: Int?): Boolean =
+    authenticated && hasListener && requestId == null
+
 class HomeAssistantRemote(
     private val context: Context,
     val cameraEntityId: String,
@@ -230,6 +234,9 @@ class HomeAssistantRemote(
     private val msgIdGen = AtomicInteger(1)
     private var offerMsgId = -1
     private var configMsgId = -1
+    private var capabilityMsgId: Int? = null
+    private var talkbackListener: ((Boolean) -> Unit)? = null
+    val talkback = HomeAssistantAuth.supportsTwoWayAudio(context, cameraEntityId)
     private val localCandidates = mutableListOf<IceCandidate>()
     private val pendingRemoteCandidates = mutableListOf<IceCandidate>()
 
@@ -503,6 +510,26 @@ class HomeAssistantRemote(
         losers.forEach { it.cancel() }
     }
 
+    fun refreshTalkback(listener: (Boolean) -> Unit) = schedule {
+        if (capabilityMsgId != null) return@schedule
+        talkbackListener = listener
+        tryRequestCapabilities()
+    }
+
+    private fun tryRequestCapabilities() {
+        if (!shouldRequestCapabilities(wsAuthed, talkbackListener != null, capabilityMsgId)) return
+        capabilityMsgId = sendCameraCommand(ws ?: return, "camera/capabilities")
+    }
+
+    private fun sendCameraCommand(socket: WebSocket, type: String): Int {
+        val id = msgIdGen.getAndIncrement()
+        socket.send(
+            JSONObject().put("id", id).put("type", type)
+                .put("entity_id", cameraEntityId).toString()
+        )
+        return id
+    }
+
     private fun handleWsMessage(webSocket: WebSocket, label: String, text: String) {
         if (webSocket !in racingSockets) {
             webSocket.cancel()
@@ -537,19 +564,16 @@ class HomeAssistantRemote(
                     if (!needInitialIceConfig) {
                         trySendOffer()
                     }
-                    val cid = msgIdGen.getAndIncrement()
-                    configMsgId = cid
-                    webSocket.send(
-                        JSONObject()
-                            .put("id", cid)
-                            .put("type", "camera/webrtc/get_client_config")
-                            .put("entity_id", cameraEntityId)
-                            .toString()
-                    )
+                    configMsgId = sendCameraCommand(webSocket, "camera/webrtc/get_client_config")
+                    tryRequestCapabilities()
                 }
                 "result" -> {
                     val id = msg.optInt("id")
-                    if (id == configMsgId) {
+                    if (id == capabilityMsgId) {
+                        val listener = talkbackListener
+                        talkbackListener = null
+                        if (listener != null) HomeAssistantAuth.twoWayCapability(msg)?.let(listener)
+                    } else if (id == configMsgId) {
                         msg.optJSONObject("result")?.let { result ->
                             // Applies to this call if the peer is not built yet, otherwise to the next call.
                             HomeAssistantAuth.saveDataChannel(context, cameraEntityId, result.optNonBlankString("dataChannel"))
@@ -718,7 +742,7 @@ class HomeAssistantRemote(
             // Negotiating SEND_RECV can start capture even with no local track.
             // Disable input before adding streams without touching playout.
             updateMicrophone()
-            val audioDirection = if (HomeAssistantAuth.supportsTwoWayAudio(context, cameraEntityId)) {
+            val audioDirection = if (talkback) {
                 RtpTransceiver.RtpTransceiverDirection.SEND_RECV
             } else {
                 RtpTransceiver.RtpTransceiverDirection.RECV_ONLY
@@ -885,8 +909,7 @@ class HomeAssistantRemote(
     }
 
     private fun applyAnsweredAudioState() {
-        val haTwoWay = HomeAssistantAuth.supportsTwoWayAudio(context, cameraEntityId)
-        if (!haTwoWay || !serverAcceptsMic) {
+        if (!talkback || !serverAcceptsMic) {
             setMicAttached(false)
             reportStatus("Connected • Live audio (1-way)")
             return

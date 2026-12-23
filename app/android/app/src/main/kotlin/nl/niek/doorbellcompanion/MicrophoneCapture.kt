@@ -1,5 +1,14 @@
 package nl.niek.doorbellcompanion
 
+// Pickup can happen between a failed prewarm and the next connection.
+// Prefer the actual offer whenever a connection is present.
+internal inline fun shouldRequestMicrophone(
+    granted: Boolean,
+    alreadyRequested: Boolean,
+    talkback: Boolean?,
+    cachedTalkback: () -> Boolean,
+): Boolean = !granted && !alreadyRequested && (talkback ?: cachedTalkback())
+
 // setAudioRecording controls the entire WebRTC factory. A prewarmed peer
 // must neither start recording nor interrupt another call's microphone.
 internal class MicrophoneCapture<T>(private val setRecording: (T, Boolean) -> Unit) {

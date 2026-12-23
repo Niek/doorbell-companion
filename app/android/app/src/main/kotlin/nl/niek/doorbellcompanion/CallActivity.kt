@@ -94,6 +94,8 @@ class CallActivity : Activity() {
     private lateinit var retryButton: Button
     private val main = Handler(Looper.getMainLooper())
     private var automaticRetryUsed = false
+    private var liveTalkbackChecked = false
+    private var microphoneRequested = false
     private var retryDeadline = 0L
     private val retryWhenOnline = object : Runnable {
         override fun run() {
@@ -440,6 +442,7 @@ class CallActivity : Activity() {
         outState.putBoolean("answered", answered)
         outState.putBoolean("audio_retry_needed", audioRetryNeeded)
         outState.putBoolean("muted", muted)
+        outState.putBoolean("microphone_requested", microphoneRequested)
         outState.putLong("ring_id", ringId)
     }
 
@@ -466,6 +469,7 @@ class CallActivity : Activity() {
             ?: intent.getLongExtra(RingNotification.EXTRA_RING_ID, 0L)
         muted = sameProcessState?.getBoolean("muted")
             ?: (adoptedRing == null && intent.getBooleanExtra("start_muted", false))
+        microphoneRequested = sameProcessState?.getBoolean("microphone_requested") == true
         val startAnswered = adoptedRing == null && (
             (sameProcessState?.getBoolean("answered", false) == true) ||
                 intent.getBooleanExtra("answer", false)
@@ -911,11 +915,21 @@ class CallActivity : Activity() {
         )
 
         if (!isCurrent()) return
-        updateListening()
-        if (answered) {
-            connection.setMicMuted(muted)
-            connection.answer(checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+        if (!liveTalkbackChecked && ringId == 0L && !intent.hasExtra(RingNotification.EXTRA_JOIN_RING)) {
+            connection.refreshTalkback { supported ->
+                runOnUiThread {
+                    if (!isCurrent() || ringId != 0L) return@runOnUiThread
+                    liveTalkbackChecked = true
+                    HomeAssistantAuth.saveTwoWayAudio(this, entityId, supported)
+                    if (supported == connection.talkback) return@runOnUiThread
+                    // Audio direction is fixed in the offer. Rebuild once without answering again.
+                    closeCameraConnection()
+                    reconnectCamera()
+                }
+            }
         }
+        updateListening()
+        if (answered) answerCamera()
         if (prewarmed == null) {
             connection.connect()
         } else {
@@ -1129,6 +1143,19 @@ class CallActivity : Activity() {
         finish()
     }
 
+    private fun answerCamera() {
+        val connection = haRemote
+        val hasMic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        connection?.setMicMuted(muted)
+        connection?.answer(hasMic)
+        val needsPermission = shouldRequestMicrophone(hasMic, microphoneRequested, connection?.talkback) {
+            HomeAssistantAuth.supportsTwoWayAudio(this, activeCameraEntityId)
+        }
+        if (!needsPermission) return
+        microphoneRequested = true
+        requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 101)
+    }
+
     private fun answerCall(restored: Boolean = false, retryNeeded: Boolean = false) {
         RingNotification.detachCall(this)
         if (!restored && ringId != 0L && !RingNotification.answer(ringId, this)) {
@@ -1148,13 +1175,7 @@ class CallActivity : Activity() {
         // A new notification's Answer can reuse this activity after focus loss.
         // A restored activity must preserve the user's pending Retry audio instead.
         if (retryNeeded) updateAudioControls() else startAnsweredAudio()
-        val twoWay = HomeAssistantAuth.supportsTwoWayAudio(this, activeCameraEntityId)
-        val hasMic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        haRemote?.setMicMuted(muted)
-        haRemote?.answer(hasMic)
-        if (twoWay && !hasMic) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 101)
-        }
+        answerCamera()
         title.text = doorbellName
         muteBtn.visibility = if (haRemote?.isMicAttached() == true) View.VISIBLE else View.GONE
         dismiss.update(R.drawable.ic_call_end, "Hang up")

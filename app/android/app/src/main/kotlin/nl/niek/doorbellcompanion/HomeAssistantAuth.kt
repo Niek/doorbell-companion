@@ -724,12 +724,7 @@ object HomeAssistantAuth {
         val twoWayCameras = mutableSetOf<String>()
         for (db in doorbells) {
             val capMsg = finalWarmup.capabilityResults[db.cameraEntityId]
-            val supportsTwoWay = if (capMsg?.optBoolean("success", false) == true) {
-                capMsg.optJSONObject("result")?.optBoolean("two_way_audio", false) == true
-            } else {
-                // Keep the previous capability if this camera's reply did not arrive before warmup finished.
-                supportsTwoWayAudio(context, db.cameraEntityId)
-            }
+            val supportsTwoWay = twoWayCapability(capMsg) ?: supportsTwoWayAudio(context, db.cameraEntityId)
             if (supportsTwoWay) twoWayCameras.add(db.cameraEntityId)
         }
         editor.putStringSet("ha_two_way_cameras", twoWayCameras)
@@ -1137,6 +1132,17 @@ object HomeAssistantAuth {
 
     fun supportsTwoWayAudio(context: Context, cameraEntityId: String): Boolean =
         cameraEntityId in (prefs(context).getStringSet("ha_two_way_cameras", emptySet()) ?: emptySet())
+
+    fun twoWayCapability(message: JSONObject?): Boolean? =
+        message?.takeIf { it.opt("success") == true }?.optJSONObject("result")?.opt("two_way_audio") as? Boolean
+
+    fun saveTwoWayAudio(context: Context, cameraEntityId: String, supported: Boolean) {
+        val p = prefs(context)
+        val cameras = p.getStringSet("ha_two_way_cameras", null).orEmpty()
+        if ((cameraEntityId in cameras) == supported) return
+        val updated = if (supported) cameras + cameraEntityId else cameras - cameraEntityId
+        p.edit().putStringSet("ha_two_way_cameras", updated).apply()
+    }
 
     /** Data channel label Home Assistant asks for in this camera's WebRTC offer (Nest WebRTC cameras need one). */
     fun dataChannel(context: Context, cameraEntityId: String): String? = try {
