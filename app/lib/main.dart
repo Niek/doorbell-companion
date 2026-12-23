@@ -247,11 +247,12 @@ class _Preview {
 }
 
 class DoorbellCompanionController extends ChangeNotifier {
-  DoorbellCompanionController() {
+  DoorbellCompanionController({this.onShowPreviews}) {
     _channel.setMethodCallHandler(_handleNativeCall);
     refreshStatus();
   }
 
+  final VoidCallback? onShowPreviews;
   static const _channel = MethodChannel('doorbell_companion');
 
   bool loaded = false;
@@ -370,6 +371,8 @@ class DoorbellCompanionController extends ChangeNotifier {
         _discoveryActive = false;
         startDiscovery();
         notifyListeners();
+      case 'showPreviews':
+        onShowPreviews?.call();
       case 'onOAuthError':
         oauthProgress = null;
         oauthError = (call.arguments as String?) ?? 'Connection failed';
@@ -586,7 +589,10 @@ class DoorbellCompanionApp extends StatefulWidget {
 }
 
 class _DoorbellCompanionAppState extends State<DoorbellCompanionApp> {
-  late final DoorbellCompanionController controller = DoorbellCompanionController();
+  final _navigatorKey = GlobalKey<NavigatorState>();
+  late final DoorbellCompanionController controller = DoorbellCompanionController(
+    onShowPreviews: () => _navigatorKey.currentState?.popUntil((route) => route.isFirst),
+  );
 
   @override
   void dispose() {
@@ -613,6 +619,7 @@ class _DoorbellCompanionAppState extends State<DoorbellCompanionApp> {
 
   @override
   Widget build(BuildContext context) => MaterialApp(
+    navigatorKey: _navigatorKey,
     title: _appName,
     debugShowCheckedModeBanner: false,
     themeMode: ThemeMode.system,

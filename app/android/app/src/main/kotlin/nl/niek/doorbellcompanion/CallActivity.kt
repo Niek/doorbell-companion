@@ -43,9 +43,11 @@ import org.webrtc.SurfaceViewRenderer
 import org.webrtc.VideoTrack
 
 class CallActivity : Activity() {
-    private companion object {
+    companion object {
         /** Shared by every instance, so a recreated call screen still knows what is in flight. */
-        val pendingActions = PendingActions()
+        private val pendingActions = PendingActions()
+        @Volatile var activeCall: CallActivity? = null
+            private set
     }
 
     private lateinit var title: TextView
@@ -461,6 +463,7 @@ class CallActivity : Activity() {
             finish()
             return
         }
+        activeCall = this
         callStart = SystemClock.elapsedRealtime()
         timing?.mark("activity_created")
         setShowWhenLocked(true)
@@ -1134,6 +1137,7 @@ class CallActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (activeCall === this) activeCall = null
         pendingActions.removeListener(actionFinished)
         timing?.mark("activity_destroyed")
         if (Build.VERSION.SDK_INT >= 33) {

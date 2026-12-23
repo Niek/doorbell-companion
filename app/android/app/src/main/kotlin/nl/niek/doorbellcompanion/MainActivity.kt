@@ -1,6 +1,7 @@
 package nl.niek.doorbellcompanion
 
 import android.Manifest
+import android.app.KeyguardManager
 import android.app.NotificationManager
 import android.content.ActivityNotFoundException
 import android.content.Intent
@@ -30,6 +31,7 @@ class MainActivity : FlutterActivity() {
     private val discoveredInternalUrls = mutableMapOf<String, String>()
     private var pushReady = false
     private var pushError: String? = null
+    private var deepLinkLaunchInFlight = false
     private val random = SecureRandom()
     private val base64Url = Base64.getUrlEncoder().withoutPadding()
     private val hostedOAuth by lazy { getSharedPreferences("pending_hosted_oauth", MODE_PRIVATE) }
@@ -56,14 +58,47 @@ class MainActivity : FlutterActivity() {
         if (intent?.action != Intent.ACTION_VIEW) return
         val uri = intent.data ?: return
         if (uri.scheme != SignInActivity.REDIRECT_SCHEME) return
-        if (uri.host != "camera") return
-        val cameraId = uri.pathSegments.firstOrNull()?.takeIf { it.isNotBlank() } ?: return
-        if (!HomeAssistantAuth.isConfigured(this) || HomeAssistantAuth.isPendingDisconnect(this)) return
-        val known = HomeAssistantAuth.getSavedDoorbells(this).any { it.cameraEntityId == cameraId }
-        if (!known) {
-            Log.w("DoorbellCompanion", "Ignoring deep link for unknown camera: $cameraId")
+        when (uri.host) {
+            "open" -> {
+                channel?.invokeMethod("showPreviews", null)
+            }
+            "camera" -> {
+                val cameraId = uri.pathSegments.firstOrNull()?.takeIf { it.isNotBlank() } ?: return
+                if (!HomeAssistantAuth.isConfigured(this) || HomeAssistantAuth.isPendingDisconnect(this)) return
+                val known = HomeAssistantAuth.getSavedDoorbells(this).any { it.cameraEntityId == cameraId }
+                if (!known) {
+                    Log.w("DoorbellCompanion", "Ignoring deep link for unknown camera: $cameraId")
+                    return
+                }
+                if (hasActiveCallOrRing()) {
+                    Log.i("DoorbellCompanion", "Ignoring camera deep link while a call or ring is active")
+                    return
+                }
+                val keyguard = getSystemService(KeyguardManager::class.java)
+                if (keyguard.isKeyguardLocked) {
+                    keyguard.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {
+                        override fun onDismissSucceeded() {
+                            if (!isFinishing && !isDestroyed && !keyguard.isKeyguardLocked) {
+                                openCameraDeepLink(cameraId)
+                            }
+                        }
+                    })
+                    return
+                }
+                openCameraDeepLink(cameraId)
+            }
+        }
+    }
+
+    private fun hasActiveCallOrRing(): Boolean =
+        deepLinkLaunchInFlight || RingNotification.hasActiveRing() || CallActivity.activeCall != null
+
+    private fun openCameraDeepLink(cameraId: String) {
+        if (hasActiveCallOrRing()) {
+            Log.i("DoorbellCompanion", "Ignoring camera deep link while a call or ring is active")
             return
         }
+        deepLinkLaunchInFlight = true
         openLiveView(cameraId)
     }
 
@@ -377,6 +412,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
+        deepLinkLaunchInFlight = false
         pushStatusToFlutter()
     }
 
