@@ -31,7 +31,6 @@ class MainActivity : FlutterActivity() {
     private val discoveredInternalUrls = mutableMapOf<String, String>()
     private var pushReady = false
     private var pushError: String? = null
-    private var deepLinkLaunchInFlight = false
     private val random = SecureRandom()
     private val base64Url = Base64.getUrlEncoder().withoutPadding()
     private val hostedOAuth by lazy { getSharedPreferences("pending_hosted_oauth", MODE_PRIVATE) }
@@ -91,15 +90,20 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun hasActiveCallOrRing(): Boolean =
-        deepLinkLaunchInFlight || RingNotification.hasActiveRing() || CallActivity.activeCall != null
+        RingNotification.hasActiveRing() || CallActivity.deepLinkGuard.isBusy()
 
     private fun openCameraDeepLink(cameraId: String) {
-        if (hasActiveCallOrRing()) {
+        if (!CallActivity.deepLinkGuard.tryBeginLaunch(RingNotification.hasActiveRing())) {
             Log.i("DoorbellCompanion", "Ignoring camera deep link while a call or ring is active")
             return
         }
-        deepLinkLaunchInFlight = true
-        openLiveView(cameraId)
+        try {
+            openLiveView(cameraId)
+        } catch (t: Throwable) {
+            CallActivity.deepLinkGuard.onLaunchFailed()
+            HomeAssistantPrewarm.cancel()
+            throw t
+        }
     }
 
     private fun openLiveView(camera: String) {
@@ -412,7 +416,6 @@ class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
-        deepLinkLaunchInFlight = false
         pushStatusToFlutter()
     }
 

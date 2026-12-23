@@ -46,6 +46,7 @@ class CallActivity : Activity() {
     companion object {
         /** Shared by every instance, so a recreated call screen still knows what is in flight. */
         private val pendingActions = PendingActions()
+        internal val deepLinkGuard = DeepLinkLaunchGuard()
         @Volatile var activeCall: CallActivity? = null
             private set
     }
@@ -464,6 +465,7 @@ class CallActivity : Activity() {
             return
         }
         activeCall = this
+        deepLinkGuard.onCallCreated()
         callStart = SystemClock.elapsedRealtime()
         timing?.mark("activity_created")
         setShowWhenLocked(true)
@@ -1137,7 +1139,10 @@ class CallActivity : Activity() {
     }
 
     override fun onDestroy() {
-        if (activeCall === this) activeCall = null
+        if (activeCall === this) {
+            activeCall = null
+            deepLinkGuard.onCallDestroyed()
+        }
         pendingActions.removeListener(actionFinished)
         timing?.mark("activity_destroyed")
         if (Build.VERSION.SDK_INT >= 33) {
