@@ -1,11 +1,26 @@
 package nl.niek.doorbellcompanion
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MicrophoneCaptureTest {
     private val changes = mutableListOf<Boolean>()
     private val mic = MicrophoneCapture<String> { _, enabled -> changes.add(enabled) }
+
+    @Test fun pickupDuringReconnectUsesCachedTalkbackAndPromptsOnlyOnce() {
+        assertTrue(shouldRequestMicrophone(false, false, null) { true })
+        assertFalse(shouldRequestMicrophone(false, false, null) { false })
+        // The reply may still be pending or the user may have declined.
+        assertFalse(shouldRequestMicrophone(false, true, true) { error("Already prompted") })
+        assertFalse(shouldRequestMicrophone(true, false, null) { error("Already granted") })
+    }
+
+    @Test fun liveViewUsesTheNewOfferWhenTalkbackChanges() {
+        assertFalse(shouldRequestMicrophone(false, false, false) { true })
+        assertTrue(shouldRequestMicrophone(false, false, true) { false })
+    }
 
     @Test fun ringingAndDeclineNeverStartCapture() {
         mic.update("front", answered = false, attached = false, muted = false)

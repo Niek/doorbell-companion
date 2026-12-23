@@ -156,36 +156,9 @@ object HomeAssistantPrewarm {
     }
 }
 
-// A prewarmed socket may authenticate before or after Live View attaches. Only send
-// once both are ready, without holding up WebRTC or querying during incoming calls.
-internal class LiveTalkbackRefresh {
-    private var request: (() -> Int)? = null
-    private var requestId: Int? = null
-    private var listener: ((Boolean) -> Unit)? = null
-
-    fun listen(onResult: (Boolean) -> Unit) {
-        if (requestId != null) return
-        listener = onResult
-        sendIfReady()
-    }
-
-    fun onAuthenticated(send: () -> Int) {
-        request = send
-        sendIfReady()
-    }
-
-    private fun sendIfReady() {
-        if (listener != null && requestId == null) requestId = request?.invoke()
-    }
-
-    fun handleResult(id: Int, capability: () -> Boolean?): Boolean {
-        if (id != requestId) return false
-        val callback = listener
-        listener = null
-        if (callback != null) capability()?.let(callback)
-        return true
-    }
-}
+// Live View may attach before or after the prewarmed socket authenticates.
+internal fun shouldRequestCapabilities(authenticated: Boolean, hasListener: Boolean, requestId: Int?): Boolean =
+    authenticated && hasListener && requestId == null
 
 class HomeAssistantRemote(
     private val context: Context,
@@ -261,7 +234,8 @@ class HomeAssistantRemote(
     private val msgIdGen = AtomicInteger(1)
     private var offerMsgId = -1
     private var configMsgId = -1
-    private val talkbackRefresh = LiveTalkbackRefresh()
+    private var capabilityMsgId: Int? = null
+    private var talkbackListener: ((Boolean) -> Unit)? = null
     val talkback = HomeAssistantAuth.supportsTwoWayAudio(context, cameraEntityId)
     private val localCandidates = mutableListOf<IceCandidate>()
     private val pendingRemoteCandidates = mutableListOf<IceCandidate>()
@@ -537,13 +511,20 @@ class HomeAssistantRemote(
     }
 
     fun refreshTalkback(listener: (Boolean) -> Unit) = schedule {
-        talkbackRefresh.listen(listener)
+        if (capabilityMsgId != null) return@schedule
+        talkbackListener = listener
+        tryRequestCapabilities()
     }
 
-    private fun requestCapabilities(socket: WebSocket): Int {
+    private fun tryRequestCapabilities() {
+        if (!shouldRequestCapabilities(wsAuthed, talkbackListener != null, capabilityMsgId)) return
+        capabilityMsgId = sendCameraCommand(ws ?: return, "camera/capabilities")
+    }
+
+    private fun sendCameraCommand(socket: WebSocket, type: String): Int {
         val id = msgIdGen.getAndIncrement()
         socket.send(
-            JSONObject().put("id", id).put("type", "camera/capabilities")
+            JSONObject().put("id", id).put("type", type)
                 .put("entity_id", cameraEntityId).toString()
         )
         return id
@@ -583,21 +564,16 @@ class HomeAssistantRemote(
                     if (!needInitialIceConfig) {
                         trySendOffer()
                     }
-                    val cid = msgIdGen.getAndIncrement()
-                    configMsgId = cid
-                    webSocket.send(
-                        JSONObject()
-                            .put("id", cid)
-                            .put("type", "camera/webrtc/get_client_config")
-                            .put("entity_id", cameraEntityId)
-                            .toString()
-                    )
-                    talkbackRefresh.onAuthenticated { requestCapabilities(webSocket) }
+                    configMsgId = sendCameraCommand(webSocket, "camera/webrtc/get_client_config")
+                    tryRequestCapabilities()
                 }
                 "result" -> {
                     val id = msg.optInt("id")
-                    if (talkbackRefresh.handleResult(id) { HomeAssistantAuth.twoWayCapability(msg) }) return
-                    if (id == configMsgId) {
+                    if (id == capabilityMsgId) {
+                        val listener = talkbackListener
+                        talkbackListener = null
+                        if (listener != null) HomeAssistantAuth.twoWayCapability(msg)?.let(listener)
+                    } else if (id == configMsgId) {
                         msg.optJSONObject("result")?.let { result ->
                             // Applies to this call if the peer is not built yet, otherwise to the next call.
                             HomeAssistantAuth.saveDataChannel(context, cameraEntityId, result.optNonBlankString("dataChannel"))
