@@ -20,6 +20,20 @@ class CallPlaybackTest {
         CallPlayback.previewAllowed(ringer, ringtone, filter, throughDnd, mode, music)
     }
 
+    @Test fun liveViewEndsOnHomeEvenThoughItStartsAnswered() {
+        assertEquals(CallBackgroundAction.END_SESSION, CallBackgroundAction.forSession(true, 0L, join = false))
+    }
+
+    @Test fun incomingRingStaysSilentInBackgroundUntilAnswered() {
+        assertEquals(CallBackgroundAction.SILENCE_PREVIEW, CallBackgroundAction.forSession(false, 42L, join = false))
+        assertEquals(CallBackgroundAction.KEEP_PLAYING, CallBackgroundAction.forSession(true, 42L, join = false))
+    }
+
+    @Test fun homeCancelsAPendingJoinButKeepsAnAcceptedJoinPlaying() {
+        assertEquals(CallBackgroundAction.END_SESSION, CallBackgroundAction.forSession(false, 0L, join = true))
+        assertEquals(CallBackgroundAction.KEEP_PLAYING, CallBackgroundAction.forSession(true, 0L, join = true))
+    }
+
     @Test fun onlyPreviewVisibleCallsWithVisitorAudio() {
         assertEquals(CallPlayback.PREVIEW, playback())
         assertEquals(CallPlayback.OFF, playback(visible = false))

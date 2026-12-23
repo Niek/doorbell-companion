@@ -47,6 +47,7 @@ class CallActivity : Activity() {
         /** Shared by every instance, so a recreated call screen still knows what is in flight. */
         private val pendingActions = PendingActions()
         internal val deepLinkGuard = DeepLinkLaunchGuard()
+        private var audioRouteOwner: CallActivity? = null
         @Volatile var activeCall: CallActivity? = null
             private set
     }
@@ -133,6 +134,9 @@ class CallActivity : Activity() {
     private var answered = false
     private var muted = false
     private var ringId: Long = 0L
+    private val backgroundAction get() = CallBackgroundAction.forSession(
+        answered, ringId, intent.hasExtra(RingNotification.EXTRA_JOIN_RING),
+    )
     private var doorbellName: String = "Doorbell"
     private var callStart = SystemClock.elapsedRealtime()
     private var timing = CallTiming.current
@@ -441,6 +445,12 @@ class CallActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // A stale notification must never create a new camera session.
+        if (intent.action == CallPlaybackService.RETURN_TO_CALL) {
+            if (activeCall == null) stopService(Intent(this, CallPlaybackService::class.java))
+            finish()
+            return
+        }
         pendingActions.addListener(actionFinished)
         val sameProcessState = savedInstanceState?.takeIf { it.getInt("pid", -1) == Process.myPid() }
         val adoptedRing = if (savedInstanceState != null && sameProcessState == null) {
@@ -693,6 +703,7 @@ class CallActivity : Activity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (intent.action == CallPlaybackService.RETURN_TO_CALL) return
         // A notification from a previous visitor must never interrupt a newer call.
         if (intent.hasExtra(RingNotification.EXTRA_JOIN_RING)) return
         val incomingRingId = intent.getLongExtra(RingNotification.EXTRA_RING_ID, 0L)
@@ -931,7 +942,14 @@ class CallActivity : Activity() {
 
     override fun onStop() {
         callVisible = false
-        if (!answered) updateListening()
+        when (backgroundAction) {
+            CallBackgroundAction.SILENCE_PREVIEW -> updateListening()
+            CallBackgroundAction.END_SESSION -> if (!isChangingConfigurations && !isFinishing) {
+                focus.stop()
+                dismissCall()
+            }
+            CallBackgroundAction.KEEP_PLAYING -> Unit
+        }
         super.onStop()
     }
 
@@ -1008,6 +1026,9 @@ class CallActivity : Activity() {
         if (!enabled) {
             haRemote?.setListening(false)
             main.removeCallbacks(checkPreview)
+            // A replacement activity may already have routed its own audio before our onStop.
+            if (audioRouteOwner !== this) return
+            audioRouteOwner = null
             if (Build.VERSION.SDK_INT >= 31) {
                 audio.clearCommunicationDevice()
             } else {
@@ -1017,6 +1038,7 @@ class CallActivity : Activity() {
             if (playback == CallPlayback.ANSWERED) audio.mode = AudioManager.MODE_NORMAL
             return
         }
+        audioRouteOwner = this
         if (playback == CallPlayback.PREVIEW) {
             // DND changes aren't broadcast to apps without notification policy access.
             main.postDelayed(checkPreview, 1000)
@@ -1116,6 +1138,13 @@ class CallActivity : Activity() {
         HomeAssistantPrewarm.cancel()
         if (!answered) timing?.mark("answered")
         answered = true
+        if (backgroundAction == CallBackgroundAction.KEEP_PLAYING) {
+            try {
+                startForegroundService(Intent(this, CallPlaybackService::class.java))
+            } catch (e: RuntimeException) {
+                Log.w("DoorbellCompanion", "Could not keep call audio active in background", e)
+            }
+        }
         // A new notification's Answer can reuse this activity after focus loss.
         // A restored activity must preserve the user's pending Retry audio instead.
         if (retryNeeded) updateAudioControls() else startAnsweredAudio()
@@ -1139,6 +1168,9 @@ class CallActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (backgroundAction == CallBackgroundAction.KEEP_PLAYING) {
+            stopService(Intent(this, CallPlaybackService::class.java))
+        }
         if (activeCall === this) {
             activeCall = null
             deepLinkGuard.onCallDestroyed()

@@ -3,6 +3,20 @@ package nl.niek.doorbellcompanion
 import android.app.NotificationManager
 import android.media.AudioManager
 
+internal enum class CallBackgroundAction {
+    SILENCE_PREVIEW, END_SESSION, KEEP_PLAYING;
+
+    companion object {
+        // View live uses answered audio too. A pending join must be cancelled before it can
+        // start a new camera and audio session while the activity is in the background.
+        fun forSession(answered: Boolean, ringId: Long, join: Boolean): CallBackgroundAction = when {
+            answered && (ringId != 0L || join) -> KEEP_PLAYING
+            !answered && ringId != 0L -> SILENCE_PREVIEW
+            else -> END_SESSION
+        }
+    }
+}
+
 internal enum class CallPlayback {
     OFF, PREVIEW, ANSWERED;
 

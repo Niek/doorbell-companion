@@ -58,6 +58,8 @@
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
         <receiver android:name=".DeclineReceiver" android:exported="false" />
         <service android:name=".RingtoneService" android:exported="false" android:foregroundServiceType="mediaPlayback" />
+        <!-- The launcher and incoming call have separate tasks. Only the call owns playback. -->
+        <service android:name=".CallPlaybackService" android:exported="false" android:foregroundServiceType="mediaPlayback" />
         <service android:name=".RingService" android:exported="false">
             <intent-filter><action android:name="com.google.firebase.MESSAGING_EVENT" /></intent-filter>
         </service>
