@@ -142,6 +142,48 @@ struct HACredentials: Codable {
   var pendingRevocation: URL?
 }
 
+/// How Disconnect takes this phone out of Home Assistant.
+///
+/// Standard users can't delete their Mobile App entry, and a session that Home Assistant has already
+/// revoked can't delete anything. The registration webhook still accepts requests in both cases and keeps
+/// delivering rings, so Disconnect clears its push target and doorbell subscriptions instead ("retiring"
+/// it) and only reports success once Home Assistant confirms both changes.
+enum RegistrationCleanup {
+  enum Plan: Equatable { case nothing, deleteEntry, retire }
+
+  /// Picks the first cleanup step. `isAdmin` is the role saved at sign-in, or nil for sessions saved before
+  /// the role was stored. A known standard user goes straight to retiring the registration: trying the
+  /// admin-only DELETE first makes Home Assistant log a failed login.
+  static func plan(isAdmin: Bool?, hasWebhook: Bool) -> Plan {
+    if isAdmin != false { return .deleteEntry }
+    return hasWebhook ? .retire : .nothing
+  }
+
+  /// True when Home Assistant accepted the emptied subscription sensor (`register_sensor` replies `success`).
+  static func sensorCleared(_ reply: Data) -> Bool {
+    (try? JSONSerialization.jsonObject(with: reply) as? [String: Any])?["success"] as? Bool == true
+  }
+
+  /// True when `update_registration` came back from this app's registration without push settings. Only the
+  /// Home Assistant instance that holds the webhook replies with its registration, so this also confirms the
+  /// request reached the right server.
+  static func registrationRetired(_ reply: Data, appID: String) -> Bool {
+    guard let registration = try? JSONSerialization.jsonObject(with: reply) as? [String: Any],
+          registration["app_id"] as? String == appID,
+          let appData = registration["app_data"] as? [String: Any] else { return false }
+    return !appData.keys.contains { $0.hasPrefix("push_") }
+  }
+
+  /// Retires the registration on the first endpoint that confirms it. A connection error or an unconfirmed
+  /// reply moves on to the next endpoint.
+  static func retireOnAny(_ endpoints: [URL], retire: (URL) async throws -> Bool) async -> Bool {
+    for endpoint in endpoints {
+      if (try? await retire(endpoint)) == true { return true }
+    }
+    return false
+  }
+}
+
 @MainActor
 final class HomeAssistant {
   static let callback = "doorbell-companion://auth-callback"
@@ -181,6 +223,8 @@ final class HomeAssistant {
     return urls
   }
   var name: String { "Doorbell Companion iOS \(deviceID)" }
+  /// The app ID this phone registers with; Home Assistant echoes it back for the registration.
+  private var appID: String { Bundle.main.bundleIdentifier ?? "nl.niek.doorbellcompanion" }
   private var notifyService: String { "mobile_app_doorbell_companion_ios_\(deviceID)" }
 
   init(
@@ -757,7 +801,6 @@ final class HomeAssistant {
       }
     }
     if deviceRegistration == nil {
-      let appID = Bundle.main.bundleIdentifier ?? "nl.niek.doorbellcompanion"
       let response = try await request(at: endpoint, path: "api/mobile_app/registrations",
                                        token: token, json: deviceInfo.merging([
         "device_id": deviceID, "app_id": appID, "app_name": "Doorbell Companion",
@@ -905,7 +948,7 @@ final class HomeAssistant {
   }
 
   /// Signs out of Home Assistant. Returns a notice when this phone's Mobile App entry is still
-  /// listed because only an administrator can delete it; it no longer gets rings by then.
+  /// listed because only an administrator can delete it, and says whether it still gets rings.
   @discardableResult
   func disconnect(forceLocal: Bool = false) async throws -> String? {
     guard let credentials else { return nil }
@@ -919,23 +962,45 @@ final class HomeAssistant {
         do {
           token = try await accessToken(forceRefresh: true)
         } catch is HARefreshRejectedError {
-          // Home Assistant already rejected this refresh token (for example, after a backup restore).
+          // Home Assistant already rejected this refresh token (for example, after a backup restore or
+          // when the user was deactivated). The registration webhook keeps delivering rings, so retire it
+          // while this phone still knows it. perform(_:at:) only sends to verified local endpoints.
+          var notice: String?
+          if let registration = deviceRegistration {
+            let retired = await RegistrationCleanup.retireOnAny(endpoints) {
+              try await self.retireRegistration(at: $0, registration: registration)
+            }
+            notice = retired ? removableEntryNotice : stillRegisteredNotice
+          }
           try clearLocalSession()
-          return nil
+          return notice
         }
         endpoint = try await reachableEndpoint(token: token)
-        let entryID = try await registrationEntryID(at: endpoint, token: token)
-        if let entryID {
-          let deleted = try await deleteRegistration(at: endpoint, token: token, entryID: entryID)
-          if !deleted {
-            // Deactivating a user does not stop its webhook either, so clear the push target and
-            // subscriptions before the session is revoked.
-            if let registration = deviceRegistration {
-              try await retireRegistration(at: endpoint, registration: registration)
-            }
-            notice = "Signed out. A Home Assistant administrator can remove \"\(name)\" " +
-              "under Settings > Devices & services > Mobile App."
+        let retire: Bool
+        switch RegistrationCleanup.plan(isAdmin: defaults.object(forKey: "is_admin") as? Bool,
+                                        hasWebhook: deviceRegistration != nil) {
+        case .nothing:
+          retire = false
+        case .retire:
+          retire = true
+        case .deleteEntry:
+          // A role saved before the user lost admin rights gets 401/403 here; retire instead.
+          if let entryID = try await registrationEntryID(at: endpoint, token: token) {
+            retire = try await !deleteRegistration(at: endpoint, token: token, entryID: entryID)
+          } else {
+            retire = false
           }
+        }
+        if retire {
+          // Deactivating a user does not stop its webhook either, so clear the push target and
+          // subscriptions before the session is revoked.
+          var retired = false
+          if let registration = deviceRegistration {
+            retired = await RegistrationCleanup.retireOnAny([endpoint]) {
+              try await self.retireRegistration(at: $0, registration: registration)
+            }
+          }
+          notice = retired ? removableEntryNotice : stillRegisteredNotice
         }
         // The server may already have revoked the token when a retry runs.
         var pending = self.credentials ?? credentials
@@ -952,20 +1017,32 @@ final class HomeAssistant {
     return notice
   }
 
-  /// Leaves a registration that a standard user cannot delete without a push target or doorbells.
-  private func retireRegistration(at endpoint: URL, registration: String) async throws {
+  private var removableEntryNotice: String {
+    "Signed out. A Home Assistant administrator can remove \"\(name)\" under Settings > Devices & services > Mobile App."
+  }
+
+  private var stillRegisteredNotice: String {
+    "Signed out, but this phone may still get doorbell notifications. Ask a Home Assistant administrator " +
+      "to remove \"\(name)\" under Settings > Devices & services > Mobile App."
+  }
+
+  /// Leaves a registration that this session cannot delete without a push target or doorbells.
+  /// Returns true only when Home Assistant confirms both changes.
+  private func retireRegistration(at endpoint: URL, registration: String) async throws -> Bool {
     let subscription: JSON = ["service": "notify.\(notifyService)", "doorbells": [:] as JSON]
-    _ = try await request(at: endpoint, path: "api/webhook/\(registration)", json: [
+    let sensor = try await request(at: endpoint, path: "api/webhook/\(registration)", json: [
       "type": "register_sensor", "data": [
         "type": "sensor", "unique_id": "doorbell_companion_subscription", "name": "Doorbell subscription",
         "entity_category": "diagnostic", "state": 0,
         "attributes": ["doorbell_companion_subscription": subscription],
       ],
     ])
+    guard RegistrationCleanup.sensorCleared(sensor) else { return false }
     // Home Assistant ignores update_registration without the device fields, so send them all.
-    _ = try await request(at: endpoint, path: "api/webhook/\(registration)", json: [
+    let reply = try await request(at: endpoint, path: "api/webhook/\(registration)", json: [
       "type": "update_registration", "data": registrationInfo(appData: [:]),
     ])
+    return RegistrationCleanup.registrationRetired(reply, appID: appID)
   }
 
   private func clearLocalSession() throws {

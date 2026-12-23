@@ -58,6 +58,8 @@ Doorbell Companion rings your phone like a real call instead—a full-screen cal
 
 Before uninstalling, use **Settings → Home Assistant → Disconnect** and wait for it to finish. This removes the phone's doorbell subscriptions and Mobile App registration and revokes its Home Assistant session, while leaving the shared automation active for other phones.
 
+**Lost or reset phone:** Deactivating or deleting the Home Assistant user doesn't stop the rings. The phone's Mobile App registration keeps its own webhook. An administrator should remove the phone under **Settings → Devices & services → Mobile App**, which stops notifications straight away. If the app says the phone may still get doorbell notifications after Disconnect, do the same.
+
 ## Doorbell compatibility
 
 Checked against Home Assistant Core [2026.12.2](https://github.com/home-assistant/core/tree/2026.12.2/homeassistant/components). Support varies by model. We haven't tested every doorbell on hardware.
