@@ -105,6 +105,9 @@ Doorbell Companion pairs a camera with a button on the same Home Assistant devic
 
 Create a **separate automation** in Home Assistant to turn **Doorbell Companion: Doorbell Call** off when someone arrives and back on when the last person leaves. This affects **all doorbells and phones**. Live View and **Test ring** still work at home.
 
+<details>
+<summary>Show the Home Assistant automation (YAML)</summary>
+
 Check that [`zone.home`](https://www.home-assistant.io/integrations/zone/#state) counts everyone you want to include. Paste this into the new automation's YAML editor and replace the shared automation's entity ID if yours differs.
 
 ```yaml
@@ -133,6 +136,8 @@ actions:
 ```
 
 After saving, **Run actions** once to apply the current occupancy. Use a real doorbell press to test it. With `stop_actions: false`, arriving home leaves calls already in progress alone.
+
+</details>
 
 ## Home Assistant call events
 
