@@ -94,9 +94,11 @@ internal class SharedCall(
     private var subscribed = false
     private var closed = false
     private var sequence = 1
-    private var useScript = HomeAssistantAuth.hasCallScript(context)
-    /** Script requests awaiting a reply, by WebSocket message ID. */
-    private val pending = HashMap<Int, String>()
+    private val isAdmin = HomeAssistantAuth.isAdmin(context)
+    // Only an administrator can use the event fallback, so everyone else always tries the script:
+    // a phone that signed in before the household was set up may still have a stale result.
+    private var useScript = HomeAssistantAuth.hasCallScript(context) || !isAdmin
+    private val replies = ScriptReplies()
     private val deadline = Runnable {
         if (claim.phase == CallClaim.Phase.JOINING) {
             val callback = joinResult
@@ -143,7 +145,7 @@ internal class SharedCall(
     fun close() {
         closed = true
         subscribed = false
-        pending.clear()
+        replies.reset()
         elsewhere = {}
         joinResult = null
         main.removeCallbacksAndMessages(null)
@@ -167,23 +169,37 @@ internal class SharedCall(
 
     /** Handles a script reply. Returns false for messages that are not script replies. */
     private fun scriptReply(webSocket: WebSocket, msg: JSONObject): Boolean {
-        val op = pending.remove(msg.optInt("id")) ?: return false
-        if (!msg.optBoolean("success")) {
-            if (msg.optJSONObject("error")?.optString("code") == "not_found") {
-                // An administrator has not updated the household yet: use the automation's events.
-                useScript = false
-                pending.clear()
-                subscribe(webSocket)
-            } else {
-                failed()
-            }
-            return true
-        }
         val reply = msg.optJSONObject("result")?.optJSONObject("response")
-        if (reply?.optString("status") == "ok") resolve(reply)
-        // Timed out, or a state this phone had to ignore: ask again unless a request is outstanding.
-        if (!closed && claim.request != null && pending.isEmpty()) sendRequest()
-        Log.d("DoorbellCompanion", "Call $op -> ${reply?.optString("status")}")
+        val next = replies.reply(
+            msg.optInt("id"),
+            msg.optBoolean("success"),
+            msg.optJSONObject("error")?.optString("code"),
+            reply?.optString("status"),
+        ) ?: return false
+        Log.d("DoorbellCompanion", "Call script reply -> $next")
+        when (next) {
+            ScriptReplies.Next.IGNORE -> return true
+            ScriptReplies.Next.STOP -> {
+                failed()
+                return true
+            }
+            ScriptReplies.Next.FALLBACK -> {
+                if (!isAdmin) {
+                    failed()
+                    return true
+                }
+                // An administrator has not updated the household yet: use the automation's events.
+                // Requests resume once the subscription is confirmed.
+                useScript = false
+                subscribed = false
+                subscribe(webSocket)
+                return true
+            }
+            ScriptReplies.Next.RESOLVE -> resolve(reply!!)
+            ScriptReplies.Next.RESEND -> Unit
+        }
+        // A state this phone had to ignore, or no news yet: ask again unless a request is outstanding.
+        if (!closed && replies.isEmpty) sendRequest()
         return true
     }
 
@@ -193,7 +209,7 @@ internal class SharedCall(
             try {
                 if (useScript) {
                     HomeAssistantAuth.callScript(context, scriptData("decline"))
-                } else {
+                } else if (isAdmin) {
                     HomeAssistantAuth.postCallEvent(context, data().put("action", "declined"))
                 }
             } catch (_: Exception) {
@@ -236,7 +252,7 @@ internal class SharedCall(
                     "result" -> if (scriptReply(webSocket, msg)) {
                         Unit
                     } else if (!msg.optBoolean("success")) {
-                        failed()
+                        if (!useScript) failed() // The event APIs need an administrator.
                     } else if (msg.optInt("id") == subscription) {
                         subscribed = true
                         sendRequest()
@@ -255,7 +271,7 @@ internal class SharedCall(
                 socket = null
                 ws.cancel()
                 subscribed = false
-                pending.clear()
+                replies.reset()
                 main.removeCallbacks(retry)
                 main.postDelayed(reconnect, 1000)
             }
@@ -266,10 +282,10 @@ internal class SharedCall(
         val action = claim.request ?: return
         if (useScript) {
             // Replies carry the state, so there is nothing to retry until one arrives.
-            if (action in pending.values) return
+            if (replies.isPending(action) || !subscribed) return
             val socket = socket ?: return
             val id = ++sequence
-            pending[id] = action
+            replies.reserve(id, action)
             socket.send(JSONObject().put("id", id).put("type", "call_service").put("domain", "script")
                 .put("service", HomeAssistantAuth.CALL_SCRIPT_ID).put("service_data", scriptData(action))
                 .put("return_response", true).toString())

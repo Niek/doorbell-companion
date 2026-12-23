@@ -775,6 +775,131 @@ final class RunnerTests: XCTestCase {
     XCTAssertNil(stored)
   }
 
+  @MainActor
+  func testExistingAdminUpgradeInstallsTheCallScriptOnce() async throws {
+    let suite = "nl.niek.doorbellcompanion.test.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let bells = [Doorbell(camera: "camera.front", name: "Front", triggers: ["binary_sensor.front"])]
+    defaults.set(try JSONEncoder().encode(bells), forKey: "doorbells")
+    defaults.set("existing12345", forKey: "device_id")
+    defaults.set("webhook-123", forKey: "registration")
+    defaults.set("push", forKey: "registered_push_token")
+    defaults.set("instance", forKey: "instance_id")
+    defaults.set(true, forKey: "is_admin")
+    defaults.set("user-1", forKey: "user_id")
+    // What the previous version saved after its last sync: same doorbells and push token.
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = .sortedKeys
+    defaults.set(try Data("shared-calls-v2:".utf8) + encoder.encode(bells), forKey: "synced_doorbell_subscription")
+
+    var stored: HACredentials? = HACredentials(
+      url: URL(string: "https://ha.example.com")!,
+      clientID: "https://relay.example.com/ios",
+      refreshToken: "refresh",
+      accessToken: "access",
+      expiration: Date().addingTimeInterval(1800)
+    )
+    let log = RequestLog()
+    let session = StubURLProtocol.makeSession { request in
+      log.record(request)
+      switch (request.httpMethod ?? "GET", request.url?.path ?? "") {
+      case (_, "/api/"), (_, "/api"): return stubReply(request, 200, #"{"message":"API running."}"#)
+      case ("GET", let path) where path.hasPrefix("/api/config/"):
+        return stubReply(request, 400, #"{"message":"Resource not found"}"#)
+      case ("POST", let path) where path.hasPrefix("/api/config/"): return stubReply(request, 200, #"{"result":"ok"}"#)
+      case ("POST", "/api/webhook/webhook-123"): return stubReply(request, 201, #"{"success":true}"#)
+      default:
+        XCTFail("Unexpected request to \(request.url?.path ?? "")")
+        return stubReply(request, 404, "{}")
+      }
+    }
+
+    let home = HomeAssistant(
+      defaults: defaults,
+      session: session,
+      loadStoredCredentials: { stored },
+      saveStoredCredentials: { stored = $0 },
+      deleteStoredCredentials: { stored = nil }
+    )
+    try await home.setupPush(token: "push")
+
+    let script = log.requests.filter { $0.method == "POST" && $0.path == "/api/config/script/config/doorbell_companion_call" }
+    XCTAssertEqual(script.count, 1)
+    XCTAssertEqual((script.first?.body?["variables"] as? JSON)?[CallScript.marker] as? Int, CallScript.version)
+    let sensor = log.requests.first { $0.type == "register_sensor" }
+    let subscription = (sensor?.data?["attributes"] as? JSON)?["doorbell_companion_subscription"] as? JSON
+    XCTAssertEqual(subscription?["user_id"] as? String, "user-1")
+    XCTAssertTrue(home.hasCallScript)
+
+    // The next sync has nothing to do.
+    let before = log.requests.count
+    try await home.setupPush(token: "push")
+    XCTAssertEqual(log.requests.count, before)
+  }
+
+  func testCallScriptMarkerKeepsOtherScripts() {
+    XCTAssertEqual(CallScript.install(existingMarker: nil, exists: false), .write)
+    XCTAssertEqual(CallScript.install(existingMarker: 1, exists: true), .write)
+    XCTAssertEqual(CallScript.install(existingMarker: CallScript.version, exists: true), .keepOurs)
+    XCTAssertEqual(CallScript.install(existingMarker: CallScript.version + 1, exists: true), .keepOurs)
+    XCTAssertEqual(CallScript.install(existingMarker: nil, exists: true), .leaveAlone)
+    XCTAssertTrue(CallScript.compatible(status: "ok", version: 2))
+    XCTAssertFalse(CallScript.compatible(status: "ok", version: 1))
+    XCTAssertFalse(CallScript.compatible(status: "invalid", version: nil))
+  }
+
+  func testQuickHangUpSendsAnswerThenOneLeave() throws {
+    var replies = ScriptReplies()
+    var claim = try XCTUnwrap(CallClaim(ringID: "r20261223000000000000100001", id: UUID()))
+    var sent: [String] = []
+    var nextID = 0
+    func send() {
+      guard let action = claim.request, !replies.isPending(action) else { return }
+      nextID += 1
+      replies.reserve(nextID, action: action)
+      sent.append(action)
+    }
+
+    claim.answer()
+    send()
+    // Hung up before HA confirmed the pickup: wait for the confirmation.
+    XCTAssertEqual(claim.finish(), .ignore)
+    // The reply can come back before the send returns; the ID is already recorded.
+    XCTAssertEqual(replies.reply(id: 1, success: true, errorCode: nil, status: "ok"), .resolve)
+    XCTAssertEqual(claim.resolve(ring: claim.ringID, owner: claim.callID, participants: [claim.callID], left: []), .leave)
+    send()
+    if replies.isEmpty { send() } // The reply handler asks again only when nothing is outstanding.
+    XCTAssertEqual(sent, ["answer", "leave"])
+  }
+
+  func testScriptRepliesStopOnInvalidAndBoundTimeouts() {
+    var replies = ScriptReplies(maxTimeouts: 3)
+    replies.reserve(1, action: "check")
+    XCTAssertEqual(replies.reply(id: 1, success: true, errorCode: nil, status: "invalid"), .stop)
+    replies.reserve(2, action: "check")
+    XCTAssertEqual(replies.reply(id: 2, success: true, errorCode: nil, status: nil), .stop)
+
+    let outcomes = (3...6).map { id -> ScriptReplies.Next? in
+      replies.reserve(id, action: "check")
+      return replies.reply(id: id, success: true, errorCode: nil, status: "timeout")
+    }
+    XCTAssertEqual(outcomes, [.resend, .resend, .resend, .stop])
+  }
+
+  func testOverlappingNotFoundRepliesFallBackOnceAndLateRepliesAreIgnored() {
+    var replies = ScriptReplies()
+    replies.reserve(1, action: "check")
+    replies.reserve(2, action: "answer")
+    XCTAssertEqual(replies.reply(id: 1, success: false, errorCode: "not_found", status: nil), .fallback)
+    // The second not_found must not close the fallback before the answer goes out.
+    XCTAssertEqual(replies.reply(id: 2, success: false, errorCode: "not_found", status: nil), .ignore)
+
+    replies.reserve(3, action: "check")
+    replies.reset() // A new WebSocket.
+    XCTAssertNil(replies.reply(id: 3, success: true, errorCode: nil, status: "ok"))
+  }
+
   func testRegistrationCleanupChecksHomeAssistantReplies() {
     XCTAssertEqual(RegistrationCleanup.plan(isAdmin: false, hasWebhook: true), .retire)
     XCTAssertEqual(RegistrationCleanup.plan(isAdmin: false, hasWebhook: false), .nothing)
@@ -837,9 +962,11 @@ final class RunnerTests: XCTestCase {
 private final class RequestLog: @unchecked Sendable {
   struct Entry {
     let host: String
+    let method: String
     let path: String
     let type: String?
     let data: [String: Any]?
+    let body: [String: Any]?
   }
 
   private let lock = NSLock()
@@ -855,8 +982,9 @@ private final class RequestLog: @unchecked Sendable {
   func record(_ request: URLRequest) -> [String: Any]? {
     let body = requestJSON(request)
     lock.lock()
-    entries.append(Entry(host: request.url?.host ?? "", path: request.url?.path ?? "",
-                         type: body?["type"] as? String, data: body?["data"] as? [String: Any]))
+    entries.append(Entry(host: request.url?.host ?? "", method: request.httpMethod ?? "GET",
+                         path: request.url?.path ?? "", type: body?["type"] as? String,
+                         data: body?["data"] as? [String: Any], body: body))
     lock.unlock()
     return body
   }

@@ -1,7 +1,7 @@
 {
   "id": "doorbell_companion_doorbell_call",
   "alias": "Doorbell Companion: Doorbell Call",
-  "description": "Sends a call to each phone subscribed to the doorbell that rang.",
+  "description": "Sends a call to each phone subscribed to the doorbell that rang, and accepts call requests only from the Home Assistant users those phones belong to.",
   "mode": "parallel",
   "max": 100,
   "triggers": [
@@ -42,47 +42,102 @@
         {
           "variables": {
             "ring_id": "r{{ now().strftime('%Y%m%d%H%M%S%f') }}{{ range(100000, 200000) | random }}",
-            "deadline": "{{ as_timestamp(now()) + 65 }}"
+            "deadline": "{{ as_timestamp(now()) + 65 }}",
+            "subscribers": "{% set ns = namespace(items=[]) %}{% for item in integration_entities('mobile_app') | select('match', '^sensor[.]') | map('state_attr', 'doorbell_companion_subscription') | select('mapping') %}{% if item.doorbells is mapping and trigger.id | default('') in item.doorbells %}{% set ns.items = ns.items + [item] %}{% endif %}{% endfor %}{{ ns.items }}"
+          }
+        },
+        {
+          "alias": "Capture who may take part and which camera rang, so requests can't change them",
+          "variables": {
+            "recipients": "{{ subscribers | map(attribute='user_id') | select('string') | unique | list }}",
+            "camera": "{{ subscribers[0].doorbells[trigger.id].camera_entity_id if subscribers else '' }}",
+            "claims": {},
+            "answered": false,
+            "owner": ""
           }
         },
         {
           "repeat": {
-            "for_each": "{{ integration_entities('mobile_app') | select('match', '^sensor[.]') | map('state_attr', 'doorbell_companion_subscription') | select('mapping') | list }}",
+            "for_each": "{{ subscribers }}",
             "sequence": [
               {
-                "if": "{{ trigger.id | default('') in repeat.item.doorbells }}",
-                "then": [
-                  {
-                    "event": "doorbell_companion_send_call",
-                    "event_data": {
-                      "ring_id": "{{ ring_id }}",
-                      "service": "{{ repeat.item.service }}",
-                      "doorbell": "{{ repeat.item.doorbells[trigger.id] }}"
-                    }
-                  }
-                ]
+                "event": "doorbell_companion_send_call",
+                "event_data": {
+                  "ring_id": "{{ ring_id }}",
+                  "service": "{{ repeat.item.service }}",
+                  "doorbell": "{{ repeat.item.doorbells[trigger.id] }}"
+                }
               }
             ]
           }
         },
         {
-          "alias": "Accept one answer for this press, even if several phones pick up together",
-          "wait_for_trigger": [
-            {
-              "trigger": "event",
-              "event_type": "doorbell_companion_answer",
-              "event_data": { "ring_id": "{{ ring_id }}" }
-            }
-          ],
-          "timeout": 65,
-          "continue_on_timeout": false
+          "alias": "Accept one answer for this press, even if several phones pick up together. A decline only silences that phone.",
+          "repeat": {
+            "sequence": [
+              {
+                "wait_for_trigger": [
+                  {
+                    "trigger": "event",
+                    "event_type": [
+                      "doorbell_companion_answer",
+                      "doorbell_companion_decline"
+                    ],
+                    "event_data": {
+                      "ring_id": "{{ ring_id }}"
+                    }
+                  }
+                ],
+                "timeout": "{{ [deadline - as_timestamp(now()), 0] | max }}",
+                "continue_on_timeout": false
+              },
+              {
+                "variables": {
+                  "accepted": "{{ wait.trigger.event.data.call_id is defined and wait.trigger.event.data.call_id is string and wait.trigger.event.data.call_id != '' and wait.trigger.event.context.user_id in recipients and claims.get(wait.trigger.event.data.call_id, wait.trigger.event.context.user_id) == wait.trigger.event.context.user_id }}",
+                  "actor": "{{ wait.trigger.event.data.call_id | default('') }}"
+                }
+              },
+              {
+                "if": "{{ accepted }}",
+                "then": [
+                  {
+                    "variables": {
+                      "claims": "{{ dict(claims.items() | list + [(actor, wait.trigger.event.context.user_id)]) }}"
+                    }
+                  },
+                  {
+                    "if": "{{ wait.trigger.event.event_type == 'doorbell_companion_decline' }}",
+                    "then": [
+                      {
+                        "event": "doorbell_companion_call",
+                        "event_data": {
+                          "action": "declined",
+                          "camera_entity_id": "{{ camera }}",
+                          "ring_id": "{{ ring_id }}",
+                          "call_id": "{{ actor }}"
+                        }
+                      }
+                    ],
+                    "else": [
+                      {
+                        "variables": {
+                          "answered": true,
+                          "owner": "{{ actor }}"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            ],
+            "until": "{{ answered }}"
+          }
         },
         {
           "variables": {
-            "owner": "{{ wait.trigger.event.data.call_id }}",
             "participants": "{{ [owner] }}",
             "left": [],
-            "camera": "{{ wait.trigger.event.data.camera_entity_id }}"
+            "broadcast": true
           }
         },
         {
@@ -99,23 +154,32 @@
           "repeat": {
             "sequence": [
               {
-                "event": "doorbell_companion_owner",
-                "event_data": {
-                  "ring_id": "{{ ring_id }}",
-                  "call_id": "{{ owner }}",
-                  "participants": "{{ participants }}",
-                  "left": "{{ left }}"
-                }
+                "if": "{{ broadcast }}",
+                "then": [
+                  {
+                    "event": "doorbell_companion_owner",
+                    "event_data": {
+                      "ring_id": "{{ ring_id }}",
+                      "call_id": "{{ owner }}",
+                      "participants": "{{ participants }}",
+                      "left": "{{ left }}"
+                    }
+                  }
+                ]
               },
               {
                 "wait_for_trigger": [
                   {
                     "trigger": "event",
                     "event_type": [
-                      "doorbell_companion_check", "doorbell_companion_answer",
-                      "doorbell_companion_join", "doorbell_companion_leave"
+                      "doorbell_companion_check",
+                      "doorbell_companion_answer",
+                      "doorbell_companion_join",
+                      "doorbell_companion_leave"
                     ],
-                    "event_data": { "ring_id": "{{ ring_id }}" }
+                    "event_data": {
+                      "ring_id": "{{ ring_id }}"
+                    }
                   }
                 ],
                 "timeout": "{{ 43200 if participants else [deadline - as_timestamp(now()), 0] | max }}",
@@ -123,40 +187,65 @@
               },
               {
                 "variables": {
-                  "actor": "{{ wait.trigger.event.data.call_id }}",
+                  "accepted": "{{ wait.trigger.event.data.call_id is defined and wait.trigger.event.data.call_id is string and wait.trigger.event.data.call_id != '' and wait.trigger.event.context.user_id in recipients and claims.get(wait.trigger.event.data.call_id, wait.trigger.event.context.user_id) == wait.trigger.event.context.user_id }}",
+                  "actor": "{{ wait.trigger.event.data.call_id | default('') }}",
                   "request": "{{ wait.trigger.event.event_type }}"
                 }
               },
               {
-                "choose": [
+                "alias": "Ignore requests from users the ring wasn't sent to, and call IDs claimed by another user",
+                "variables": {
+                  "broadcast": "{{ accepted }}"
+                }
+              },
+              {
+                "if": "{{ accepted }}",
+                "then": [
                   {
-                    "conditions": "{{ request == 'doorbell_companion_join' and participants and actor not in participants and actor not in left }}",
-                    "sequence": [
-                      { "variables": { "participants": "{{ participants + [actor] }}" } }
-                    ]
+                    "variables": {
+                      "claims": "{{ dict(claims.items() | list + [(actor, wait.trigger.event.context.user_id)]) }}"
+                    }
                   },
                   {
-                    "conditions": "{{ request == 'doorbell_companion_leave' and actor not in left }}",
-                    "sequence": [
+                    "choose": [
                       {
-                        "variables": {
-                          "was_present": "{{ actor in participants }}",
-                          "participants": "{{ participants | reject('eq', actor) | list }}",
-                          "left": "{{ left + [actor] }}"
-                        }
+                        "conditions": "{{ request == 'doorbell_companion_join' and participants and actor not in participants and actor not in left }}",
+                        "sequence": [
+                          {
+                            "variables": {
+                              "participants": "{{ participants + [actor] }}"
+                            }
+                          }
+                        ]
                       },
                       {
-                        "if": "{{ was_present and not participants }}",
-                        "then": [
-                          { "variables": { "deadline": "{{ [deadline, as_timestamp(now()) + 15] | max }}" } },
+                        "conditions": "{{ request == 'doorbell_companion_leave' and actor not in left }}",
+                        "sequence": [
                           {
-                            "event": "doorbell_companion_call",
-                            "event_data": {
-                              "action": "ended",
-                              "camera_entity_id": "{{ camera }}",
-                              "ring_id": "{{ ring_id }}",
-                              "call_id": "{{ owner }}"
+                            "variables": {
+                              "was_present": "{{ actor in participants }}",
+                              "participants": "{{ participants | reject('eq', actor) | list }}",
+                              "left": "{{ left + [actor] }}"
                             }
+                          },
+                          {
+                            "if": "{{ was_present and not participants }}",
+                            "then": [
+                              {
+                                "variables": {
+                                  "deadline": "{{ [deadline, as_timestamp(now()) + 15] | max }}"
+                                }
+                              },
+                              {
+                                "event": "doorbell_companion_call",
+                                "event_data": {
+                                  "action": "ended",
+                                  "camera_entity_id": "{{ camera }}",
+                                  "ring_id": "{{ ring_id }}",
+                                  "call_id": "{{ owner }}"
+                                }
+                              }
+                            ]
                           }
                         ]
                       }
