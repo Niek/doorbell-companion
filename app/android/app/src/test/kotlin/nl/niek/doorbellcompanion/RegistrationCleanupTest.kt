@@ -67,4 +67,20 @@ class RegistrationCleanupTest {
         assertEquals(listOf("http://local", "https://remote"), tried)
         assertFalse(RegistrationCleanup.retireOnAny(emptyList()) { true })
     }
+
+    @Test fun aRetriedDisconnectKeepsTheCleanupWarning() {
+        // The first Disconnect could not confirm the cleanup, then revoking the session failed.
+        val saved = RegistrationCleanup.Outcome.of(false).saved
+        // The retry skips the cleanup, so it must show the warning saved with the pending revocation.
+        assertEquals(RegistrationCleanup.Outcome.STILL_REGISTERED, RegistrationCleanup.Outcome.fromSaved(saved))
+        assertEquals(
+            RegistrationCleanup.Outcome.REMOVABLE,
+            RegistrationCleanup.Outcome.fromSaved(RegistrationCleanup.Outcome.of(true).saved),
+        )
+        assertEquals(
+            RegistrationCleanup.Outcome.NONE,
+            RegistrationCleanup.Outcome.fromSaved(RegistrationCleanup.Outcome.of(null).saved),
+        )
+        assertEquals(RegistrationCleanup.Outcome.NONE, RegistrationCleanup.Outcome.fromSaved(null))
+    }
 }

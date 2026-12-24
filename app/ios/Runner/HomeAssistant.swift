@@ -140,6 +140,8 @@ struct HACredentials: Codable {
   var accessToken: String
   var expiration: Date
   var pendingRevocation: URL?
+  /// The cleanup result saved with `pendingRevocation`, so a retried Disconnect still shows its warning.
+  var pendingOutcome: RegistrationCleanup.Outcome?
 }
 
 /// How Disconnect takes this phone out of Home Assistant.
@@ -150,6 +152,19 @@ struct HACredentials: Codable {
 /// it) and only reports success once Home Assistant confirms both changes.
 enum RegistrationCleanup {
   enum Plan: Equatable { case nothing, deleteEntry, retire }
+
+  /// What the user is told after signing out. `retired` is nil when nothing was retired.
+  enum Outcome: String, Codable, Equatable {
+    case none, removable, stillRegistered
+
+    init(retired: Bool?) {
+      switch retired {
+      case nil: self = .none
+      case true?: self = .removable
+      case false?: self = .stillRegistered
+      }
+    }
+  }
 
   /// Picks the first cleanup step. `isAdmin` is the role saved at sign-in, or nil for sessions saved before
   /// the role was stored. A known standard user goes straight to retiring the registration: trying the
@@ -952,11 +967,13 @@ final class HomeAssistant {
   @discardableResult
   func disconnect(forceLocal: Bool = false) async throws -> String? {
     guard let credentials else { return nil }
-    var notice: String?
+    var outcome = RegistrationCleanup.Outcome.none
     if !forceLocal {
       let endpoint: URL
       if let pending = credentials.pendingRevocation {
         endpoint = pending
+        // The retry skips the cleanup, so show the warning the first attempt saved.
+        outcome = credentials.pendingOutcome ?? .none
       } else {
         let token: String
         do {
@@ -965,13 +982,13 @@ final class HomeAssistant {
           // Home Assistant already rejected this refresh token (for example, after a backup restore or
           // when the user was deactivated). The registration webhook keeps delivering rings, so retire it
           // while this phone still knows it. perform(_:at:) only sends to verified local endpoints.
-          var notice: String?
+          var retired: Bool?
           if let registration = deviceRegistration {
-            let retired = await RegistrationCleanup.retireOnAny(endpoints) {
+            retired = await RegistrationCleanup.retireOnAny(endpoints) {
               try await self.retireRegistration(at: $0, registration: registration)
             }
-            notice = retired ? removableEntryNotice : stillRegisteredNotice
           }
+          let notice = notice(for: RegistrationCleanup.Outcome(retired: retired))
           try clearLocalSession()
           return notice
         }
@@ -1000,11 +1017,12 @@ final class HomeAssistant {
               try await self.retireRegistration(at: $0, registration: registration)
             }
           }
-          notice = retired ? removableEntryNotice : stillRegisteredNotice
+          outcome = RegistrationCleanup.Outcome(retired: retired)
         }
-        // The server may already have revoked the token when a retry runs.
+        // The server may already have revoked the token when a retry runs, and the retry must still warn.
         var pending = self.credentials ?? credentials
         pending.pendingRevocation = endpoint
+        pending.pendingOutcome = outcome
         try saveStoredCredentials(pending)
         self.credentials = pending
       }
@@ -1013,8 +1031,17 @@ final class HomeAssistant {
         throw DoorbellCompanionError("Could not revoke the Home Assistant session. Check the connection and try Disconnect again.")
       }
     }
+    let notice = notice(for: outcome)
     try clearLocalSession()
     return notice
+  }
+
+  private func notice(for outcome: RegistrationCleanup.Outcome) -> String? {
+    switch outcome {
+    case .none: return nil
+    case .removable: return removableEntryNotice
+    case .stillRegistered: return stillRegisteredNotice
+    }
   }
 
   private var removableEntryNotice: String {

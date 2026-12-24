@@ -69,6 +69,7 @@ object HomeAssistantAuth {
     val PUSH_RELAY_URL: String = "$RELAY_BASE_URL/push"
     private const val PREFS = "doorbell_companion"
     private const val PENDING_REVOCATION = "ha_pending_revocation"
+    private const val PENDING_OUTCOME = "ha_pending_disconnect_outcome"
     private const val SYNCED_SUBSCRIPTION = "ha_synced_subscription"
     /** Whether the signed-in Home Assistant user is an administrator (refreshed on every discovery). */
     private const val IS_ADMIN = "ha_is_admin"
@@ -207,7 +208,7 @@ object HomeAssistantAuth {
     fun disconnect(context: Context, forceLocal: Boolean = false): String? = synchronized(pushLock) {
         val p = prefs(context)
         val baseUrl = p.getString("ha_url", null) ?: return@synchronized null
-        var notice: String? = null
+        var outcome = RegistrationCleanup.Outcome.NONE
         if (!forceLocal) {
             val refresh = p.getString("ha_refresh_token", null)
                 ?: error("Home Assistant sign-in credentials are missing")
@@ -224,12 +225,9 @@ object HomeAssistantAuth {
                     val retired = webhookId?.let { id ->
                         RegistrationCleanup.retireOnAny(candidates) { retireRegistration(context, it, id) }
                     }
+                    val notice = notice(context, RegistrationCleanup.Outcome.of(retired))
                     clearLocalSession(context)
-                    return@synchronized when (retired) {
-                        null -> null
-                        true -> removableEntryNotice(context)
-                        false -> stillRegisteredNotice(context)
-                    }
+                    return@synchronized notice
                 } ?: error("Could not verify your Home Assistant sign-in. Check the connection and try again.")
                 endpoint = firstReachableEndpoint(candidates, token)
                     ?: error("Could not reach Home Assistant. Check the connection and try again.")
@@ -249,18 +247,33 @@ object HomeAssistantAuth {
                     // target and subscriptions before the session is revoked.
                     val retired = webhookId != null &&
                         RegistrationCleanup.retireOnAny(listOf(endpoint)) { retireRegistration(context, it, webhookId) }
-                    notice = if (retired) removableEntryNotice(context) else stillRegisteredNotice(context)
+                    outcome = RegistrationCleanup.Outcome.of(retired)
                 }
-                // A retry after revocation must work even if the server already invalidated this session.
-                check(p.edit().putString(PENDING_REVOCATION, endpoint).commit()) { "Could not save disconnect progress" }
+                // A retry after revocation must work even if the server already invalidated this session,
+                // and must still show the cleanup warning.
+                check(
+                    p.edit()
+                        .putString(PENDING_REVOCATION, endpoint)
+                        .putString(PENDING_OUTCOME, outcome.saved)
+                        .commit()
+                ) { "Could not save disconnect progress" }
+            } else {
+                outcome = RegistrationCleanup.Outcome.fromSaved(p.getString(PENDING_OUTCOME, null))
             }
 
             check((listOf(endpoint) + candidates).distinct().any { revokeSession(it, refresh) }) {
                 "Could not revoke the Home Assistant session. Check the connection and try Disconnect again."
             }
         }
+        val notice = notice(context, outcome)
         clearLocalSession(context)
         notice
+    }
+
+    private fun notice(context: Context, outcome: RegistrationCleanup.Outcome): String? = when (outcome) {
+        RegistrationCleanup.Outcome.NONE -> null
+        RegistrationCleanup.Outcome.REMOVABLE -> removableEntryNotice(context)
+        RegistrationCleanup.Outcome.STILL_REGISTERED -> stillRegisteredNotice(context)
     }
 
     private fun removableEntryNotice(context: Context) =
@@ -346,6 +359,7 @@ object HomeAssistantAuth {
                 .remove(SYNCED_SUBSCRIPTION)
                 .remove(IS_ADMIN)
                 .remove(PENDING_REVOCATION)
+                .remove(PENDING_OUTCOME)
                 .apply()
         }
     }
@@ -569,6 +583,7 @@ object HomeAssistantAuth {
                                 .remove("last_ha_camera")
                                 .remove(SYNCED_SUBSCRIPTION)
                                 .remove(PENDING_REVOCATION)
+                                .remove(PENDING_OUTCOME)
                         }
                         editor
                             .putString("ha_url", cleanUrl)

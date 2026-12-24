@@ -607,7 +607,7 @@ final class RunnerTests: XCTestCase {
       let body = log.record(request)
       switch request.url?.path {
       case "/auth/token": return stubReply(request, 200, #"{"access_token":"fresh","expires_in":1800}"#)
-      case "/api/": return stubReply(request, 200, #"{"message":"API running."}"#)
+      case "/api/", "/api": return stubReply(request, 200, #"{"message":"API running."}"#)
       case "/api/webhook/webhook-123": return registrationWebhookReply(request, body)
       case "/auth/revoke": return stubReply(request, 200, "")
       default:
@@ -693,7 +693,7 @@ final class RunnerTests: XCTestCase {
       log.record(request)
       switch request.url?.path {
       case "/auth/token": return stubReply(request, 200, #"{"access_token":"fresh","expires_in":1800}"#)
-      case "/api/": return stubReply(request, 200, #"{"message":"API running."}"#)
+      case "/api/", "/api": return stubReply(request, 200, #"{"message":"API running."}"#)
       // HA accepted the sensor update but the registration still has a push target.
       case "/api/webhook/webhook-123": return stubReply(request, 200, #"{"success":true,"app_data":{"push_url":"x"}}"#)
       case "/auth/revoke": return stubReply(request, 200, "")
@@ -715,6 +715,63 @@ final class RunnerTests: XCTestCase {
 
     XCTAssertEqual(notice?.hasPrefix("Signed out, but this phone may still get doorbell notifications"), true)
     XCTAssertTrue(log.requests.contains { $0.path == "/auth/revoke" })
+    XCTAssertNil(stored)
+  }
+
+  @MainActor
+  func testRetriedDisconnectKeepsTheCleanupWarning() async throws {
+    let suite = "nl.niek.doorbellcompanion.test.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set("existing12345", forKey: "device_id")
+    defaults.set("webhook-123", forKey: "registration")
+    defaults.set(false, forKey: "is_admin")
+
+    var stored: HACredentials? = HACredentials(
+      url: URL(string: "https://ha.example.com")!,
+      clientID: "https://relay.example.com/ios",
+      refreshToken: "refresh",
+      accessToken: "access",
+      expiration: Date().addingTimeInterval(1800)
+    )
+    let log = RequestLog()
+    let session = StubURLProtocol.makeSession { request in
+      log.record(request)
+      switch request.url?.path {
+      case "/auth/token": return stubReply(request, 200, #"{"access_token":"fresh","expires_in":1800}"#)
+      case "/api/", "/api": return stubReply(request, 200, #"{"message":"API running."}"#)
+      // The push settings stay in place, so the cleanup is never confirmed.
+      case "/api/webhook/webhook-123": return stubReply(request, 200, #"{"success":true,"app_data":{"push_url":"x"}}"#)
+      case "/auth/revoke":
+        let revokes = log.requests.filter { $0.path == "/auth/revoke" }.count
+        return stubReply(request, revokes == 1 ? 503 : 200, "")
+      default:
+        XCTFail("Unexpected request to \(request.url?.path ?? "")")
+        return stubReply(request, 401, "{}")
+      }
+    }
+
+    let home = HomeAssistant(
+      defaults: defaults,
+      session: session,
+      loadStoredCredentials: { stored },
+      saveStoredCredentials: { stored = $0 },
+      deleteStoredCredentials: { stored = nil }
+    )
+
+    do {
+      _ = try await home.disconnect()
+      XCTFail("The first Disconnect should fail when revoking the session fails")
+    } catch {}
+    XCTAssertNotNil(stored?.pendingRevocation)
+    XCTAssertEqual(stored?.pendingOutcome, .stillRegistered)
+
+    let webhookRequests = log.requests.filter { $0.path == "/api/webhook/webhook-123" }.count
+    let notice = try await home.disconnect()
+
+    XCTAssertEqual(notice?.hasPrefix("Signed out, but this phone may still get doorbell notifications"), true)
+    // The retry goes straight to revoking the session.
+    XCTAssertEqual(log.requests.filter { $0.path == "/api/webhook/webhook-123" }.count, webhookRequests)
     XCTAssertNil(stored)
   }
 

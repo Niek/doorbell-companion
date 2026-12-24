@@ -39,4 +39,26 @@ internal object RegistrationCleanup {
      */
     fun retireOnAny(endpoints: List<String>, retire: (String) -> Boolean): Boolean =
         endpoints.any { endpoint -> runCatching { retire(endpoint) }.getOrDefault(false) }
+
+    /**
+     * What the user should be told after signing out. It is saved with a pending revocation, so a
+     * Disconnect that has to be retried still warns when the phone may keep getting rings.
+     */
+    enum class Outcome(val saved: String) {
+        NONE("none"),
+        REMOVABLE("removable"),
+        STILL_REGISTERED("still_registered");
+
+        companion object {
+            /** [retired] is null when nothing was retired, true when the cleanup was confirmed. */
+            fun of(retired: Boolean?): Outcome = when (retired) {
+                null -> NONE
+                true -> REMOVABLE
+                false -> STILL_REGISTERED
+            }
+
+            /** A retry from an older version without a saved outcome stays silent, as before. */
+            fun fromSaved(value: String?): Outcome = entries.firstOrNull { it.saved == value } ?: NONE
+        }
+    }
 }
