@@ -3,10 +3,14 @@ package nl.niek.doorbellcompanion
 /** The household's `script.doorbell_companion_call`, as installed from `assets/doorbell_call_script.json`. */
 internal object CallScript {
     const val ID = "doorbell_companion_call"
-    /** Bumped with every change phones depend on. Matches the asset's `doorbell_companion_script` marker. */
-    const val VERSION = 2
-    /** The variable in the script config that marks it as installed by the app, with its version. */
+    /** Bumped with every change phones depend on. Matches the marker in the asset's description. */
+    const val VERSION = 3
+    /**
+     * Marks the script as installed by the app, with its version, as `doorbell_companion_script: 3`
+     * in its description. Any user can read it with `get_services`, so checking it runs nothing.
+     */
     const val MARKER = "doorbell_companion_script"
+    private val markerPattern = Regex("""\b$MARKER:\s*(\d+)""")
 
     enum class Install { WRITE, KEEP_OURS, LEAVE_ALONE }
 
@@ -21,8 +25,21 @@ internal object CallScript {
         else -> Install.KEEP_OURS
     }
 
-    /** Whether a reply to the side-effect-free `op: version` request comes from a compatible script. */
-    fun compatible(status: String?, version: Number?): Boolean = status == "ok" && (version?.toInt() ?: 0) >= VERSION
+    /** The version in a script's description, or null when it has no marker. */
+    fun version(description: String?): Int? =
+        description?.let { markerPattern.find(it)?.groupValues?.get(1)?.toIntOrNull() }
+
+    /** Whether the script Home Assistant lists under [ID] is one phones can call. */
+    fun compatible(version: Int?): Boolean = version != null && version >= VERSION
+
+    /**
+     * Whether a script reply carries a call state for [ring]: the automation always sends the owner's
+     * call ID with the participant and left lists. Anything else is malformed.
+     */
+    fun validState(ring: String, replyRing: Any?, owner: Any?, participants: List<Any?>?, left: List<Any?>?): Boolean =
+        replyRing == ring && owner is String && owner.isNotBlank() &&
+            participants != null && participants.all { it is String } &&
+            left != null && left.all { it is String }
 }
 
 /**
@@ -61,8 +78,11 @@ internal class ScriptReplies(private val maxTimeouts: Int = 5) {
         abandoned.clear()
     }
 
-    /** Returns null for messages that aren't replies to this call's script requests. */
-    fun reply(id: Int, success: Boolean, errorCode: String?, status: String?): Next? {
+    /**
+     * Returns null for messages that aren't replies to this call's script requests. [validState] says
+     * whether an `ok` reply carries a well-formed call state for this ring (see [CallScript.validState]).
+     */
+    fun reply(id: Int, success: Boolean, errorCode: String?, status: String?, validState: Boolean): Next? {
         if (abandoned.remove(id)) return Next.IGNORE
         pending.remove(id) ?: return null
         if (!success) {
@@ -74,6 +94,7 @@ internal class ScriptReplies(private val maxTimeouts: Int = 5) {
         }
         return when (status) {
             "ok" -> {
+                if (!validState) return Next.STOP
                 timeouts = 0
                 Next.RESOLVE
             }

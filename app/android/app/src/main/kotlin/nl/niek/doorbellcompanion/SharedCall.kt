@@ -95,9 +95,9 @@ internal class SharedCall(
     private var closed = false
     private var sequence = 1
     private val isAdmin = HomeAssistantAuth.isAdmin(context)
-    // Only an administrator can use the event fallback, so everyone else always tries the script:
-    // a phone that signed in before the household was set up may still have a stale result.
-    private var useScript = HomeAssistantAuth.hasCallScript(context) || !isAdmin
+    // Only an administrator can use the event fallback. Everyone else calls the script once its
+    // description has the compatible marker, checked again in connect() when the cached result is no.
+    private var useScript = HomeAssistantAuth.hasCallScript(context)
     private val replies = ScriptReplies()
     private val deadline = Runnable {
         if (claim.phase == CallClaim.Phase.JOINING) {
@@ -170,11 +170,15 @@ internal class SharedCall(
     /** Handles a script reply. Returns false for messages that are not script replies. */
     private fun scriptReply(webSocket: WebSocket, msg: JSONObject): Boolean {
         val reply = msg.optJSONObject("result")?.optJSONObject("response")
+        fun list(key: String): List<Any?>? = reply?.optJSONArray(key)?.let { array -> List(array.length()) { array.opt(it) } }
         val next = replies.reply(
             msg.optInt("id"),
             msg.optBoolean("success"),
             msg.optJSONObject("error")?.optString("code"),
             reply?.optString("status"),
+            reply != null && CallScript.validState(
+                claim.ringId, reply.opt("ring_id"), reply.opt("call_id"), list("participants"), list("left"),
+            ),
         ) ?: return false
         Log.d("DoorbellCompanion", "Call script reply -> $next")
         when (next) {
@@ -184,6 +188,8 @@ internal class SharedCall(
                 return true
             }
             ScriptReplies.Next.FALLBACK -> {
+                // The script is gone: check its marker again before the next call uses it.
+                HomeAssistantAuth.forgetCallScript(context)
                 if (!isAdmin) {
                     failed()
                     return true
@@ -224,12 +230,19 @@ internal class SharedCall(
         if (closed) return
         HomeAssistantAuth.ioExecutor.execute {
             val connection = runCatching { HomeAssistantAuth.callConnection(context) }.getOrNull()
+            // Never call a script under this ID without the compatible marker: it may be someone else's.
+            val scriptReady = connection != null && (HomeAssistantAuth.hasCallScript(context) ||
+                (!isAdmin && runCatching {
+                    HomeAssistantAuth.checkCallScript(context, connection.first, connection.second)
+                }.getOrDefault(false)))
             main.post {
                 if (closed) return@post
                 if (connection == null) {
                     main.postDelayed(reconnect, 1500)
                     return@post
                 }
+                useScript = scriptReady
+                if (!useScript && !isAdmin) return@post failed()
                 val (url, token) = connection
                 val request = Request.Builder().url(HomeAssistantAuth.wsUrl(url)).build()
                 socket = HomeAssistantAuth.httpClient.newWebSocket(request, Listener(token))

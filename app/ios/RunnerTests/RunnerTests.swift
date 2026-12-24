@@ -787,8 +787,7 @@ final class RunnerTests: XCTestCase {
     defaults.set("push", forKey: "registered_push_token")
     defaults.set("instance", forKey: "instance_id")
     defaults.set(true, forKey: "is_admin")
-    defaults.set("user-1", forKey: "user_id")
-    // What the previous version saved after its last sync: same doorbells and push token.
+    // The previous version never saved the user ID. What it saved after its last sync: same doorbells and push token.
     let encoder = JSONEncoder()
     encoder.outputFormatting = .sortedKeys
     defaults.set(try Data("shared-calls-v2:".utf8) + encoder.encode(bells), forKey: "synced_doorbell_subscription")
@@ -806,6 +805,11 @@ final class RunnerTests: XCTestCase {
       switch (request.httpMethod ?? "GET", request.url?.path ?? "") {
       case (_, "/api/"), (_, "/api"): return stubReply(request, 200, #"{"message":"API running."}"#)
       case ("GET", let path) where path.hasPrefix("/api/config/"):
+        // After the first save, HA has our script.
+        if path.hasPrefix("/api/config/script/"),
+           log.requests.contains(where: { $0.method == "POST" && $0.path.hasPrefix("/api/config/script/") }) {
+          return stubReply(request, 200, "{\"sequence\":[],\"description\":\"doorbell_companion_script: \(CallScript.version)\"}")
+        }
         return stubReply(request, 400, #"{"message":"Resource not found"}"#)
       case ("POST", let path) where path.hasPrefix("/api/config/"): return stubReply(request, 200, #"{"result":"ok"}"#)
       case ("POST", "/api/webhook/webhook-123"): return stubReply(request, 201, #"{"success":true}"#)
@@ -822,14 +826,26 @@ final class RunnerTests: XCTestCase {
       saveStoredCredentials: { stored = $0 },
       deleteStoredCredentials: { stored = nil }
     )
+    func subscription() -> JSON? {
+      let sensor = log.requests.last { $0.type == "register_sensor" }
+      return (sensor?.data?["attributes"] as? JSON)?["doorbell_companion_subscription"] as? JSON
+    }
+
+    // Push setup can run before discovery has saved the user ID: it must not be cached as done.
+    try await home.setupPush(token: "push")
+    XCTAssertNotNil(subscription())
+    XCTAssertNil(subscription()?["user_id"])
+    XCTAssertNil(defaults.data(forKey: "synced_doorbell_subscription"))
+
+    // Discovery saves the user ID and syncs again.
+    defaults.set("user-1", forKey: "user_id")
     try await home.setupPush(token: "push")
 
     let script = log.requests.filter { $0.method == "POST" && $0.path == "/api/config/script/config/doorbell_companion_call" }
     XCTAssertEqual(script.count, 1)
-    XCTAssertEqual((script.first?.body?["variables"] as? JSON)?[CallScript.marker] as? Int, CallScript.version)
-    let sensor = log.requests.first { $0.type == "register_sensor" }
-    let subscription = (sensor?.data?["attributes"] as? JSON)?["doorbell_companion_subscription"] as? JSON
-    XCTAssertEqual(subscription?["user_id"] as? String, "user-1")
+    XCTAssertEqual(CallScript.version(in: script.first?.body?["description"] as? String), CallScript.version)
+    XCTAssertNil(script.first?.body?["variables"])
+    XCTAssertEqual(subscription()?["user_id"] as? String, "user-1")
     XCTAssertTrue(home.hasCallScript)
 
     // The next sync has nothing to do.
@@ -844,9 +860,41 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(CallScript.install(existingMarker: CallScript.version, exists: true), .keepOurs)
     XCTAssertEqual(CallScript.install(existingMarker: CallScript.version + 1, exists: true), .keepOurs)
     XCTAssertEqual(CallScript.install(existingMarker: nil, exists: true), .leaveAlone)
-    XCTAssertTrue(CallScript.compatible(status: "ok", version: 2))
-    XCTAssertFalse(CallScript.compatible(status: "ok", version: 1))
-    XCTAssertFalse(CallScript.compatible(status: "invalid", version: nil))
+    XCTAssertEqual(CallScript.version(in: "Lets phones signal calls. doorbell_companion_script: 3"), 3)
+    XCTAssertEqual(CallScript.version(in: "doorbell_companion_script:12 and more text"), 12)
+    // Someone else's script under the same ID has no marker, so phones never call it.
+    XCTAssertNil(CallScript.version(in: "Turns on the porch light"))
+    XCTAssertNil(CallScript.version(in: nil))
+    XCTAssertNil(CallScript.version(in: "my_doorbell_companion_script: 3"))
+    let services: JSON = ["script": ["doorbell_companion_call": ["description": "x doorbell_companion_script: 3"]]]
+    XCTAssertEqual(CallScript.version(services: services), 3)
+    XCTAssertNil(CallScript.version(services: ["script": ["doorbell_companion_call": ["description": "Porch light"]]]))
+    XCTAssertTrue(CallScript.compatible(version: CallScript.version))
+    XCTAssertTrue(CallScript.compatible(version: CallScript.version + 1))
+    XCTAssertFalse(CallScript.compatible(version: 2))
+    XCTAssertFalse(CallScript.compatible(version: nil))
+  }
+
+  func testOnlyARepliedStateForThisRingIsValid() {
+    XCTAssertTrue(CallScript.validState(ring: "r1", reply: ["ring_id": "r1", "call_id": "a", "participants": ["a"], "left": []]))
+    // Only {"status": "ok"}, another ring, no owner or lists with other values.
+    XCTAssertFalse(CallScript.validState(ring: "r1", reply: ["status": "ok"]))
+    XCTAssertFalse(CallScript.validState(ring: "r1", reply: nil))
+    XCTAssertFalse(CallScript.validState(ring: "r1", reply: ["ring_id": "r2", "call_id": "a", "participants": ["a"], "left": []]))
+    XCTAssertFalse(CallScript.validState(ring: "r1", reply: ["ring_id": "r1", "call_id": "", "participants": ["a"], "left": []]))
+    XCTAssertFalse(CallScript.validState(ring: "r1", reply: ["ring_id": "r1", "call_id": "a", "participants": ["a", 1], "left": []]))
+    XCTAssertFalse(CallScript.validState(ring: "r1", reply: ["ring_id": "r1", "call_id": "a", "participants": ["a"]]))
+  }
+
+  func testOkRepliesWithoutACallStateStopWithoutResettingTimeouts() {
+    var replies = ScriptReplies(maxTimeouts: 1)
+    replies.reserve(1, action: "check")
+    XCTAssertEqual(replies.reply(id: 1, success: true, errorCode: nil, status: "timeout", validState: false), .resend)
+    // Five {"status": "ok"} replies used to reset the count and send a check each time.
+    replies.reserve(2, action: "check")
+    XCTAssertEqual(replies.reply(id: 2, success: true, errorCode: nil, status: "ok", validState: false), .stop)
+    replies.reserve(3, action: "check")
+    XCTAssertEqual(replies.reply(id: 3, success: true, errorCode: nil, status: "timeout", validState: false), .stop)
   }
 
   func testQuickHangUpSendsAnswerThenOneLeave() throws {
@@ -866,7 +914,7 @@ final class RunnerTests: XCTestCase {
     // Hung up before HA confirmed the pickup: wait for the confirmation.
     XCTAssertEqual(claim.finish(), .ignore)
     // The reply can come back before the send returns; the ID is already recorded.
-    XCTAssertEqual(replies.reply(id: 1, success: true, errorCode: nil, status: "ok"), .resolve)
+    XCTAssertEqual(replies.reply(id: 1, success: true, errorCode: nil, status: "ok", validState: true), .resolve)
     XCTAssertEqual(claim.resolve(ring: claim.ringID, owner: claim.callID, participants: [claim.callID], left: []), .leave)
     send()
     if replies.isEmpty { send() } // The reply handler asks again only when nothing is outstanding.
@@ -876,13 +924,13 @@ final class RunnerTests: XCTestCase {
   func testScriptRepliesStopOnInvalidAndBoundTimeouts() {
     var replies = ScriptReplies(maxTimeouts: 3)
     replies.reserve(1, action: "check")
-    XCTAssertEqual(replies.reply(id: 1, success: true, errorCode: nil, status: "invalid"), .stop)
+    XCTAssertEqual(replies.reply(id: 1, success: true, errorCode: nil, status: "invalid", validState: false), .stop)
     replies.reserve(2, action: "check")
-    XCTAssertEqual(replies.reply(id: 2, success: true, errorCode: nil, status: nil), .stop)
+    XCTAssertEqual(replies.reply(id: 2, success: true, errorCode: nil, status: nil, validState: false), .stop)
 
     let outcomes = (3...6).map { id -> ScriptReplies.Next? in
       replies.reserve(id, action: "check")
-      return replies.reply(id: id, success: true, errorCode: nil, status: "timeout")
+      return replies.reply(id: id, success: true, errorCode: nil, status: "timeout", validState: false)
     }
     XCTAssertEqual(outcomes, [.resend, .resend, .resend, .stop])
   }
@@ -891,13 +939,13 @@ final class RunnerTests: XCTestCase {
     var replies = ScriptReplies()
     replies.reserve(1, action: "check")
     replies.reserve(2, action: "answer")
-    XCTAssertEqual(replies.reply(id: 1, success: false, errorCode: "not_found", status: nil), .fallback)
+    XCTAssertEqual(replies.reply(id: 1, success: false, errorCode: "not_found", status: nil, validState: false), .fallback)
     // The second not_found must not close the fallback before the answer goes out.
-    XCTAssertEqual(replies.reply(id: 2, success: false, errorCode: "not_found", status: nil), .ignore)
+    XCTAssertEqual(replies.reply(id: 2, success: false, errorCode: "not_found", status: nil, validState: false), .ignore)
 
     replies.reserve(3, action: "check")
     replies.reset() // A new WebSocket.
-    XCTAssertNil(replies.reply(id: 3, success: true, errorCode: nil, status: "ok"))
+    XCTAssertNil(replies.reply(id: 3, success: true, errorCode: nil, status: "ok", validState: true))
   }
 
   func testRegistrationCleanupChecksHomeAssistantReplies() {

@@ -152,9 +152,11 @@ struct HACredentials: Codable {
 /// it) and only reports success once Home Assistant confirms both changes.
 /// The household's `script.doorbell_companion_call`, as installed from `assets/doorbell_call_script.json`.
 enum CallScript {
-  /// Bumped with every change phones depend on. Matches the asset's `doorbell_companion_script` marker.
-  static let version = 2
-  /// The variable in the script config that marks it as installed by the app, with its version.
+  static let id = "doorbell_companion_call"
+  /// Bumped with every change phones depend on. Matches the marker in the asset's description.
+  static let version = 3
+  /// Marks the script as installed by the app, with its version, as `doorbell_companion_script: 3` in its
+  /// description. Any user can read it with `get_services`, so checking it runs nothing.
   static let marker = "doorbell_companion_script"
 
   enum Install: Equatable { case write, keepOurs, leaveAlone }
@@ -167,9 +169,32 @@ enum CallScript {
     return existingMarker < version ? .write : .keepOurs
   }
 
-  /// Whether a reply to the side-effect-free `op: version` request comes from a compatible script.
-  static func compatible(status: String?, version: Int?) -> Bool {
-    status == "ok" && (version ?? 0) >= Self.version
+  /// The version in a script's description, or nil when it has no marker.
+  static func version(in description: String?) -> Int? {
+    guard let description,
+          let match = description.range(of: #"\b\#(marker):\s*[0-9]+"#, options: .regularExpression) else { return nil }
+    return Int(description[match].drop { !$0.isNumber })
+  }
+
+  /// The marker version in the call script's description, from a `get_services` result.
+  static func version(services: JSON?) -> Int? {
+    version(in: ((services?["script"] as? JSON)?[id] as? JSON)?["description"] as? String)
+  }
+
+  /// Whether the script Home Assistant lists under the call script ID is one phones can call.
+  static func compatible(version: Int?) -> Bool {
+    guard let version else { return false }
+    return version >= Self.version
+  }
+
+  /// Whether a script reply carries a call state for `ring`: the automation always sends the owner's call
+  /// ID with the participant and left lists. Anything else is malformed.
+  static func validState(ring: String, reply: JSON?) -> Bool {
+    guard let reply, reply["ring_id"] as? String == ring,
+          let owner = reply["call_id"] as? String, !owner.isEmpty,
+          let participants = reply["participants"] as? [Any], participants.allSatisfy({ $0 is String }),
+          let left = reply["left"] as? [Any], left.allSatisfy({ $0 is String }) else { return false }
+    return true
   }
 }
 
@@ -606,11 +631,9 @@ final class HomeAssistant {
       (type: "get_states", fields: [:], required: true),
       (type: "get_config", fields: [:], required: true),
       (type: "auth/current_user", fields: [:], required: false),
-      // Ask the call script for its version: it has no side effects, and unlike the entity ID it
-      // can't be renamed away from the service phones call.
-      (type: "call_service", fields: [
-        "domain": "script", "service": Self.callScriptID, "service_data": ["op": "version"], "return_response": true,
-      ], required: false),
+      // The call script's version is in its service description. Reading it runs nothing, and unlike
+      // the entity ID it can't be renamed away from the service phones call.
+      (type: "get_services", fields: [:], required: false),
     ])
     let devices = phase1[0] as? [JSON] ?? []
     let entities = phase1[1] as? [JSON] ?? []
@@ -618,8 +641,7 @@ final class HomeAssistant {
     let config = phase1[3] as? JSON ?? [:]
     let user = phase1[4] as? JSON
     let isAdmin = user?["is_admin"] as? Bool == true
-    let version = (phase1[5] as? JSON)?["response"] as? JSON
-    let callScript = CallScript.compatible(status: version?["status"] as? String, version: version?["version"] as? Int)
+    let callScript = CallScript.compatible(version: CallScript.version(services: phase1[5] as? JSON))
 
     let disabled = Set(doorbells.filter { !$0.enabled }.map(\.camera))
     var discovered = Self.discoverDoorbells(devices: devices, entities: entities, states: states,
@@ -679,7 +701,12 @@ final class HomeAssistant {
     doorbells = discovered
     defaults.set(isAdmin, forKey: "is_admin")
     defaults.set(callScript, forKey: "call_script")
-    if let userID = user?["id"] as? String, !userID.isEmpty { defaults.set(userID, forKey: "user_id") }
+    // Push setup can run before discovery, and older versions never saved the user ID.
+    var newUser = false
+    if let userID = user?["id"] as? String, !userID.isEmpty, userID != defaults.string(forKey: "user_id") {
+      defaults.set(userID, forKey: "user_id")
+      newUser = true
+    }
     availableActions = HAAction.discover(states: states)
     defaults.set(try? JSONEncoder().encode(availableActions), forKey: "available_actions")
     saveDoorbells()
@@ -694,6 +721,14 @@ final class HomeAssistant {
     defaults.set(localURL, forKey: "local_url")
     defaults.set(externalURL, forKey: "external_url")
     localVerifier.precheck()
+    // The shared automation only accepts calls from subscribed users, so send the ID right away.
+    if newUser, deviceRegistration != nil, let pushToken = registeredPushToken {
+      do {
+        try await setupPush(token: pushToken)
+      } catch {
+        NSLog("Doorbell Companion push setup after discovery: \(error.localizedDescription)")
+      }
+    }
   }
 
   static func discoverDoorbells(devices: [JSON], entities: [JSON], states: [JSON],
@@ -880,7 +915,12 @@ final class HomeAssistant {
       try await syncCallScript(at: endpoint, token: token)
       householdReady = true
     } else {
-      householdReady = try await sharedAutomationEnabled(at: endpoint, token: token)
+      // Standard users call the script, so it must carry the compatible marker too.
+      if try await sharedAutomationEnabled(at: endpoint, token: token) {
+        householdReady = try await checkCallScript(at: endpoint, token: token)
+      } else {
+        householdReady = false
+      }
     }
     guard let registration = deviceRegistration else { throw DoorbellCompanionError("Missing phone registration") }
     var routes: [String: [String: String]] = [:]
@@ -907,7 +947,12 @@ final class HomeAssistant {
       defaults.removeObject(forKey: syncKey)
       throw DoorbellCompanionError(Self.needsHouseholdSetup)
     }
-    defaults.set(subscriptionState, forKey: syncKey)
+    // Without the user ID, sync again next time. Discovery runs it as soon as it learns the ID.
+    if userID.isEmpty {
+      defaults.removeObject(forKey: syncKey)
+    } else {
+      defaults.set(subscriptionState, forKey: syncKey)
+    }
   }
 
   static let needsHouseholdSetup =
@@ -975,7 +1020,7 @@ final class HomeAssistant {
     _ = try await request(at: endpoint, path: path, token: token, json: config)
   }
 
-  static let callScriptID = "doorbell_companion_call"
+  static let callScriptID = CallScript.id
   /// Whether Home Assistant has the call signalling script, refreshed on discovery.
   var hasCallScript: Bool { defaults.bool(forKey: "call_script") }
   /// Installs from before the role was stored were signed in as administrators.
@@ -995,7 +1040,9 @@ final class HomeAssistant {
     let data = try await request(at: endpoint, path: path, token: token, allowMissing: true)
     // A missing script comes back as an error message, not as a config with a sequence.
     let existing = ((try? JSONSerialization.jsonObject(with: data)) as? JSON).flatMap { $0["sequence"] == nil ? nil : $0 }
-    let marker = (existing?["variables"] as? JSON)?[CallScript.marker] as? Int
+    // Test builds of version 2 kept the marker in the script variables.
+    let marker = CallScript.version(in: existing?["description"] as? String)
+      ?? (existing?["variables"] as? JSON)?[CallScript.marker] as? Int
     switch CallScript.install(existingMarker: marker, exists: existing != nil) {
     case .leaveAlone:
       // Someone else's script uses this ID: don't overwrite it. Calls fall back to events for admins.
@@ -1007,6 +1054,22 @@ final class HomeAssistant {
     }
     defaults.set(true, forKey: "call_script")
   }
+
+  /// Reads the call script's marker from its service description, which any user can do without running
+  /// the script, and saves whether it is compatible.
+  @discardableResult
+  func checkCallScript(at endpoint: URL? = nil, token: String? = nil) async throws -> Bool {
+    let token = if let token { token } else { try await accessToken() }
+    let endpoint = if let endpoint { endpoint } else { try await reachableEndpoint(token: token) }
+    let data = try await request(at: endpoint, path: "api/services", token: token)
+    let domains = try JSONSerialization.jsonObject(with: data) as? [JSON] ?? []
+    let script = domains.first { $0["domain"] as? String == "script" }?["services"] as? JSON
+    let ready = CallScript.compatible(version: CallScript.version(services: script.map { ["script": $0] }))
+    defaults.set(ready, forKey: "call_script")
+    return ready
+  }
+
+  func forgetCallScript() { defaults.set(false, forKey: "call_script") }
 
   /// Runs one call signalling request without waiting for the call's state (used to decline).
   func callScript(_ data: JSON) async throws {

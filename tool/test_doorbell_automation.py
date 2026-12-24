@@ -12,7 +12,7 @@ import re
 import pytest
 from pytest_homeassistant.common import async_capture_events, async_mock_service
 
-from homeassistant.core import Context
+from homeassistant.core import Context, EventBus
 from homeassistant.helpers.entity import entity_sources
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
@@ -216,7 +216,7 @@ async def test_shared_ring(
     )
 
 
-async def test_requests_need_a_recipient(hass):
+async def test_requests_need_a_recipient(hass, monkeypatch):
     """A ring only takes requests from the users its phones belong to (#30)."""
     config = json.loads(
         (Path(__file__).parents[1] / "app/assets/doorbell_automation.json").read_text()
@@ -245,9 +245,33 @@ async def test_requests_need_a_recipient(hass):
     calls = async_capture_events(hass, "doorbell_companion_call")
     owners = async_capture_events(hass, "doorbell_companion_owner")
     sends = async_capture_events(hass, "doorbell_companion_send_call")
-    assert await async_setup_component(hass, "automation", {"automation": [config]})
 
-    def request(action, ring, phone, user, camera="camera.other"):
+    # The ring waits up to 65 seconds, so wait for events instead of async_block_till_done, and send
+    # each request once the automation has registered its next wait.
+    registered = {}
+    sequence = iter(range(1, 1_000_000))
+    listen = EventBus.async_listen
+
+    def recording_listen(bus, event_type, *args, **kwargs):
+        registered[event_type] = next(sequence)
+        return listen(bus, event_type, *args, **kwargs)
+
+    monkeypatch.setattr(EventBus, "async_listen", recording_listen)
+    assert await async_setup_component(hass, "automation", {"automation": [config]})
+    fired = 0
+
+    async def until(predicate):
+        async with asyncio.timeout(2):
+            while not predicate():
+                await asyncio.sleep(0)
+
+    async def listening(action):
+        await until(lambda: registered.get(f"doorbell_companion_{action}", 0) > fired)
+
+    async def request(action, ring, phone, user, camera="camera.other"):
+        nonlocal fired
+        await listening(action)
+        fired = next(sequence)
         hass.bus.async_fire(
             f"doorbell_companion_{action}",
             {"ring_id": ring, "call_id": phone, "camera_entity_id": camera},
@@ -255,25 +279,28 @@ async def test_requests_need_a_recipient(hass):
         )
 
     # Nothing to decline without a ring in progress.
-    request("decline", "r20261223000000000000100001", "c", "carol")
+    hass.bus.async_fire(
+        "doorbell_companion_decline",
+        {"ring_id": "r20261223000000000000100001", "call_id": "c"},
+        context=Context(user_id="carol"),
+    )
     await hass.async_block_till_done()
     assert not calls
 
     hass.states.async_set(sensor, "off")
     hass.states.async_set(sensor, "on")
-    await hass.async_block_till_done()
-    assert len(sends) == 2
+    await until(lambda: len(sends) == 2)
     ring = sends[0].data["ring_id"]
 
-    request("decline", ring, "c", "carol")
-    request("answer", ring, "c", "carol")
-    request("answer", ring, "x", None)
-    await hass.async_block_till_done()
+    await request("decline", ring, "c", "carol")
+    await request("answer", ring, "c", "carol")
+    await request("answer", ring, "x", None)
+    await listening("answer")
     assert not calls and not owners
 
     # A decline only silences that phone, and uses the ring's camera.
-    request("decline", ring, "a", "alice")
-    await hass.async_block_till_done()
+    await request("decline", ring, "a", "alice")
+    await until(lambda: calls)
     assert [c.data for c in calls] == [
         {
             "action": "declined",
@@ -283,29 +310,26 @@ async def test_requests_need_a_recipient(hass):
         }
     ]
 
-    request("answer", ring, "b", "bob")
-    await hass.async_block_till_done()
+    await request("answer", ring, "b", "bob")
+    await until(lambda: len(calls) == 2 and owners)
     assert calls[-1].data["action"] == "answered"
     assert calls[-1].data["camera_entity_id"] == "camera.front"
     assert owners[-1].data["participants"] == ["b"]
 
     # Requests from outside the ring, or with another user's call ID, are ignored silently.
     before = len(owners)
-    request("check", ring, "c", "carol")
-    request("leave", ring, "b", "alice")
-    await hass.async_block_till_done()
+    await request("check", ring, "c", "carol")
+    await request("leave", ring, "b", "alice")
+    await listening("check")
     assert len(owners) == before
     assert calls[-1].data["action"] == "answered"
 
-    request("join", ring, "a2", "alice")
-    await hass.async_block_till_done()
-    assert owners[-1].data["participants"] == ["b", "a2"]
-    # HA re-registers the wait after each request, so send them one at a time.
-    request("leave", ring, "b", "bob")
-    await hass.async_block_till_done()
-    request("leave", ring, "a2", "alice")
-    await hass.async_block_till_done()
-    assert owners[-1].data["participants"] == []
+    await request("join", ring, "a2", "alice")
+    await until(lambda: owners[-1].data["participants"] == ["b", "a2"])
+    await request("leave", ring, "b", "bob")
+    await until(lambda: owners[-1].data["participants"] == ["a2"])
+    await request("leave", ring, "a2", "alice")
+    await until(lambda: owners[-1].data["participants"] == [] and calls[-1].data["action"] == "ended")
     assert calls[-1].data == {**calls[-2].data, "action": "ended"}
     await hass.services.async_call(
         "automation", "turn_off", {"entity_id": "all"}, blocking=True

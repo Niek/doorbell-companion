@@ -107,8 +107,9 @@ struct ScriptReplies {
     abandoned.removeAll()
   }
 
-  /// Returns nil for messages that aren't replies to this call's script requests.
-  mutating func reply(id: Int, success: Bool, errorCode: String?, status: String?) -> Next? {
+  /// Returns nil for messages that aren't replies to this call's script requests. `validState` says whether an
+  /// `ok` reply carries a well-formed call state for this ring (see `CallScript.validState`).
+  mutating func reply(id: Int, success: Bool, errorCode: String?, status: String?, validState: Bool) -> Next? {
     if abandoned.remove(id) != nil { return .ignore }
     guard pending.removeValue(forKey: id) != nil else { return nil }
     guard success else {
@@ -120,6 +121,7 @@ struct ScriptReplies {
     }
     switch status {
     case "ok":
+      guard validState else { return .stop }
       timeouts = 0
       return .resolve
     case "timeout":
@@ -178,10 +180,10 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
     private var requests: Task<Void, Never>?
     private var subscribed: HASocket?
     private var pendingEnd: BackgroundTaskToken?
-    // Only an administrator can use the event fallback, so everyone else always tries the script:
-    // a phone that signed in before the household was set up may still have a stale result.
+    // Only an administrator can use the event fallback. Everyone else calls the script once its description
+    // has the compatible marker, checked again in watch() when the cached result is no.
     private lazy var isAdmin = home.isAdmin
-    private lazy var useScript = home.hasCallScript || !isAdmin
+    private lazy var useScript = home.hasCallScript
     private var replies = ScriptReplies()
     /// The event subscription the fallback waits for before sending requests.
     private var subscriptionID: Int?
@@ -244,6 +246,16 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
         socket.close()
       }
       try Task.checkCancellation()
+      // Never call a script under this ID without the compatible marker: it may be someone else's.
+      if !useScript, !isAdmin {
+        useScript = (try? await home.checkCallScript()) == true
+        try Task.checkCancellation()
+        guard useScript else {
+          joinResult?(false)
+          close()
+          return
+        }
+      }
       if !useScript {
         _ = try await socket.command("subscribe_events", fields: ["event_type": "doorbell_companion_owner"])
         try Task.checkCancellation()
@@ -258,7 +270,8 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
           let reply = (message["result"] as? JSON)?["response"] as? JSON
           if let next = replies.reply(id: id, success: success,
                                       errorCode: (message["error"] as? JSON)?["code"] as? String,
-                                      status: reply?["status"] as? String) {
+                                      status: reply?["status"] as? String,
+                                      validState: CallScript.validState(ring: claim.ringID, reply: reply)) {
             switch next {
             case .ignore: continue
             case .stop:
@@ -266,6 +279,8 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
               close()
               return
             case .fallback:
+              // The script is gone: check its marker again before the next call uses it.
+              home.forgetCallScript()
               guard isAdmin else {
                 joinResult?(false)
                 close()

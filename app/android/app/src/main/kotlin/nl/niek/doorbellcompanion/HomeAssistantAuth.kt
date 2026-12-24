@@ -779,6 +779,8 @@ object HomeAssistantAuth {
             )
         }
 
+        // Push setup can run before discovery, and older versions never saved the user ID.
+        val newUser = finalWarmup.userId != null && finalWarmup.userId != p.getString(USER_ID, null)
         val editor = p.edit().putString("ha_doorbells", arr.toString())
             .putBoolean(IS_ADMIN, finalWarmup.isAdmin)
             .putBoolean(CALL_SCRIPT, finalWarmup.hasCallScript)
@@ -851,6 +853,11 @@ object HomeAssistantAuth {
         }
         editor.putString("ha_data_channels", dataChannels.toString())
         editor.apply()
+        // The shared automation only accepts calls from subscribed users, so send the ID right away.
+        if (newUser && !p.getString("ha_webhook_id", null).isNullOrBlank()) {
+            runCatching { setupPushAutomation(context) }
+                .onFailure { Log.w("DoorbellCompanion", "Push setup after discovery: ${it.message}") }
+        }
         return doorbells
     }
 
@@ -899,11 +906,9 @@ object HomeAssistantAuth {
                             webSocket.send(JSONObject().put("id", 3).put("type", "get_states").toString())
                             webSocket.send(JSONObject().put("id", 4).put("type", "get_config").toString())
                             webSocket.send(JSONObject().put("id", 5).put("type", "auth/current_user").toString())
-                            // Ask the call script for its version: it has no side effects, and unlike the
-                            // entity ID it can't be renamed away from the service phones call.
-                            webSocket.send(JSONObject().put("id", 6).put("type", "call_service").put("domain", "script")
-                                .put("service", CALL_SCRIPT_ID).put("service_data", JSONObject().put("op", "version"))
-                                .put("return_response", true).toString())
+                            // The call script's version is in its service description. Reading it runs nothing,
+                            // and unlike the entity ID it can't be renamed away from the service phones call.
+                            webSocket.send(JSONObject().put("id", 6).put("type", "get_services").toString())
                         }
                         "result" -> {
                             val id = msg.optInt("id")
@@ -990,9 +995,7 @@ object HomeAssistantAuth {
             config = results[4]?.optJSONObject("result"),
             isAdmin = results[5]?.optJSONObject("result")?.optBoolean("is_admin") == true,
             userId = results[5]?.optJSONObject("result")?.optString("id")?.takeIf { it.isNotBlank() },
-            hasCallScript = results[6]?.optJSONObject("result")?.optJSONObject("response").let { reply ->
-                CallScript.compatible(reply?.optString("status"), reply?.opt("version") as? Number)
-            },
+            hasCallScript = CallScript.compatible(callScriptVersion(results[6]?.optJSONObject("result"))),
             capabilityResults = capIds.mapNotNull { (entityId, id) -> results[id]?.let { entityId to it } }.toMap(),
             clientConfigResults = configIds.mapNotNull { (entityId, id) -> results[id]?.let { entityId to it } }.toMap(),
         )
@@ -1402,8 +1405,10 @@ object HomeAssistantAuth {
             syncCallScript(context, endpoint, token)
             true
         } else {
-            sharedAutomationEnabled(context, endpoint, token)
+            // Standard users call the script, so it must carry the compatible marker too.
+            sharedAutomationEnabled(context, endpoint, token) && checkCallScript(context, endpoint, token)
         }
+        val userId = p.getString(USER_ID, null)
         val routes = JSONObject()
         for (db in getEnabledDoorbells(context)) {
             for (ringEntity in db.ringEntityIds) {
@@ -1417,7 +1422,7 @@ object HomeAssistantAuth {
         }
         // The shared automation only accepts call requests from the users of subscribed phones.
         val subscription = JSONObject().put("service", notifyService).put("doorbells", routes)
-            .apply { p.getString(USER_ID, null)?.let { put("user_id", it) } }
+            .apply { userId?.let { put("user_id", it) } }
         val sensor = JSONObject()
             .put("type", "sensor")
             .put("unique_id", "doorbell_companion_subscription")
@@ -1438,8 +1443,11 @@ object HomeAssistantAuth {
             .putString("ha_push_url", pushUrl)
             .putString("ha_registered_push_token", fcmToken)
             .putString("ha_notify_service", notifyService)
-            // Without the shared automation, check again on the next sync instead of caching success.
-            .apply { if (householdReady) putString(SYNCED_SUBSCRIPTION, fingerprint) else remove(SYNCED_SUBSCRIPTION) }
+            // Without the shared automation or the user ID, sync again next time instead of caching success.
+            // Discovery runs it as soon as it learns the user ID.
+            .apply {
+                if (householdReady && userId != null) putString(SYNCED_SUBSCRIPTION, fingerprint) else remove(SYNCED_SUBSCRIPTION)
+            }
             .apply()
         // The phone is registered either way, so calls start as soon as an administrator signs in.
         check(householdReady) { NEEDS_HOUSEHOLD_SETUP }
@@ -1558,8 +1566,10 @@ object HomeAssistantAuth {
                 else -> error("Could not read the Doorbell Companion call script (HTTP ${resp.code})")
             }
         }
-        val marker = existing?.optJSONObject("variables")?.opt(CallScript.MARKER) as? Number
-        when (CallScript.install(marker?.toInt(), existing != null)) {
+        // Test builds of version 2 kept the marker in the script variables.
+        val marker = CallScript.version(existing?.optString("description"))
+            ?: (existing?.optJSONObject("variables")?.opt(CallScript.MARKER) as? Number)?.toInt()
+        when (CallScript.install(marker, existing != null)) {
             CallScript.Install.LEAVE_ALONE -> {
                 // Someone else's script uses this ID: don't overwrite it. Calls fall back to events for admins.
                 Log.w("DoorbellCompanion", "Leaving an unrelated script.$CALL_SCRIPT_ID untouched")
@@ -1578,6 +1588,30 @@ object HomeAssistantAuth {
     }
 
     fun hasCallScript(context: Context): Boolean = prefs(context).getBoolean(CALL_SCRIPT, false)
+
+    fun forgetCallScript(context: Context) {
+        prefs(context).edit().putBoolean(CALL_SCRIPT, false).apply()
+    }
+
+    /** The marker version in the call script's description, from a `get_services` result. */
+    private fun callScriptVersion(services: JSONObject?): Int? =
+        CallScript.version(services?.optJSONObject("script")?.optJSONObject(CALL_SCRIPT_ID)?.optString("description"))
+
+    /**
+     * Reads the call script's marker from its service description, which any user can do without
+     * running the script, and saves whether it is compatible.
+     */
+    fun checkCallScript(context: Context, endpoint: String, token: String): Boolean {
+        val domains = httpClient.newCall(haRequest(endpoint, token, "/api/services").get().build()).execute().use { resp ->
+            if (!resp.isSuccessful) error("Could not read Home Assistant services (HTTP ${resp.code})")
+            JSONArray(resp.body?.string().orEmpty())
+        }
+        val script = (0 until domains.length()).mapNotNull { domains.optJSONObject(it) }
+            .firstOrNull { it.optString("domain") == "script" }
+        val ready = CallScript.compatible(callScriptVersion(script?.let { JSONObject().put("script", it.optJSONObject("services")) }))
+        prefs(context).edit().putBoolean(CALL_SCRIPT, ready).apply()
+        return ready
+    }
 
     /** Installs from before the role was stored were signed in as administrators. */
     fun isAdmin(context: Context): Boolean = prefs(context).getBoolean(IS_ADMIN, true)

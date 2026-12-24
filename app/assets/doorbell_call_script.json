@@ -1,15 +1,12 @@
 {
   "id": "doorbell_companion_call",
   "alias": "Doorbell Companion: Call signalling",
-  "description": "Lets phones check, answer, join, leave and decline shared doorbell calls without admin rights. The Doorbell Companion: Doorbell Call automation checks every request. Installed and updated by Doorbell Companion, which leaves the script alone if the doorbell_companion_script marker is removed.",
+  "description": "Lets phones check, answer, join, leave and decline shared doorbell calls without admin rights. The Doorbell Companion: Doorbell Call automation checks every request. Installed and updated by Doorbell Companion, which leaves the script alone if the marker is removed. doorbell_companion_script: 3",
   "mode": "parallel",
   "max": 100,
-  "variables": {
-    "doorbell_companion_script": 2
-  },
   "fields": {
     "op": {
-      "description": "version, check, answer, join, leave or decline",
+      "description": "check, answer, join, leave or decline",
       "required": true,
       "selector": {
         "text": {}
@@ -40,10 +37,6 @@
   "sequence": [
     {
       "variables": {
-        "version": {
-          "status": "ok",
-          "version": "{{ doorbell_companion_script }}"
-        },
         "valid": "{{ op is defined and op in ['check', 'answer', 'join', 'leave', 'decline'] and ring is defined and ring is string and ring is match('^r[0-9]+$') and phone is defined and phone is string and phone is match('^[A-Za-z0-9-]{1,64}$') }}",
         "invalid": {
           "status": "invalid"
@@ -55,16 +48,6 @@
           "status": "timeout"
         }
       }
-    },
-    {
-      "alias": "Lets phones check for a compatible script without side effects",
-      "if": "{{ op is defined and op == 'version' }}",
-      "then": [
-        {
-          "stop": "Version",
-          "response_variable": "version"
-        }
-      ]
     },
     {
       "if": "{{ not valid }}",
