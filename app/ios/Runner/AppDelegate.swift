@@ -35,6 +35,7 @@ import UserNotifications
       pushSetupError = "Run Disconnect again to finish signing out of Home Assistant"
     }
     calls.tokenChanged = { [weak self] in self?.syncPush() }
+    home.userChanged = { [weak self] in self?.syncPush() }
     calls.registerForVoIP()
     discovery.didChange = { [weak self] in self?.channel?.invokeMethod("onDiscoveredInstances", arguments: $0) }
     return launched

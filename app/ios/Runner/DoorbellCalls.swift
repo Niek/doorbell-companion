@@ -74,6 +74,65 @@ struct CallClaim {
   }
 }
 
+/// Tracks the script requests of one call on the current WebSocket. Requests are recorded before they
+/// are sent, so a reply can't arrive first, and every reply decides what happens next in one place.
+struct ScriptReplies {
+  enum Next: Equatable {
+    /// Apply the call state in the reply.
+    case resolve
+    /// HA had no news: ask again, unless a request is still outstanding.
+    case resend
+    /// No compatible script: only an administrator can fall back to the automation's events.
+    case fallback
+    /// Rejected, malformed or repeatedly unanswered: stop signalling.
+    case stop
+    /// A reply to a request this call no longer waits for.
+    case ignore
+  }
+
+  private var pending: [Int: String] = [:]
+  private var abandoned: Set<Int> = []
+  private var timeouts = 0
+  let maxTimeouts: Int
+
+  init(maxTimeouts: Int = 5) { self.maxTimeouts = maxTimeouts }
+
+  var isEmpty: Bool { pending.isEmpty }
+  func isPending(_ action: String) -> Bool { pending.values.contains(action) }
+  mutating func reserve(_ id: Int, action: String) { pending[id] = action }
+
+  /// The WebSocket changed: replies to earlier requests can't arrive on the new one.
+  mutating func reset() {
+    pending.removeAll()
+    abandoned.removeAll()
+  }
+
+  /// Returns nil for messages that aren't replies to this call's script requests. `validState` says whether an
+  /// `ok` reply carries a well-formed call state for this ring (see `CallScript.validState`).
+  mutating func reply(id: Int, success: Bool, errorCode: String?, status: String?, validState: Bool) -> Next? {
+    if abandoned.remove(id) != nil { return .ignore }
+    guard pending.removeValue(forKey: id) != nil else { return nil }
+    guard success else {
+      guard errorCode == "not_found" else { return .stop }
+      // Overlapping requests each get not_found; only the first one decides.
+      abandoned.formUnion(pending.keys)
+      pending.removeAll()
+      return .fallback
+    }
+    switch status {
+    case "ok":
+      guard validState else { return .stop }
+      timeouts = 0
+      return .resolve
+    case "timeout":
+      timeouts += 1
+      return timeouts > maxTimeouts ? .stop : .resend
+    default:
+      return .stop
+    }
+  }
+}
+
 @MainActor
 final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @preconcurrency CXProviderDelegate,
                            UNUserNotificationCenterDelegate {
@@ -105,6 +164,11 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
   }
 
   /// Keep monitoring separate from WebRTC so snapshot-only calls and lock-screen pickup work too.
+  ///
+  /// Signals through the household's `script.doorbell_companion_call` when Home Assistant has it, so
+  /// standard users can take part: each request returns the call's state, and a pending `check` waits
+  /// on the server until someone answers. Without the script it falls back to firing the
+  /// automation's events and subscribing to `doorbell_companion_owner`, which needs an administrator.
   @MainActor
   private final class SharedCall {
     private let home: HomeAssistant
@@ -116,6 +180,13 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
     private var requests: Task<Void, Never>?
     private var subscribed: HASocket?
     private var pendingEnd: BackgroundTaskToken?
+    // Only an administrator can use the event fallback. Everyone else calls the script once its description
+    // has the compatible marker, checked again in watch() when the cached result is no.
+    private lazy var isAdmin = home.isAdmin
+    private lazy var useScript = home.hasCallScript
+    private var replies = ScriptReplies()
+    /// The event subscription the fallback waits for before sending requests.
+    private var subscriptionID: Int?
     var joinResult: ((Bool) -> Void)?
     var ringID: String { claim.ringID }
 
@@ -128,6 +199,10 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
 
     private var data: JSON {
       ["ring_id": claim.ringID, "call_id": claim.callID, "camera_entity_id": camera]
+    }
+
+    private func scriptData(_ op: String) -> JSON {
+      ["op": op, "ring": claim.ringID, "phone": claim.callID, "camera": camera]
     }
 
     private func expire(after seconds: UInt64) {
@@ -162,47 +237,137 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
 
     private func watch() async throws {
       let socket = try await home.firstAuthorizedSocket(endpoints: home.endpoints)
+      replies.reset()
+      subscriptionID = nil
       defer {
         requests?.cancel()
-        subscribed = nil
+        if subscribed === socket { subscribed = nil }
+        replies.reset()
         socket.close()
       }
       try Task.checkCancellation()
-      _ = try await socket.command("subscribe_events", fields: ["event_type": "doorbell_companion_owner"])
+      // Never call a script under this ID without the compatible marker: it may be someone else's. A failed
+      // check throws to the retry loop in start(); only a confirmed missing or incompatible script stops here.
+      useScript = try await CallScript.useScript(cached: useScript, isAdmin: isAdmin) { [home] in
+        try await home.checkCallScript()
+      }
       try Task.checkCancellation()
+      guard useScript || isAdmin else {
+        joinResult?(false)
+        close()
+        return
+      }
+      if !useScript {
+        _ = try await socket.command("subscribe_events", fields: ["event_type": "doorbell_companion_owner"])
+        try Task.checkCancellation()
+      }
       subscribed = socket
       sendRequest()
       while !Task.isCancelled {
         let message = try await socket.receive()
         try Task.checkCancellation()
-        if message["type"] as? String == "result", message["success"] as? Bool == false {
-          joinResult?(false)
-          close()
-          return
-        }
-        guard let event = message["event"] as? JSON, let fields = event["data"] as? JSON,
-              let ring = fields["ring_id"] as? String, let owner = fields["call_id"] as? String else { continue }
-        let members = fields["participants"] as? [String] ?? [owner]
-        let left = fields["left"] as? [String] ?? []
-        let result = claim.resolve(ring: ring, owner: owner, participants: members, left: left)
-        switch result {
-        case .ignore: continue
-        case .leave:
-          leave()
+        if message["type"] as? String == "result", let id = message["id"] as? Int {
+          let success = message["success"] as? Bool == true
+          let reply = (message["result"] as? JSON)?["response"] as? JSON
+          if let next = replies.reply(id: id, success: success,
+                                      errorCode: (message["error"] as? JSON)?["code"] as? String,
+                                      status: reply?["status"] as? String,
+                                      validState: CallScript.validState(ring: claim.ringID, reply: reply)) {
+            switch next {
+            case .ignore: continue
+            case .stop:
+              joinResult?(false)
+              close()
+              return
+            case .fallback:
+              // The script is gone: check its marker again before the next call uses it.
+              home.forgetCallScript()
+              guard isAdmin else {
+                joinResult?(false)
+                close()
+                return
+              }
+              // An administrator has not updated the household yet: use the automation's events.
+              // Requests resume once HA confirms the subscription.
+              useScript = false
+              let subscription = socket.reserveID()
+              subscriptionID = subscription
+              try await socket.send(id: subscription, type: "subscribe_events",
+                                    fields: ["event_type": "doorbell_companion_owner"])
+              continue
+            case .resolve:
+              if let reply, apply(reply) { return }
+            case .resend: break
+            }
+            // A state this phone had to ignore, or no news yet: ask again unless a request is outstanding.
+            if replies.isEmpty { sendRequest() }
+            continue
+          }
+          if id == subscriptionID {
+            guard success else {
+              joinResult?(false)
+              close()
+              return
+            }
+            subscriptionID = nil
+            sendRequest()
+            continue
+          }
+          // The event APIs need an administrator.
+          if !success, !useScript {
+            joinResult?(false)
+            close()
+            return
+          }
           continue
-        case .elsewhere, .expired:
-          elsewhere(result == .elsewhere)
-          joinResult?(false)
-        case .joined: joinResult?(true)
-        default: break
         }
-        close()
-        return
+        guard let event = message["event"] as? JSON, let fields = event["data"] as? JSON else { continue }
+        if apply(fields) { return }
       }
     }
 
+    /// Applies a call state from Home Assistant. Returns true once this phone is done with the call.
+    private func apply(_ fields: JSON) -> Bool {
+      guard let ring = fields["ring_id"] as? String, let owner = fields["call_id"] as? String else { return false }
+      let members = fields["participants"] as? [String] ?? [owner]
+      let left = fields["left"] as? [String] ?? []
+      let result = claim.resolve(ring: ring, owner: owner, participants: members, left: left)
+      switch result {
+      case .ignore: return false
+      case .leave:
+        leave()
+        return false
+      case .elsewhere, .expired:
+        elsewhere(result == .elsewhere)
+        joinResult?(false)
+      case .joined: joinResult?(true)
+      default: break
+      }
+      close()
+      return true
+    }
+
+    /// The one place that sends the call's next request.
     private func sendRequest() {
-      guard let socket = subscribed else { return }
+      guard let socket = subscribed, subscriptionID == nil else { return }
+      if useScript {
+        // Replies carry the state, so there is nothing to retry until one arrives.
+        guard let action = claim.request, !replies.isPending(action) else { return }
+        // Record the request before sending, so a reply that beats the send can't go unnoticed.
+        let id = socket.reserveID()
+        replies.reserve(id, action: action)
+        Task {
+          do {
+            try await socket.send(id: id, type: "call_service", fields: [
+              "domain": "script", "service": HomeAssistant.callScriptID,
+              "service_data": scriptData(action), "return_response": true,
+            ])
+          } catch {
+            socket.close()
+          }
+        }
+        return
+      }
       requests?.cancel()
       requests = Task {
         // Retry membership changes until HA acknowledges them. Checks only need one retry.
@@ -232,11 +397,17 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
       case .declined:
         var payload = data
         payload["action"] = "declined"
+        let script = useScript ? scriptData("decline") : nil
         let token = BackgroundTaskToken(name: "Report doorbell decline")
         Task { [home] in
           defer { token.end() }
-          do { try await home.postCallEvent(payload) }
-          catch { NSLog("Doorbell Companion could not report decline") }
+          do {
+            if let script {
+              try await home.callScript(script)
+            } else if home.isAdmin {
+              try await home.postCallEvent(payload)
+            }
+          } catch { NSLog("Doorbell Companion could not report decline") }
         }
         close()
       case .leave: leave()

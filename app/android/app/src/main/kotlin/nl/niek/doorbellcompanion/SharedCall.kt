@@ -72,7 +72,14 @@ internal class CallClaim(val ringId: String, val callId: String, joining: Boolea
     }
 }
 
-/** Separate from the media socket: a snapshot-only doorbell must also stop ringing. Main thread only. */
+/**
+ * Separate from the media socket: a snapshot-only doorbell must also stop ringing. Main thread only.
+ *
+ * Signals through the household's `script.doorbell_companion_call` when Home Assistant has it, so
+ * standard users can take part: each request returns the call's state, and a pending `check` waits
+ * on the server until someone answers. Without the script it falls back to firing the
+ * automation's events and subscribing to `doorbell_companion_owner`, which needs an administrator.
+ */
 internal class SharedCall(
     private val context: Context,
     val ringId: String,
@@ -87,6 +94,11 @@ internal class SharedCall(
     private var subscribed = false
     private var closed = false
     private var sequence = 1
+    private val isAdmin = HomeAssistantAuth.isAdmin(context)
+    // Only an administrator can use the event fallback. Everyone else calls the script once its
+    // description has the compatible marker, checked again in connect() when the cached result is no.
+    private var useScript = HomeAssistantAuth.hasCallScript(context)
+    private val replies = ScriptReplies()
     private val deadline = Runnable {
         if (claim.phase == CallClaim.Phase.JOINING) {
             val callback = joinResult
@@ -133,6 +145,7 @@ internal class SharedCall(
     fun close() {
         closed = true
         subscribed = false
+        replies.reset()
         elsewhere = {}
         joinResult = null
         main.removeCallbacksAndMessages(null)
@@ -143,11 +156,68 @@ internal class SharedCall(
     private fun data() = JSONObject().put("ring_id", claim.ringId).put("call_id", claim.callId)
         .put("camera_entity_id", camera)
 
+    private fun scriptData(op: String) = JSONObject().put("op", op).put("ring", claim.ringId)
+        .put("phone", claim.callId).put("camera", camera)
+
+    private fun subscribe(webSocket: WebSocket) {
+        webSocket.send(JSONObject().put("id", ++sequence).put("type", "subscribe_events")
+            .put("event_type", "doorbell_companion_owner").toString())
+        subscription = sequence
+    }
+
+    private var subscription = 0
+
+    /** Handles a script reply. Returns false for messages that are not script replies. */
+    private fun scriptReply(webSocket: WebSocket, msg: JSONObject): Boolean {
+        val reply = msg.optJSONObject("result")?.optJSONObject("response")
+        fun list(key: String): List<Any?>? = reply?.optJSONArray(key)?.let { array -> List(array.length()) { array.opt(it) } }
+        val next = replies.reply(
+            msg.optInt("id"),
+            msg.optBoolean("success"),
+            msg.optJSONObject("error")?.optString("code"),
+            reply?.optString("status"),
+            reply != null && CallScript.validState(
+                claim.ringId, reply.opt("ring_id"), reply.opt("call_id"), list("participants"), list("left"),
+            ),
+        ) ?: return false
+        Log.d("DoorbellCompanion", "Call script reply -> $next")
+        when (next) {
+            ScriptReplies.Next.IGNORE -> return true
+            ScriptReplies.Next.STOP -> {
+                failed()
+                return true
+            }
+            ScriptReplies.Next.FALLBACK -> {
+                // The script is gone: check its marker again before the next call uses it.
+                HomeAssistantAuth.forgetCallScript(context)
+                if (!isAdmin) {
+                    failed()
+                    return true
+                }
+                // An administrator has not updated the household yet: use the automation's events.
+                // Requests resume once the subscription is confirmed.
+                useScript = false
+                subscribed = false
+                subscribe(webSocket)
+                return true
+            }
+            ScriptReplies.Next.RESOLVE -> resolve(reply!!)
+            ScriptReplies.Next.RESEND -> Unit
+        }
+        // A state this phone had to ignore, or no news yet: ask again unless a request is outstanding.
+        if (!closed && replies.isEmpty) sendRequest()
+        return true
+    }
+
     private fun publishDecline(completion: () -> Unit) {
         close()
         HomeAssistantAuth.ioExecutor.execute {
             try {
-                HomeAssistantAuth.postCallEvent(context, data().put("action", "declined"))
+                if (useScript) {
+                    HomeAssistantAuth.callScript(context, scriptData("decline"))
+                } else if (isAdmin) {
+                    HomeAssistantAuth.postCallEvent(context, data().put("action", "declined"))
+                }
             } catch (_: Exception) {
                 Log.w("DoorbellCompanion", "Could not report call decline")
             } finally {
@@ -160,12 +230,21 @@ internal class SharedCall(
         if (closed) return
         HomeAssistantAuth.ioExecutor.execute {
             val connection = runCatching { HomeAssistantAuth.callConnection(context) }.getOrNull()
+            // Never call a script under this ID without the compatible marker: it may be someone else's.
+            // A failed check (null) retries like a failed connection.
+            val scriptReady = connection?.let { (url, token) ->
+                CallScript.useScript(HomeAssistantAuth.hasCallScript(context), isAdmin) {
+                    HomeAssistantAuth.checkCallScript(context, url, token)
+                }
+            }
             main.post {
                 if (closed) return@post
-                if (connection == null) {
+                if (connection == null || scriptReady == null) {
                     main.postDelayed(reconnect, 1500)
                     return@post
                 }
+                useScript = scriptReady
+                if (!useScript && !isAdmin) return@post failed()
                 val (url, token) = connection
                 val request = Request.Builder().url(HomeAssistantAuth.wsUrl(url)).build()
                 socket = HomeAssistantAuth.httpClient.newWebSocket(request, Listener(token))
@@ -180,12 +259,16 @@ internal class SharedCall(
                 if (socket !== webSocket) return@post
                 when (msg.optString("type")) {
                     "auth_required" -> webSocket.send(JSONObject().put("type", "auth").put("access_token", token).toString())
-                    "auth_ok" -> webSocket.send(JSONObject().put("id", 1).put("type", "subscribe_events")
-                        .put("event_type", "doorbell_companion_owner").toString())
+                    "auth_ok" -> if (useScript) {
+                        subscribed = true
+                        sendRequest()
+                    } else subscribe(webSocket)
                     "auth_invalid" -> failed()
-                    "result" -> if (!msg.optBoolean("success")) {
-                        failed()
-                    } else if (msg.optInt("id") == 1) {
+                    "result" -> if (scriptReply(webSocket, msg)) {
+                        Unit
+                    } else if (!msg.optBoolean("success")) {
+                        if (!useScript) failed() // The event APIs need an administrator.
+                    } else if (msg.optInt("id") == subscription) {
                         subscribed = true
                         sendRequest()
                     }
@@ -203,6 +286,7 @@ internal class SharedCall(
                 socket = null
                 ws.cancel()
                 subscribed = false
+                replies.reset()
                 main.removeCallbacks(retry)
                 main.postDelayed(reconnect, 1000)
             }
@@ -211,6 +295,17 @@ internal class SharedCall(
 
     private fun sendRequest(retryCheck: Boolean = true) {
         val action = claim.request ?: return
+        if (useScript) {
+            // Replies carry the state, so there is nothing to retry until one arrives.
+            if (replies.isPending(action) || !subscribed) return
+            val socket = socket ?: return
+            val id = ++sequence
+            replies.reserve(id, action)
+            socket.send(JSONObject().put("id", id).put("type", "call_service").put("domain", "script")
+                .put("service", HomeAssistantAuth.CALL_SCRIPT_ID).put("service_data", scriptData(action))
+                .put("return_response", true).toString())
+            return
+        }
         socket?.send(JSONObject().put("id", ++sequence).put("type", "fire_event")
             .put("event_type", "doorbell_companion_$action").put("event_data", data()).toString())
         main.removeCallbacks(retry)

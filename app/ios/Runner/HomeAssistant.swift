@@ -150,6 +150,62 @@ struct HACredentials: Codable {
 /// revoked can't delete anything. The registration webhook still accepts requests in both cases and keeps
 /// delivering rings, so Disconnect clears its push target and doorbell subscriptions instead ("retiring"
 /// it) and only reports success once Home Assistant confirms both changes.
+/// The household's `script.doorbell_companion_call`, as installed from `assets/doorbell_call_script.json`.
+enum CallScript {
+  static let id = "doorbell_companion_call"
+  /// Bumped with every change phones depend on. Matches the marker in the asset's description.
+  static let version = 3
+  /// Marks the script as installed by the app, with its version, as `doorbell_companion_script: 3` in its
+  /// description. Any user can read it with `get_services`, so checking it runs nothing.
+  static let marker = "doorbell_companion_script"
+
+  enum Install: Equatable { case write, keepOurs, leaveAlone }
+
+  /// What an administrator's phone does with the script already saved under the call script ID. A
+  /// script without the marker belongs to someone else, and a newer one to a newer app: both stay untouched.
+  static func install(existingMarker: Int?, exists: Bool) -> Install {
+    guard exists else { return .write }
+    guard let existingMarker else { return .leaveAlone }
+    return existingMarker < version ? .write : .keepOurs
+  }
+
+  /// The version in a script's description, or nil when it has no marker.
+  static func version(in description: String?) -> Int? {
+    guard let description,
+          let match = description.range(of: #"\b\#(marker):\s*[0-9]+"#, options: .regularExpression) else { return nil }
+    return Int(description[match].drop { !$0.isNumber })
+  }
+
+  /// The marker version in the call script's description, from a `get_services` result.
+  static func version(services: JSON?) -> Int? {
+    version(in: ((services?["script"] as? JSON)?[id] as? JSON)?["description"] as? String)
+  }
+
+  /// Whether the script Home Assistant lists under the call script ID is one phones can call.
+  static func compatible(version: Int?) -> Bool {
+    guard let version else { return false }
+    return version >= Self.version
+  }
+
+  /// Whether a call uses the script. A failed check throws, so the call retries it; only Home Assistant
+  /// confirming a missing or incompatible script returns false.
+  static func useScript(cached: Bool, isAdmin: Bool, check: () async throws -> Bool) async throws -> Bool {
+    if cached { return true }
+    if isAdmin { return false }
+    return try await check()
+  }
+
+  /// Whether a script reply carries a call state for `ring`: the automation always sends the owner's call
+  /// ID with the participant and left lists. Anything else is malformed.
+  static func validState(ring: String, reply: JSON?) -> Bool {
+    guard let reply, reply["ring_id"] as? String == ring,
+          let owner = reply["call_id"] as? String, !owner.isEmpty,
+          let participants = reply["participants"] as? [Any], participants.allSatisfy({ $0 is String }),
+          let left = reply["left"] as? [Any], left.allSatisfy({ $0 is String }) else { return false }
+    return true
+  }
+}
+
 enum RegistrationCleanup {
   enum Plan: Equatable { case nothing, deleteEntry, retire }
 
@@ -590,12 +646,17 @@ final class HomeAssistant {
       (type: "get_states", fields: [:], required: true),
       (type: "get_config", fields: [:], required: true),
       (type: "auth/current_user", fields: [:], required: false),
+      // The call script's version is in its service description. Reading it runs nothing, and unlike
+      // the entity ID it can't be renamed away from the service phones call.
+      (type: "get_services", fields: [:], required: false),
     ])
     let devices = phase1[0] as? [JSON] ?? []
     let entities = phase1[1] as? [JSON] ?? []
     let states = phase1[2] as? [JSON] ?? []
     let config = phase1[3] as? JSON ?? [:]
-    let isAdmin = (phase1[4] as? JSON)?["is_admin"] as? Bool == true
+    let user = phase1[4] as? JSON
+    let isAdmin = user?["is_admin"] as? Bool == true
+    let callScript = CallScript.compatible(version: CallScript.version(services: phase1[5] as? JSON))
 
     let disabled = Set(doorbells.filter { !$0.enabled }.map(\.camera))
     var discovered = Self.discoverDoorbells(devices: devices, entities: entities, states: states,
@@ -655,6 +716,13 @@ final class HomeAssistant {
     }
     doorbells = discovered
     defaults.set(isAdmin, forKey: "is_admin")
+    defaults.set(callScript, forKey: "call_script")
+    // Push setup can run before discovery, and older versions never saved the user ID.
+    var newUser = false
+    if let userID = user?["id"] as? String, !userID.isEmpty, userID != defaults.string(forKey: "user_id") {
+      defaults.set(userID, forKey: "user_id")
+      newUser = true
+    }
     availableActions = HAAction.discover(states: states)
     defaults.set(try? JSONEncoder().encode(availableActions), forKey: "available_actions")
     saveDoorbells()
@@ -669,6 +737,9 @@ final class HomeAssistant {
     defaults.set(localURL, forKey: "local_url")
     defaults.set(externalURL, forKey: "external_url")
     localVerifier.precheck()
+    // The shared automation only accepts calls from subscribed users, so send the ID right away. The
+    // app queues this behind any push setup already running, which may have started without the ID.
+    if newUser, deviceRegistration != nil { userChanged?() }
   }
 
   static func discoverDoorbells(devices: [JSON], entities: [JSON], states: [JSON],
@@ -805,7 +876,9 @@ final class HomeAssistant {
     let enabled = doorbells.filter { $0.enabled && !$0.triggers.isEmpty }
     let encoder = JSONEncoder()
     encoder.outputFormatting = .sortedKeys
-    let subscriptionState = try Data("shared-calls-v2:".utf8) + encoder.encode(enabled)
+    // v3 adds the call script and the user ID. Bumping it makes existing admins run setup once.
+    let userID = defaults.string(forKey: "user_id") ?? ""
+    let subscriptionState = try Data("shared-calls-v3:\(userID):".utf8) + encoder.encode(enabled)
     if !force, deviceRegistration != nil, registeredPushToken == pushToken, instanceID != nil,
        defaults.data(forKey: syncKey) == subscriptionState {
       return
@@ -850,9 +923,15 @@ final class HomeAssistant {
     let householdReady: Bool
     if defaults.object(forKey: "is_admin") as? Bool ?? true {
       try await syncSharedAutomation(at: endpoint, token: token, refreshTriggers: force)
+      try await syncCallScript(at: endpoint, token: token)
       householdReady = true
     } else {
-      householdReady = try await sharedAutomationEnabled(at: endpoint, token: token)
+      // Standard users call the script, so it must carry the compatible marker too.
+      if try await sharedAutomationEnabled(at: endpoint, token: token) {
+        householdReady = try await checkCallScript(at: endpoint, token: token)
+      } else {
+        householdReady = false
+      }
     }
     guard let registration = deviceRegistration else { throw DoorbellCompanionError("Missing phone registration") }
     var routes: [String: [String: String]] = [:]
@@ -861,7 +940,9 @@ final class HomeAssistant {
         routes[entity] = ["camera_entity_id": bell.camera, "doorbell_name": bell.name]
       }
     }
-    let subscription: JSON = ["service": "notify.\(notifyService)", "doorbells": routes]
+    // The shared automation only accepts call requests from the users of subscribed phones.
+    var subscription: JSON = ["service": "notify.\(notifyService)", "doorbells": routes]
+    if !userID.isEmpty { subscription["user_id"] = userID }
     let result = try await request(at: endpoint, path: "api/webhook/\(registration)", json: [
       "type": "register_sensor", "data": [
         "type": "sensor", "unique_id": "doorbell_companion_subscription", "name": "Doorbell subscription",
@@ -877,7 +958,12 @@ final class HomeAssistant {
       defaults.removeObject(forKey: syncKey)
       throw DoorbellCompanionError(Self.needsHouseholdSetup)
     }
-    defaults.set(subscriptionState, forKey: syncKey)
+    // Without the user ID, sync again next time. Discovery runs it as soon as it learns the ID.
+    if userID.isEmpty {
+      defaults.removeObject(forKey: syncKey)
+    } else {
+      defaults.set(subscriptionState, forKey: syncKey)
+    }
   }
 
   static let needsHouseholdSetup =
@@ -943,6 +1029,68 @@ final class HomeAssistant {
       key == "id" || (value as? NSObject)?.isEqual(current[key]) == true
     }) { return }
     _ = try await request(at: endpoint, path: path, token: token, json: config)
+  }
+
+  static let callScriptID = CallScript.id
+  /// Called when discovery saves a new Home Assistant user ID, so push setup runs again with it.
+  var userChanged: (() -> Void)?
+  /// Whether Home Assistant has the call signalling script, refreshed on discovery.
+  var hasCallScript: Bool { defaults.bool(forKey: "call_script") }
+  /// Installs from before the role was stored were signed in as administrators.
+  var isAdmin: Bool { defaults.object(forKey: "is_admin") as? Bool ?? true }
+
+  /// Installs or updates the script that lets any signed-in user check, answer, join, leave and
+  /// decline calls (the general event APIs need an administrator). Older phones keep firing the
+  /// automation's events directly, so both can share a call.
+  private func syncCallScript(at endpoint: URL, token: String) async throws {
+    guard let assetURL = Bundle.main.privateFrameworksURL?
+      .appendingPathComponent("App.framework/flutter_assets/assets/doorbell_call_script.json"),
+          var config = try JSONSerialization.jsonObject(with: Data(contentsOf: assetURL)) as? JSON else {
+      throw DoorbellCompanionError("Doorbell call script template is missing")
+    }
+    config.removeValue(forKey: "id")
+    let path = "api/config/script/config/\(Self.callScriptID)"
+    let data = try await request(at: endpoint, path: path, token: token, allowMissing: true)
+    // A missing script comes back as an error message, not as a config with a sequence.
+    let existing = ((try? JSONSerialization.jsonObject(with: data)) as? JSON).flatMap { $0["sequence"] == nil ? nil : $0 }
+    // Test builds of version 2 kept the marker in the script variables.
+    let marker = CallScript.version(in: existing?["description"] as? String)
+      ?? (existing?["variables"] as? JSON)?[CallScript.marker] as? Int
+    switch CallScript.install(existingMarker: marker, exists: existing != nil) {
+    case .leaveAlone:
+      // Someone else's script uses this ID: don't overwrite it. Calls fall back to events for admins.
+      NSLog("Doorbell Companion is leaving an unrelated script.\(Self.callScriptID) untouched")
+      defaults.set(false, forKey: "call_script")
+      return
+    case .keepOurs: break
+    case .write: _ = try await request(at: endpoint, path: path, token: token, json: config)
+    }
+    defaults.set(true, forKey: "call_script")
+  }
+
+  /// Reads the call script's marker from its service description, which any user can do without running
+  /// the script, and saves whether it is compatible.
+  @discardableResult
+  func checkCallScript(at endpoint: URL? = nil, token: String? = nil) async throws -> Bool {
+    let token = if let token { token } else { try await accessToken() }
+    let endpoint = if let endpoint { endpoint } else { try await reachableEndpoint(token: token) }
+    let data = try await request(at: endpoint, path: "api/services", token: token)
+    let domains = try JSONSerialization.jsonObject(with: data) as? [JSON] ?? []
+    let script = domains.first { $0["domain"] as? String == "script" }?["services"] as? JSON
+    let ready = CallScript.compatible(version: CallScript.version(services: script.map { ["script": $0] }))
+    defaults.set(ready, forKey: "call_script")
+    return ready
+  }
+
+  func forgetCallScript() { defaults.set(false, forKey: "call_script") }
+
+  /// Runs one call signalling request without waiting for the call's state (used to decline).
+  func callScript(_ data: JSON) async throws {
+    guard !pendingDisconnect else { return }
+    let token = try await accessToken()
+    let endpoint = try await reachableEndpoint(token: token)
+    _ = try await request(at: endpoint, path: "api/services/script/\(Self.callScriptID)",
+                          token: token, json: data)
   }
 
   func postCallEvent(_ data: JSON) async throws {
@@ -1097,7 +1245,7 @@ final class HomeAssistant {
     registrationServer = nil
     for key in ["doorbells", "available_actions", "global_actions", "action_icons", "local_url", "external_url", "instance_id", "ice_servers", "ice_servers_time",
                 "synced_doorbell_subscription", "registration", "registered_push_token",
-                "registration_server", "is_admin"] {
+                "registration_server", "is_admin", "call_script", "user_id"] {
       defaults.removeObject(forKey: key)
     }
   }
@@ -1294,7 +1442,8 @@ final class HomeAssistant {
     let (data, response) = try await perform(request, at: url)
     let status = (response as? HTTPURLResponse)?.statusCode ?? 0
     // The automation editor returns 400 for an automation that is already absent.
-    let missingAutomation = allowMissing && status == 400 && path.hasPrefix("api/config/automation/") &&
+    let missingAutomation = allowMissing && status == 400 &&
+      (path.hasPrefix("api/config/automation/") || path.hasPrefix("api/config/script/")) &&
       (try? JSONSerialization.jsonObject(with: data) as? JSON)?["message"] as? String == "Resource not found"
     guard (200..<300).contains(status) || (allowMissing && status == 404) || missingAutomation else {
       // Webhook IDs are credentials. Avoid including the request URL in an error.
@@ -1441,13 +1590,22 @@ final class HASocket {
   }
 
   func sendCommand(_ type: String, fields: JSON) async throws -> Int {
+    let id = reserveID()
+    try await send(id: id, type: type, fields: fields)
+    return id
+  }
+
+  /// Takes the next message ID now, so the caller can record it before the send completes.
+  func reserveID() -> Int {
     nextID += 1
-    let id = nextID
+    return nextID
+  }
+
+  func send(id: Int, type: String, fields: JSON) async throws {
     var message = fields
     message["type"] = type
     message["id"] = id
     try await send(message)
-    return id
   }
 }
 

@@ -145,11 +145,15 @@ After saving, **Run actions** once to apply the current occupancy. Use a real do
 
 Trigger automations on `doorbell_companion_call` with `action` set to `answered`, `declined` or `ended`. For physical rings, `answered` fires on the first pickup and `ended` on the last hang-up. Both carry the same `camera_entity_id`, `ring_id` and `call_id`.
 
+Phones answer, join, leave and decline through `script.doorbell_companion_call`, which the app installs next to the shared automation when an administrator signs in. The automation only accepts these requests from the Home Assistant users of the phones a ring was sent to, and a decline only stops that phone ringing. If you already have your own script with that ID, the app leaves it alone and only administrators' phones can answer.
+
+**Update the app on every phone and open it once.** Older versions still ring, but they can't answer for the others, and each phone needs to open the updated app to add its Home Assistant user to its subscription.
+
 Open the updated app on a phone signed in with a Home Assistant admin account. The app updates the shared automation automatically. If you self-host, update the [push relay](worker/README.md) too.
 
 ## Household members
 
-Sign in once with a Home Assistant administrator account. The app installs the shared automation that rings every phone. Everyone else can sign in with their own standard account. Their phones register for calls without changing your Home Assistant setup.
+Sign in once with a Home Assistant administrator account. The app installs the shared automation that rings every phone and the script phones use to answer. Everyone else can sign in with their own standard account. Their phones register for calls without changing your Home Assistant setup.
 
 When you add a doorbell, open the app as an administrator and tap refresh so the automation includes it. Signing out with a standard account stops calls to that phone. An administrator can then remove it under **Settings → Devices & services → Mobile App**.
 
