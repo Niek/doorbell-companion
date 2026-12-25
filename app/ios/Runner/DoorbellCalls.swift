@@ -246,15 +246,16 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
         socket.close()
       }
       try Task.checkCancellation()
-      // Never call a script under this ID without the compatible marker: it may be someone else's.
-      if !useScript, !isAdmin {
-        useScript = (try? await home.checkCallScript()) == true
-        try Task.checkCancellation()
-        guard useScript else {
-          joinResult?(false)
-          close()
-          return
-        }
+      // Never call a script under this ID without the compatible marker: it may be someone else's. A failed
+      // check throws to the retry loop in start(); only a confirmed missing or incompatible script stops here.
+      useScript = try await CallScript.useScript(cached: useScript, isAdmin: isAdmin) { [home] in
+        try await home.checkCallScript()
+      }
+      try Task.checkCancellation()
+      guard useScript || isAdmin else {
+        joinResult?(false)
+        close()
+        return
       }
       if !useScript {
         _ = try await socket.command("subscribe_events", fields: ["event_type": "doorbell_companion_owner"])

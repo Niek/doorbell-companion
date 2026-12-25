@@ -33,6 +33,16 @@ internal object CallScript {
     fun compatible(version: Int?): Boolean = version != null && version >= VERSION
 
     /**
+     * Whether a call uses the script, or null when [check] failed and the call should retry it. Only
+     * Home Assistant confirming a missing or incompatible script returns false.
+     */
+    fun useScript(cached: Boolean, isAdmin: Boolean, check: () -> Boolean): Boolean? = when {
+        cached -> true
+        isAdmin -> false
+        else -> runCatching(check).getOrNull()
+    }
+
+    /**
      * Whether a script reply carries a call state for [ring]: the automation always sends the owner's
      * call ID with the participant and left lists. Anything else is malformed.
      */

@@ -34,6 +34,20 @@ class CallScriptTest {
     }
 
     @Test
+    fun aFailedScriptCheckRetriesInsteadOfStoppingTheCall() {
+        var checks = 0
+        // A timeout from /api/services: retry, don't give up on the ring.
+        assertNull(CallScript.useScript(cached = false, isAdmin = false) { checks++; throw java.io.IOException("timeout") })
+        // Home Assistant confirmed the script is missing or incompatible.
+        assertEquals(false, CallScript.useScript(cached = false, isAdmin = false) { checks++; false })
+        assertEquals(true, CallScript.useScript(cached = false, isAdmin = false) { checks++; true })
+        assertEquals(3, checks)
+        // A cached marker, or an admin's event fallback, needs no check.
+        assertEquals(true, CallScript.useScript(cached = true, isAdmin = false) { error("not checked") })
+        assertEquals(false, CallScript.useScript(cached = false, isAdmin = true) { error("not checked") })
+    }
+
+    @Test
     fun onlyARepliedStateForThisRingIsValid() {
         assertTrue(CallScript.validState("r1", "r1", "a", listOf("a"), emptyList()))
         assertTrue(CallScript.validState("r1", "r1", "a", emptyList(), listOf("a")))

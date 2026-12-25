@@ -187,6 +187,14 @@ enum CallScript {
     return version >= Self.version
   }
 
+  /// Whether a call uses the script. A failed check throws, so the call retries it; only Home Assistant
+  /// confirming a missing or incompatible script returns false.
+  static func useScript(cached: Bool, isAdmin: Bool, check: () async throws -> Bool) async throws -> Bool {
+    if cached { return true }
+    if isAdmin { return false }
+    return try await check()
+  }
+
   /// Whether a script reply carries a call state for `ring`: the automation always sends the owner's call
   /// ID with the participant and left lists. Anything else is malformed.
   static func validState(ring: String, reply: JSON?) -> Bool {
@@ -721,14 +729,9 @@ final class HomeAssistant {
     defaults.set(localURL, forKey: "local_url")
     defaults.set(externalURL, forKey: "external_url")
     localVerifier.precheck()
-    // The shared automation only accepts calls from subscribed users, so send the ID right away.
-    if newUser, deviceRegistration != nil, let pushToken = registeredPushToken {
-      do {
-        try await setupPush(token: pushToken)
-      } catch {
-        NSLog("Doorbell Companion push setup after discovery: \(error.localizedDescription)")
-      }
-    }
+    // The shared automation only accepts calls from subscribed users, so send the ID right away. The
+    // app queues this behind any push setup already running, which may have started without the ID.
+    if newUser, deviceRegistration != nil { userChanged?() }
   }
 
   static func discoverDoorbells(devices: [JSON], entities: [JSON], states: [JSON],
@@ -1021,6 +1024,8 @@ final class HomeAssistant {
   }
 
   static let callScriptID = CallScript.id
+  /// Called when discovery saves a new Home Assistant user ID, so push setup runs again with it.
+  var userChanged: (() -> Void)?
   /// Whether Home Assistant has the call signalling script, refreshed on discovery.
   var hasCallScript: Bool { defaults.bool(forKey: "call_script") }
   /// Installs from before the role was stored were signed in as administrators.

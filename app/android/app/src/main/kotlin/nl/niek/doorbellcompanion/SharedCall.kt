@@ -231,13 +231,15 @@ internal class SharedCall(
         HomeAssistantAuth.ioExecutor.execute {
             val connection = runCatching { HomeAssistantAuth.callConnection(context) }.getOrNull()
             // Never call a script under this ID without the compatible marker: it may be someone else's.
-            val scriptReady = connection != null && (HomeAssistantAuth.hasCallScript(context) ||
-                (!isAdmin && runCatching {
-                    HomeAssistantAuth.checkCallScript(context, connection.first, connection.second)
-                }.getOrDefault(false)))
+            // A failed check (null) retries like a failed connection.
+            val scriptReady = connection?.let { (url, token) ->
+                CallScript.useScript(HomeAssistantAuth.hasCallScript(context), isAdmin) {
+                    HomeAssistantAuth.checkCallScript(context, url, token)
+                }
+            }
             main.post {
                 if (closed) return@post
-                if (connection == null) {
+                if (connection == null || scriptReady == null) {
                     main.postDelayed(reconnect, 1500)
                     return@post
                 }

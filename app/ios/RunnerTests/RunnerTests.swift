@@ -886,6 +886,25 @@ final class RunnerTests: XCTestCase {
     XCTAssertFalse(CallScript.validState(ring: "r1", reply: ["ring_id": "r1", "call_id": "a", "participants": ["a"]]))
   }
 
+  func testFailedScriptCheckRetriesInsteadOfStoppingTheCall() async throws {
+    struct Timeout: Error {}
+    // A timeout from /api/services reaches the call's retry loop instead of ending the ring.
+    do {
+      _ = try await CallScript.useScript(cached: false, isAdmin: false) { throw Timeout() }
+      XCTFail("A failed check should throw so the call retries it")
+    } catch is Timeout {}
+    // Home Assistant confirmed the script is missing or incompatible.
+    let confirmedMissing = try await CallScript.useScript(cached: false, isAdmin: false) { false }
+    XCTAssertFalse(confirmedMissing)
+    let compatible = try await CallScript.useScript(cached: false, isAdmin: false) { true }
+    XCTAssertTrue(compatible)
+    // A cached marker, or an admin's event fallback, needs no check.
+    let cached = try await CallScript.useScript(cached: true, isAdmin: false) { throw Timeout() }
+    XCTAssertTrue(cached)
+    let admin = try await CallScript.useScript(cached: false, isAdmin: true) { throw Timeout() }
+    XCTAssertFalse(admin)
+  }
+
   func testOkRepliesWithoutACallStateStopWithoutResettingTimeouts() {
     var replies = ScriptReplies(maxTimeouts: 1)
     replies.reserve(1, action: "check")
