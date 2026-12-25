@@ -69,7 +69,12 @@ object HomeAssistantAuth {
     val PUSH_RELAY_URL: String = "$RELAY_BASE_URL/push"
     private const val PREFS = "doorbell_companion"
     private const val PENDING_REVOCATION = "ha_pending_revocation"
+    private const val PENDING_OUTCOME = "ha_pending_disconnect_outcome"
     private const val SYNCED_SUBSCRIPTION = "ha_synced_subscription"
+    /** Whether the signed-in Home Assistant user is an administrator (refreshed on every discovery). */
+    private const val IS_ADMIN = "ha_is_admin"
+    const val NEEDS_HOUSEHOLD_SETUP =
+        "Ask a Home Assistant administrator to sign in to Doorbell Companion once to set up doorbell calls"
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
     private val nonAlnum = Regex("[^a-z0-9]+")
 
@@ -196,38 +201,126 @@ object HomeAssistantAuth {
         prefs(context).edit().putString("ha_internal_url", normalized).apply()
     }
 
-    fun disconnect(context: Context, forceLocal: Boolean = false) = synchronized(pushLock) {
+    /**
+     * Signs out of Home Assistant. Returns a notice when this phone's Mobile App entry is still
+     * listed because only an administrator can delete it, and says whether it still gets rings.
+     */
+    fun disconnect(context: Context, forceLocal: Boolean = false): String? = synchronized(pushLock) {
         val p = prefs(context)
-        val baseUrl = p.getString("ha_url", null) ?: return@synchronized
+        val baseUrl = p.getString("ha_url", null) ?: return@synchronized null
+        var outcome = RegistrationCleanup.Outcome.NONE
         if (!forceLocal) {
             val refresh = p.getString("ha_refresh_token", null)
                 ?: error("Home Assistant sign-in credentials are missing")
             val candidates = endpoints(context).ifEmpty { listOf(baseUrl) }
+            val webhookId = p.getString("ha_webhook_id", null)?.takeIf { it.isNotBlank() }
             var endpoint = p.getString(PENDING_REVOCATION, null)
             if (endpoint == null) {
                 val token = try {
                     cameraAccessToken(context, forceRefresh = true)
                 } catch (_: RefreshTokenRejected) {
-                    // Home Assistant already rejected this refresh token (for example, after a backup restore).
+                    // Home Assistant already rejected this refresh token (for example, after a backup restore or
+                    // when the user was deactivated). The registration webhook keeps delivering rings, so retire
+                    // it while this phone still knows it. httpClient only sends to verified local endpoints.
+                    val retired = webhookId?.let { id ->
+                        RegistrationCleanup.retireOnAny(candidates) { retireRegistration(context, it, id) }
+                    }
+                    val notice = notice(context, RegistrationCleanup.Outcome.of(retired))
                     clearLocalSession(context)
-                    return@synchronized
+                    return@synchronized notice
                 } ?: error("Could not verify your Home Assistant sign-in. Check the connection and try again.")
                 endpoint = firstReachableEndpoint(candidates, token)
                     ?: error("Could not reach Home Assistant. Check the connection and try again.")
 
-                val entryId = registrationEntryId(context, endpoint, token, p.getString("ha_webhook_id", null))
-                if (entryId != null) {
-                    deleteRegistration(endpoint, token, entryId)
+                val isAdmin = if (p.contains(IS_ADMIN)) p.getBoolean(IS_ADMIN, false) else null
+                val retire = when (RegistrationCleanup.plan(isAdmin, webhookId != null)) {
+                    RegistrationCleanup.Plan.NOTHING -> false
+                    RegistrationCleanup.Plan.RETIRE -> true
+                    RegistrationCleanup.Plan.DELETE_ENTRY -> {
+                        // A role saved before the user lost admin rights gets 401/403 here; retire instead.
+                        val entryId = registrationEntryId(context, endpoint, token, webhookId)
+                        entryId != null && !deleteRegistration(endpoint, token, entryId)
+                    }
                 }
-                // A retry after revocation must work even if the server already invalidated this session.
-                check(p.edit().putString(PENDING_REVOCATION, endpoint).commit()) { "Could not save disconnect progress" }
+                if (retire) {
+                    // Deactivating a user does not stop its webhook either, so clear the push
+                    // target and subscriptions before the session is revoked.
+                    val retired = webhookId != null &&
+                        RegistrationCleanup.retireOnAny(listOf(endpoint)) { retireRegistration(context, it, webhookId) }
+                    outcome = RegistrationCleanup.Outcome.of(retired)
+                }
+                // A retry after revocation must work even if the server already invalidated this session,
+                // and must still show the cleanup warning.
+                check(
+                    p.edit()
+                        .putString(PENDING_REVOCATION, endpoint)
+                        .putString(PENDING_OUTCOME, outcome.saved)
+                        .commit()
+                ) { "Could not save disconnect progress" }
+            } else {
+                outcome = RegistrationCleanup.Outcome.fromSaved(p.getString(PENDING_OUTCOME, null))
             }
 
             check((listOf(endpoint) + candidates).distinct().any { revokeSession(it, refresh) }) {
                 "Could not revoke the Home Assistant session. Check the connection and try Disconnect again."
             }
         }
+        val notice = notice(context, outcome)
         clearLocalSession(context)
+        notice
+    }
+
+    private fun notice(context: Context, outcome: RegistrationCleanup.Outcome): String? = when (outcome) {
+        RegistrationCleanup.Outcome.NONE -> null
+        RegistrationCleanup.Outcome.REMOVABLE -> removableEntryNotice(context)
+        RegistrationCleanup.Outcome.STILL_REGISTERED -> stillRegisteredNotice(context)
+    }
+
+    private fun removableEntryNotice(context: Context) =
+        "Signed out. A Home Assistant administrator can remove \"${deviceName(context)}\" " +
+            "under Settings > Devices & services > Mobile App."
+
+    private fun stillRegisteredNotice(context: Context) =
+        "Signed out, but this phone may still get doorbell notifications. Ask a Home Assistant administrator " +
+            "to remove \"${deviceName(context)}\" under Settings > Devices & services > Mobile App."
+
+    /**
+     * Leaves a registration that this session cannot delete without a push target or doorbells.
+     * Returns true only when Home Assistant confirms both changes; throws [IOException] when the
+     * endpoint can't be reached.
+     */
+    private fun retireRegistration(context: Context, endpoint: String, webhookId: String): Boolean {
+        val service = prefs(context).getString("ha_notify_service", null)
+        val subscription = JSONObject().put("service", service ?: JSONObject.NULL).put("doorbells", JSONObject())
+        fun post(command: JSONObject): Pair<Int, JSONObject?> {
+            val request = Request.Builder().url("$endpoint/api/webhook/$webhookId")
+                .post(command.toString().toRequestBody(jsonMedia)).build()
+            return cleanupCall(request).use { response ->
+                response.code to runCatching { JSONObject(response.body?.string().orEmpty()) }.getOrNull()
+            }
+        }
+
+        val (sensorStatus, sensorReply) = post(JSONObject().put("type", "register_sensor").put("data", JSONObject()
+            .put("type", "sensor")
+            .put("unique_id", "doorbell_companion_subscription")
+            .put("name", "Doorbell subscription")
+            .put("entity_category", "diagnostic")
+            .put("state", 0)
+            .put("attributes", JSONObject().put("doorbell_companion_subscription", subscription))))
+        if (!RegistrationCleanup.sensorCleared(sensorStatus, sensorReply?.optBoolean("success") == true)) return false
+
+        // Home Assistant ignores update_registration without the device fields, so send them all.
+        val (status, reply) = post(JSONObject().put("type", "update_registration").put("data", JSONObject()
+            .put("app_version", appVersion(context))
+            .put("device_name", deviceName(context))
+            .put("manufacturer", Build.MANUFACTURER)
+            .put("model", Build.MODEL)
+            .put("os_version", Build.VERSION.RELEASE)
+            .put("app_data", JSONObject())))
+        val appData = reply?.optJSONObject("app_data")?.let { data ->
+            data.keys().asSequence().associateWith { data.opt(it) }
+        }
+        return RegistrationCleanup.registrationRetired(status, reply?.optString("app_id"), appData, context.packageName)
     }
 
     private fun clearLocalSession(context: Context) {
@@ -264,7 +357,9 @@ object HomeAssistantAuth {
                 .remove("last_doorbell_name")
                 .remove("last_ha_camera")
                 .remove(SYNCED_SUBSCRIPTION)
+                .remove(IS_ADMIN)
                 .remove(PENDING_REVOCATION)
+                .remove(PENDING_OUTCOME)
                 .apply()
         }
     }
@@ -488,6 +583,7 @@ object HomeAssistantAuth {
                                 .remove("last_ha_camera")
                                 .remove(SYNCED_SUBSCRIPTION)
                                 .remove(PENDING_REVOCATION)
+                                .remove(PENDING_OUTCOME)
                         }
                         editor
                             .putString("ha_url", cleanUrl)
@@ -678,6 +774,7 @@ object HomeAssistantAuth {
         }
 
         val editor = p.edit().putString("ha_doorbells", arr.toString())
+            .putBoolean(IS_ADMIN, finalWarmup.isAdmin)
         val actionsJson = JSONArray()
         for (action in finalWarmup.actions) {
             actionsJson.put(
@@ -748,6 +845,7 @@ object HomeAssistantAuth {
         val doorbells: List<DoorbellInfo>,
         val actions: List<ActionInfo>,
         val config: JSONObject?,
+        val isAdmin: Boolean,
         val capabilityResults: Map<String, JSONObject>,
         val clientConfigResults: Map<String, JSONObject>,
     )
@@ -758,7 +856,7 @@ object HomeAssistantAuth {
         token: String,
     ): WarmupResult? {
         val results = ConcurrentHashMap<Int, JSONObject>()
-        val phase1Ids = listOf(1, 2, 3, 4)
+        val phase1Ids = listOf(1, 2, 3, 4, 5)
         val phase2Started = AtomicBoolean(false)
         val expectedPhase2Ids = ConcurrentHashMap.newKeySet<Int>()
         val capIds = ConcurrentHashMap<String, Int>()
@@ -785,6 +883,7 @@ object HomeAssistantAuth {
                             webSocket.send(JSONObject().put("id", 2).put("type", "config/entity_registry/list").toString())
                             webSocket.send(JSONObject().put("id", 3).put("type", "get_states").toString())
                             webSocket.send(JSONObject().put("id", 4).put("type", "get_config").toString())
+                            webSocket.send(JSONObject().put("id", 5).put("type", "auth/current_user").toString())
                         }
                         "result" -> {
                             val id = msg.optInt("id")
@@ -800,7 +899,9 @@ object HomeAssistantAuth {
 
                                 // Home Assistant requires strictly increasing message IDs on a WebSocket connection.
                                 var nextId = phase1Ids.last() + 1
-                                for (db in doorbells) {
+                                // camera/update_prefs needs an administrator; other users keep the household's setting.
+                                val admin = results[5]?.optJSONObject("result")?.optBoolean("is_admin") == true
+                                for (db in doorbells.takeIf { admin }.orEmpty()) {
                                     // Keep preload_stream=false so Protect flushes an immediate IDR keyframe on play
                                     webSocket.send(
                                         JSONObject()
@@ -867,6 +968,7 @@ object HomeAssistantAuth {
             doorbells = doorbellsRef.get(),
             actions = parseActions(results[3]?.optJSONArray("result") ?: JSONArray()),
             config = results[4]?.optJSONObject("result"),
+            isAdmin = results[5]?.optJSONObject("result")?.optBoolean("is_admin") == true,
             capabilityResults = capIds.mapNotNull { (entityId, id) -> results[id]?.let { entityId to it } }.toMap(),
             clientConfigResults = configIds.mapNotNull { (entityId, id) -> results[id]?.let { entityId to it } }.toMap(),
         )
@@ -1277,7 +1379,15 @@ object HomeAssistantAuth {
             webhookId?.let { saveInstanceId(context, endpoint, it) }
         }
 
-        syncSharedAutomation(context, endpoint, token, refreshTriggers)
+        // The shared automation is household setup and needs an administrator. Everyone else only
+        // registers this phone, so an admin's first sign-in sets up calls for the whole household.
+        // Installs from before this check have no stored role: they keep the old behaviour.
+        val householdReady = if (p.getBoolean(IS_ADMIN, true)) {
+            syncSharedAutomation(context, endpoint, token, refreshTriggers)
+            true
+        } else {
+            sharedAutomationEnabled(context, endpoint, token)
+        }
         val routes = JSONObject()
         for (db in getEnabledDoorbells(context)) {
             for (ringEntity in db.ringEntityIds) {
@@ -1310,9 +1420,30 @@ object HomeAssistantAuth {
             .putString("ha_push_url", pushUrl)
             .putString("ha_registered_push_token", fcmToken)
             .putString("ha_notify_service", notifyService)
-            .putString(SYNCED_SUBSCRIPTION, fingerprint)
+            // Without the shared automation, check again on the next sync instead of caching success.
+            .apply { if (householdReady) putString(SYNCED_SUBSCRIPTION, fingerprint) else remove(SYNCED_SUBSCRIPTION) }
             .apply()
+        // The phone is registered either way, so calls start as soon as an administrator signs in.
+        check(householdReady) { NEEDS_HOUSEHOLD_SETUP }
         notifyService
+    }
+
+    /**
+     * Whether an administrator has installed the shared automation and it is on. Automation
+     * entities expose their config ID as the `id` attribute, which any user can read.
+     */
+    private fun sharedAutomationEnabled(context: Context, endpoint: String, token: String): Boolean {
+        val asset = FlutterInjector.instance().flutterLoader().getLookupKeyForAsset("assets/doorbell_automation.json")
+        val id = context.assets.open(asset).bufferedReader().use { JSONObject(it.readText()) }.getString("id")
+        val states = httpClient.newCall(haRequest(endpoint, token, "/api/states").get().build()).execute().use { resp ->
+            if (!resp.isSuccessful) error("Could not read Home Assistant states (HTTP ${resp.code})")
+            JSONArray(resp.body?.string().orEmpty())
+        }
+        return (0 until states.length()).mapNotNull { states.optJSONObject(it) }.any { state ->
+            state.optString("entity_id").startsWith("automation.") &&
+                state.optJSONObject("attributes")?.optString("id") == id &&
+                state.optString("state") == "on"
+        }
     }
 
     /** Stores the instance ID that local plain-HTTP addresses must confirm before they get credentials. */
@@ -1450,13 +1581,14 @@ object HomeAssistantAuth {
     private fun haRequest(baseUrl: String, token: String, path: String): Request.Builder =
         Request.Builder().url("$baseUrl$path").header("Authorization", "Bearer $token")
 
-    private fun deleteRegistration(endpoint: String, token: String, entryId: String) {
+    /** Returns false when only an administrator may delete the entry. */
+    private fun deleteRegistration(endpoint: String, token: String, entryId: String): Boolean {
         val path = "/api/config/config_entries/entry/$entryId"
-        try {
+        return try {
             cleanupCall(haRequest(endpoint, token, path).delete().build()).use { response ->
                 when {
-                    response.isSuccessful || response.code == 404 -> Unit
-                    response.code == 401 || response.code == 403 -> error("A Home Assistant administrator must remove the phone registration")
+                    response.isSuccessful || response.code == 404 -> true
+                    response.code == 401 || response.code == 403 -> false
                     else -> error("Could not remove the phone registration (HTTP ${response.code})")
                 }
             }

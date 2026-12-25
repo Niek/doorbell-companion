@@ -132,10 +132,11 @@ import UserNotifications
           testPushTask?.cancel()
           if forceLocal { syncTask?.cancel() }
           await syncTask?.value
-          try await home.disconnect(forceLocal: forceLocal)
+          let notice = try await home.disconnect(forceLocal: forceLocal)
           pushReady = false
           pushSetupError = nil
           result(status())
+          if let notice { showNotice(notice) }
         } catch {
           if home.pendingDisconnect {
             pushReady = false
@@ -242,6 +243,15 @@ import UserNotifications
 
   private func publishStatus() {
     channel?.invokeMethod("onStatusChanged", arguments: status())
+  }
+
+  /// Shows a one-off message from native code, such as the Disconnect cleanup notice.
+  private func showNotice(_ message: String) {
+    guard var presenter = calls.currentWindow?.rootViewController ?? window?.rootViewController else { return }
+    while let presented = presenter.presentedViewController { presenter = presented }
+    let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+    alert.addAction(UIAlertAction(title: "OK", style: .default))
+    presenter.present(alert, animated: true)
   }
 
   private func syncPush(force: Bool = false) {

@@ -527,7 +527,7 @@ final class RunnerTests: XCTestCase {
   }
 
   @MainActor
-  func testDisconnectClearsLocalSessionWhenRefreshTokenIsRejected() async throws {
+  func testDisconnectRetiresRegistrationWhenRefreshTokenIsRejected() async throws {
     let suite = "nl.niek.doorbellcompanion.test.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
@@ -543,10 +543,17 @@ final class RunnerTests: XCTestCase {
       accessToken: "expired-access",
       expiration: Date().addingTimeInterval(-60)
     )
+    // HA has revoked the session, but the registration webhook still accepts requests.
+    let log = RequestLog()
     let session = StubURLProtocol.makeSession { request in
-      XCTAssertEqual(request.url?.path, "/auth/token")
-      let response = HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!
-      return (response, Data(#"{"error":"invalid_grant"}"#.utf8))
+      let body = log.record(request)
+      switch request.url?.path {
+      case "/auth/token": return stubReply(request, 400, #"{"error":"invalid_grant"}"#)
+      case "/api/webhook/webhook-123": return registrationWebhookReply(request, body)
+      default:
+        XCTFail("Unexpected request to \(request.url?.path ?? "")")
+        return stubReply(request, 404, "{}")
+      }
     }
 
     let home = HomeAssistant(
@@ -558,12 +565,266 @@ final class RunnerTests: XCTestCase {
     )
     XCTAssertEqual(home.url, haURL)
 
-    try await home.disconnect()
+    let notice = try await home.disconnect()
 
+    XCTAssertEqual(notice?.hasPrefix("Signed out. A Home Assistant administrator can remove"), true)
+    let webhook = log.requests.filter { $0.path == "/api/webhook/webhook-123" }
+    XCTAssertEqual(webhook.map(\.type), ["register_sensor", "update_registration"])
+    XCTAssertEqual(webhook.first?.host, "local.example.com")
+    let subscription = (webhook.first?.data?["attributes"] as? [String: Any])?["doorbell_companion_subscription"]
+    XCTAssertEqual(((subscription as? [String: Any])?["doorbells"] as? [String: Any])?.count, 0)
+    XCTAssertEqual((webhook.last?.data?["app_data"] as? [String: Any])?.count, 0)
     XCTAssertNil(stored)
     XCTAssertNil(home.url)
     XCTAssertNil(defaults.string(forKey: "registration"))
     XCTAssertNil(defaults.url(forKey: "local_url"))
+  }
+
+  @MainActor
+  func testDisconnectWarnsWhenRevokedRegistrationCannotBeCleared() async throws {
+    let suite = "nl.niek.doorbellcompanion.test.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set("existing12345", forKey: "device_id")
+    defaults.set("webhook-123", forKey: "registration")
+    defaults.set(URL(string: "https://local.example.com"), forKey: "local_url")
+
+    var stored: HACredentials? = HACredentials(
+      url: URL(string: "https://ha.example.com")!,
+      clientID: "https://relay.example.com/ios",
+      refreshToken: "revoked-refresh",
+      accessToken: "expired-access",
+      expiration: Date().addingTimeInterval(-60)
+    )
+    // An unknown webhook gets an empty 200 from HA, which must not count as a confirmed cleanup.
+    let log = RequestLog()
+    let session = StubURLProtocol.makeSession { request in
+      log.record(request)
+      if request.url?.path == "/auth/token" { return stubReply(request, 400, #"{"error":"invalid_grant"}"#) }
+      return stubReply(request, 200, "")
+    }
+
+    let home = HomeAssistant(
+      defaults: defaults,
+      session: session,
+      loadStoredCredentials: { stored },
+      saveStoredCredentials: { stored = $0 },
+      deleteStoredCredentials: { stored = nil }
+    )
+
+    let notice = try await home.disconnect()
+
+    XCTAssertEqual(notice?.hasPrefix("Signed out, but this phone may still get doorbell notifications"), true)
+    let tried = log.requests.filter { $0.path == "/api/webhook/webhook-123" }.map(\.host)
+    XCTAssertEqual(Set(tried), ["local.example.com", "ha.example.com"])
+    XCTAssertNil(stored)
+    XCTAssertNil(defaults.string(forKey: "registration"))
+  }
+
+  @MainActor
+  func testStandardUserDisconnectRetiresWithoutTheAdminDelete() async throws {
+    let suite = "nl.niek.doorbellcompanion.test.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set("existing12345", forKey: "device_id")
+    defaults.set("webhook-123", forKey: "registration")
+    defaults.set(false, forKey: "is_admin")
+
+    var stored: HACredentials? = HACredentials(
+      url: URL(string: "https://ha.example.com")!,
+      clientID: "https://relay.example.com/ios",
+      refreshToken: "refresh",
+      accessToken: "access",
+      expiration: Date().addingTimeInterval(1800)
+    )
+    let log = RequestLog()
+    let session = StubURLProtocol.makeSession { request in
+      let body = log.record(request)
+      switch request.url?.path {
+      case "/auth/token": return stubReply(request, 200, #"{"access_token":"fresh","expires_in":1800}"#)
+      case "/api/", "/api": return stubReply(request, 200, #"{"message":"API running."}"#)
+      case "/api/webhook/webhook-123": return registrationWebhookReply(request, body)
+      case "/auth/revoke": return stubReply(request, 200, "")
+      default:
+        XCTFail("Unexpected request to \(request.url?.path ?? "")")
+        return stubReply(request, 401, "{}")
+      }
+    }
+
+    let home = HomeAssistant(
+      defaults: defaults,
+      session: session,
+      loadStoredCredentials: { stored },
+      saveStoredCredentials: { stored = $0 },
+      deleteStoredCredentials: { stored = nil }
+    )
+
+    let notice = try await home.disconnect()
+
+    XCTAssertEqual(notice?.hasPrefix("Signed out. A Home Assistant administrator can remove"), true)
+    XCTAssertFalse(log.requests.contains { $0.path.contains("config_entries") })
+    XCTAssertEqual(log.requests.filter { $0.path == "/api/webhook/webhook-123" }.map(\.type),
+                   ["register_sensor", "update_registration"])
+    XCTAssertNil(stored)
+  }
+
+  @MainActor
+  func testRevokedDisconnectNeverSendsTheWebhookToAnUnverifiedLocalEndpoint() async throws {
+    let suite = "nl.niek.doorbellcompanion.test.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set("existing12345", forKey: "device_id")
+    defaults.set("webhook-123", forKey: "registration")
+    // Plain HTTP on the LAN with no instance ID to check it against.
+    defaults.set(URL(string: "http://10.0.0.5:8123"), forKey: "local_url")
+
+    var stored: HACredentials? = HACredentials(
+      url: URL(string: "https://ha.example.com")!,
+      clientID: "https://relay.example.com/ios",
+      refreshToken: "revoked-refresh",
+      accessToken: "expired-access",
+      expiration: Date().addingTimeInterval(-60)
+    )
+    let log = RequestLog()
+    let session = StubURLProtocol.makeSession { request in
+      log.record(request)
+      if request.url?.path == "/auth/token" { return stubReply(request, 400, #"{"error":"invalid_grant"}"#) }
+      return stubReply(request, 200, "")
+    }
+
+    let home = HomeAssistant(
+      defaults: defaults,
+      session: session,
+      loadStoredCredentials: { stored },
+      saveStoredCredentials: { stored = $0 },
+      deleteStoredCredentials: { stored = nil }
+    )
+
+    let notice = try await home.disconnect()
+
+    XCTAssertEqual(notice?.hasPrefix("Signed out, but this phone may still get doorbell notifications"), true)
+    XCTAssertFalse(log.requests.contains { $0.host == "10.0.0.5" })
+    XCTAssertNil(stored)
+  }
+
+  @MainActor
+  func testStandardUserDisconnectWarnsWhenCleanupIsNotConfirmed() async throws {
+    let suite = "nl.niek.doorbellcompanion.test.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set("existing12345", forKey: "device_id")
+    defaults.set("webhook-123", forKey: "registration")
+    defaults.set(false, forKey: "is_admin")
+
+    var stored: HACredentials? = HACredentials(
+      url: URL(string: "https://ha.example.com")!,
+      clientID: "https://relay.example.com/ios",
+      refreshToken: "refresh",
+      accessToken: "access",
+      expiration: Date().addingTimeInterval(1800)
+    )
+    let log = RequestLog()
+    let session = StubURLProtocol.makeSession { request in
+      log.record(request)
+      switch request.url?.path {
+      case "/auth/token": return stubReply(request, 200, #"{"access_token":"fresh","expires_in":1800}"#)
+      case "/api/", "/api": return stubReply(request, 200, #"{"message":"API running."}"#)
+      // HA accepted the sensor update but the registration still has a push target.
+      case "/api/webhook/webhook-123": return stubReply(request, 200, #"{"success":true,"app_data":{"push_url":"x"}}"#)
+      case "/auth/revoke": return stubReply(request, 200, "")
+      default:
+        XCTFail("Unexpected request to \(request.url?.path ?? "")")
+        return stubReply(request, 401, "{}")
+      }
+    }
+
+    let home = HomeAssistant(
+      defaults: defaults,
+      session: session,
+      loadStoredCredentials: { stored },
+      saveStoredCredentials: { stored = $0 },
+      deleteStoredCredentials: { stored = nil }
+    )
+
+    let notice = try await home.disconnect()
+
+    XCTAssertEqual(notice?.hasPrefix("Signed out, but this phone may still get doorbell notifications"), true)
+    XCTAssertTrue(log.requests.contains { $0.path == "/auth/revoke" })
+    XCTAssertNil(stored)
+  }
+
+  @MainActor
+  func testRetriedDisconnectKeepsTheCleanupWarning() async throws {
+    let suite = "nl.niek.doorbellcompanion.test.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set("existing12345", forKey: "device_id")
+    defaults.set("webhook-123", forKey: "registration")
+    defaults.set(false, forKey: "is_admin")
+
+    var stored: HACredentials? = HACredentials(
+      url: URL(string: "https://ha.example.com")!,
+      clientID: "https://relay.example.com/ios",
+      refreshToken: "refresh",
+      accessToken: "access",
+      expiration: Date().addingTimeInterval(1800)
+    )
+    let log = RequestLog()
+    let session = StubURLProtocol.makeSession { request in
+      log.record(request)
+      switch request.url?.path {
+      case "/auth/token": return stubReply(request, 200, #"{"access_token":"fresh","expires_in":1800}"#)
+      case "/api/", "/api": return stubReply(request, 200, #"{"message":"API running."}"#)
+      // The push settings stay in place, so the cleanup is never confirmed.
+      case "/api/webhook/webhook-123": return stubReply(request, 200, #"{"success":true,"app_data":{"push_url":"x"}}"#)
+      case "/auth/revoke":
+        let revokes = log.requests.filter { $0.path == "/auth/revoke" }.count
+        return stubReply(request, revokes == 1 ? 503 : 200, "")
+      default:
+        XCTFail("Unexpected request to \(request.url?.path ?? "")")
+        return stubReply(request, 401, "{}")
+      }
+    }
+
+    let home = HomeAssistant(
+      defaults: defaults,
+      session: session,
+      loadStoredCredentials: { stored },
+      saveStoredCredentials: { stored = $0 },
+      deleteStoredCredentials: { stored = nil }
+    )
+
+    do {
+      _ = try await home.disconnect()
+      XCTFail("The first Disconnect should fail when revoking the session fails")
+    } catch {}
+    XCTAssertNotNil(stored?.pendingRevocation)
+    XCTAssertEqual(stored?.pendingOutcome, .stillRegistered)
+
+    let webhookRequests = log.requests.filter { $0.path == "/api/webhook/webhook-123" }.count
+    let notice = try await home.disconnect()
+
+    XCTAssertEqual(notice?.hasPrefix("Signed out, but this phone may still get doorbell notifications"), true)
+    // The retry goes straight to revoking the session.
+    XCTAssertEqual(log.requests.filter { $0.path == "/api/webhook/webhook-123" }.count, webhookRequests)
+    XCTAssertNil(stored)
+  }
+
+  func testRegistrationCleanupChecksHomeAssistantReplies() {
+    XCTAssertEqual(RegistrationCleanup.plan(isAdmin: false, hasWebhook: true), .retire)
+    XCTAssertEqual(RegistrationCleanup.plan(isAdmin: false, hasWebhook: false), .nothing)
+    XCTAssertEqual(RegistrationCleanup.plan(isAdmin: true, hasWebhook: true), .deleteEntry)
+    XCTAssertEqual(RegistrationCleanup.plan(isAdmin: nil, hasWebhook: true), .deleteEntry)
+
+    XCTAssertTrue(RegistrationCleanup.sensorCleared(Data(#"{"success":true}"#.utf8)))
+    XCTAssertFalse(RegistrationCleanup.sensorCleared(Data()))
+
+    let app = "nl.example.app"
+    XCTAssertTrue(RegistrationCleanup.registrationRetired(Data(#"{"app_id":"nl.example.app","app_data":{}}"#.utf8), appID: app))
+    XCTAssertFalse(RegistrationCleanup.registrationRetired(
+      Data(#"{"app_id":"nl.example.app","app_data":{"push_url":"https://relay"}}"#.utf8), appID: app))
+    XCTAssertFalse(RegistrationCleanup.registrationRetired(Data(#"{"app_id":"other","app_data":{}}"#.utf8), appID: app))
+    XCTAssertFalse(RegistrationCleanup.registrationRetired(Data(), appID: app))
   }
 
   @MainActor
@@ -604,6 +865,73 @@ final class RunnerTests: XCTestCase {
     try await home.disconnect(forceLocal: true)
     XCTAssertNil(stored)
     XCTAssertNil(home.url)
+  }
+}
+
+/// Requests seen by a stubbed session, with the webhook command type and data decoded from the body.
+private final class RequestLog: @unchecked Sendable {
+  struct Entry {
+    let host: String
+    let path: String
+    let type: String?
+    let data: [String: Any]?
+  }
+
+  private let lock = NSLock()
+  private var entries: [Entry] = []
+
+  var requests: [Entry] {
+    lock.lock()
+    defer { lock.unlock() }
+    return entries
+  }
+
+  @discardableResult
+  func record(_ request: URLRequest) -> [String: Any]? {
+    let body = requestJSON(request)
+    lock.lock()
+    entries.append(Entry(host: request.url?.host ?? "", path: request.url?.path ?? "",
+                         type: body?["type"] as? String, data: body?["data"] as? [String: Any]))
+    lock.unlock()
+    return body
+  }
+}
+
+/// URLProtocol moves request bodies into a stream, so read it back for assertions.
+private func requestJSON(_ request: URLRequest) -> [String: Any]? {
+  var data = request.httpBody
+  if data == nil, let stream = request.httpBodyStream {
+    stream.open()
+    defer { stream.close() }
+    var collected = Data()
+    var buffer = [UInt8](repeating: 0, count: 4096)
+    while stream.hasBytesAvailable {
+      let count = stream.read(&buffer, maxLength: buffer.count)
+      if count <= 0 { break }
+      collected.append(buffer, count: count)
+    }
+    data = collected
+  }
+  return data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+}
+
+private func stubReply(_ request: URLRequest, _ status: Int, _ body: String) -> (HTTPURLResponse, Data) {
+  (HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+}
+
+/// Answers the Mobile App webhook as Home Assistant does for an existing registration.
+private func registrationWebhookReply(_ request: URLRequest, _ body: [String: Any]?) -> (HTTPURLResponse, Data) {
+  switch body?["type"] as? String {
+  case "register_sensor":
+    return stubReply(request, 201, #"{"success":true}"#)
+  case "update_registration":
+    let appData = (body?["data"] as? [String: Any])?["app_data"] ?? [:]
+    let reply: [String: Any] = ["app_id": Bundle.main.bundleIdentifier ?? "nl.niek.doorbellcompanion", "app_data": appData]
+    let data = (try? JSONSerialization.data(withJSONObject: reply)) ?? Data()
+    return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, data)
+  default:
+    XCTFail("Unexpected webhook command \(body?["type"] ?? "none")")
+    return stubReply(request, 400, "{}")
   }
 }
 
