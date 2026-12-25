@@ -739,7 +739,7 @@ final class HomeAssistant {
     localVerifier.precheck()
     // The shared automation only accepts calls from subscribed users, so send the ID right away. The
     // app queues this behind any push setup already running, which may have started without the ID.
-    if newUser, deviceRegistration != nil { userChanged?() }
+    if newUser { userChanged?() }
   }
 
   static func discoverDoorbells(devices: [JSON], entities: [JSON], states: [JSON],
