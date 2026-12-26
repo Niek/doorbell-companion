@@ -1,0 +1,5 @@
+# Review the editable ARBs instead of their generated copies.
+app/lib/l10n/translations.lock.json linguist-generated=true
+app/android/app/src/main/res/values*/strings.xml linguist-generated=true
+app/android/app/src/main/res/xml/locales_config.xml linguist-generated=true
+app/ios/Runner/*.xcstrings linguist-generated=true

@@ -175,11 +175,27 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(action.serviceData(for: bell) as? [String: String], ["entity_id": action.entityId])
   }
 
+  func testCallStringsUseBundledCatalogAndPreserveDynamicValues() {
+    XCTAssertNotEqual(localized("nativeJoinCall"), "nativeJoinCall")
+    let name = "Lumière 100% · %@"
+    let message = localized("iosActionFailed", name, "HTTP 403")
+    XCTAssertTrue(message.contains(name))
+    XCTAssertTrue(message.contains("HTTP 403"))
+  }
+
+  func testPermissionExplanationsAreBundled() {
+    for key in ["NSLocalNetworkUsageDescription", "NSCameraUsageDescription", "NSMicrophoneUsageDescription"] {
+      let explanation = Bundle.main.localizedString(forKey: key, value: nil, table: "InfoPlist")
+      XCTAssertNotEqual(explanation, key)
+      XCTAssertFalse(explanation.isEmpty)
+    }
+  }
+
   func testJoinActionOpensAppFromAnsweredNotification() async throws {
     let categories = await UNUserNotificationCenter.current().notificationCategories()
     let category = try XCTUnwrap(categories.first { $0.identifier == "doorbell_answered" })
     let join = try XCTUnwrap(category.actions.first { $0.identifier == "doorbell_join" })
-    XCTAssertEqual(join.title, "Join call")
+    XCTAssertEqual(join.title, localized("nativeJoinCall"))
     XCTAssertTrue(join.options.contains(.foreground))
   }
 
@@ -567,7 +583,7 @@ final class RunnerTests: XCTestCase {
 
     let notice = try await home.disconnect()
 
-    XCTAssertEqual(notice?.hasPrefix("Signed out. A Home Assistant administrator can remove"), true)
+    XCTAssertEqual(notice, localized("nativeRemovableEntry", home.name))
     let webhook = log.requests.filter { $0.path == "/api/webhook/webhook-123" }
     XCTAssertEqual(webhook.map(\.type), ["register_sensor", "update_registration"])
     XCTAssertEqual(webhook.first?.host, "local.example.com")
@@ -614,7 +630,7 @@ final class RunnerTests: XCTestCase {
 
     let notice = try await home.disconnect()
 
-    XCTAssertEqual(notice?.hasPrefix("Signed out, but this phone may still get doorbell notifications"), true)
+    XCTAssertEqual(notice, localized("nativeStillRegistered", home.name))
     let tried = log.requests.filter { $0.path == "/api/webhook/webhook-123" }.map(\.host)
     XCTAssertEqual(Set(tried), ["local.example.com", "ha.example.com"])
     XCTAssertNil(stored)
@@ -661,7 +677,7 @@ final class RunnerTests: XCTestCase {
 
     let notice = try await home.disconnect()
 
-    XCTAssertEqual(notice?.hasPrefix("Signed out. A Home Assistant administrator can remove"), true)
+    XCTAssertEqual(notice, localized("nativeRemovableEntry", home.name))
     XCTAssertFalse(log.requests.contains { $0.path.contains("config_entries") })
     XCTAssertEqual(log.requests.filter { $0.path == "/api/webhook/webhook-123" }.map(\.type),
                    ["register_sensor", "update_registration"])
@@ -702,7 +718,7 @@ final class RunnerTests: XCTestCase {
 
     let notice = try await home.disconnect()
 
-    XCTAssertEqual(notice?.hasPrefix("Signed out, but this phone may still get doorbell notifications"), true)
+    XCTAssertEqual(notice, localized("nativeStillRegistered", home.name))
     XCTAssertFalse(log.requests.contains { $0.host == "10.0.0.5" })
     XCTAssertNil(stored)
   }
@@ -748,7 +764,7 @@ final class RunnerTests: XCTestCase {
 
     let notice = try await home.disconnect()
 
-    XCTAssertEqual(notice?.hasPrefix("Signed out, but this phone may still get doorbell notifications"), true)
+    XCTAssertEqual(notice, localized("nativeStillRegistered", home.name))
     XCTAssertTrue(log.requests.contains { $0.path == "/auth/revoke" })
     XCTAssertNil(stored)
   }
@@ -804,7 +820,7 @@ final class RunnerTests: XCTestCase {
     let webhookRequests = log.requests.filter { $0.path == "/api/webhook/webhook-123" }.count
     let notice = try await home.disconnect()
 
-    XCTAssertEqual(notice?.hasPrefix("Signed out, but this phone may still get doorbell notifications"), true)
+    XCTAssertEqual(notice, localized("nativeStillRegistered", home.name))
     // The retry goes straight to revoking the session.
     XCTAssertEqual(log.requests.filter { $0.path == "/api/webhook/webhook-123" }.count, webhookRequests)
     XCTAssertNil(stored)

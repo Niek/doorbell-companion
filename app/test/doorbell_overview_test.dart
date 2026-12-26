@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:doorbell_companion/l10n/app_localizations.dart';
 import 'package:doorbell_companion/main.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -70,6 +71,41 @@ void main() {
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+  }
+
+  testWidgets('unsupported device languages fall back to English', (tester) async {
+    tester.platformDispatcher.localesTestValue = const [Locale('zz')];
+    addTearDown(tester.platformDispatcher.clearLocalesTestValue);
+    await start(tester);
+    await tester.pumpAndSettle();
+    expect(find.text('Doorbells'), findsOneWidget);
+  });
+
+  for (final locale in AppLocalizations.supportedLocales) {
+    testWidgets('doorbell controls and countdown use $locale on a narrow phone', (tester) async {
+      tester.platformDispatcher.localesTestValue = [locale];
+      addTearDown(tester.platformDispatcher.clearLocalesTestValue);
+      status['doorbells'] = [
+        {'cameraEntityId': 'camera.side', 'name': 'Side gate'},
+      ];
+      await start(tester, width: 320);
+      await tester.pumpAndSettle();
+      final context = tester.element(find.byType(HomeScreen));
+      final l10n = AppLocalizations.of(context);
+      expect(Localizations.localeOf(context), locale);
+      expect(find.text(l10n.doorbells), findsOneWidget);
+      expect(find.byTooltip(l10n.settings), findsOneWidget);
+      expect(find.text('Side gate'), findsOneWidget);
+      await tester.tap(find.text(l10n.viewLive));
+      expect(views, ['camera.side']);
+      await tester.tap(find.text(l10n.testRing));
+      await tester.pump();
+      expect(find.text(l10n.ringCountdown(3)), findsOneWidget);
+      expect(rings, ['camera.side']);
+      ring.complete();
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    });
   }
 
   testWidgets('only enabled cameras load and each action targets its doorbell', (tester) async {

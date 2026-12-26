@@ -1,3 +1,4 @@
+import 'package:doorbell_companion/l10n/app_localizations.dart';
 import 'package:doorbell_companion/main.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -27,6 +28,8 @@ void main() {
     addTearDown(tester.view.reset);
     await tester.pumpWidget(
       MaterialApp(
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
         home: Builder(
           builder: (context) => Scaffold(
             body: TextButton(
@@ -130,7 +133,7 @@ void main() {
   testWidgets('a saved action missing from Home Assistant stays visible and removable', (tester) async {
     await open(tester, selected: ['lock.gate', 'script.gone']);
 
-    expect(find.textContaining('not found in Home Assistant'), findsOneWidget);
+    expect(find.textContaining('Not found in Home Assistant'), findsOneWidget);
 
     // Saving without touching it keeps the choice.
     await tester.tap(find.text('Save'));

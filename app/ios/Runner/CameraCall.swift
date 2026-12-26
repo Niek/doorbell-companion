@@ -27,7 +27,7 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
   private var snapshotTask: Task<Void, Never>?
   private var attempt = 0
   private var automaticRetryUsed = false
-  private var iceConnected = false
+  private(set) var iceConnected = false
   private var sessionID: String?
   private var localCandidates: [RTCIceCandidate] = []
   private var remoteCandidates: [RTCIceCandidate] = []
@@ -42,7 +42,7 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
   private var firstFrameLogged = false
   private(set) var video: RTCVideoTrack?
   private(set) var snapshot: UIImage?
-  private(set) var status = "Connecting camera…"
+  private(set) var status = localized("nativeConnectingCamera")
   private(set) var canMute = false
   private(set) var canRetry = false
   var didChange: (() -> Void)?
@@ -84,7 +84,7 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
         // ICE drives teardown when an established peer loses media connectivity.
         guard !self.iceConnected else { return }
         let requiresSignIn = error is HARefreshRejectedError || error is HAAuthRejectedError
-        self.connectionFailed(requiresSignIn ? "Sign in to Home Assistant again" : error.localizedDescription,
+        self.connectionFailed(requiresSignIn ? localized("nativeSignInAgain") : error.localizedDescription,
                               retryable: Self.isConnectionError(error), requiresSignIn: requiresSignIn)
       }
     }
@@ -104,7 +104,7 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
       return
     }
     automaticRetryUsed = true
-    status = "Reconnecting camera…"
+    status = localized("nativeReconnectingCamera")
     retryTask = Task { [weak self] in
       let monitor = NWPathMonitor()
       monitor.start(queue: .global(qos: .utility))
@@ -117,7 +117,7 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
           return
         }
         if ProcessInfo.processInfo.systemUptime >= deadline {
-          self?.showFailure("Could not reach Home Assistant")
+          self?.showFailure(localized("nativeReachFailed"))
           return
         }
         try? await Task.sleep(nanoseconds: 500_000_000)
@@ -142,7 +142,7 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
   private func reconnect() {
     retryTask = nil
     canRetry = false
-    status = "Reconnecting camera…"
+    status = localized("nativeReconnectingCamera")
     mark("camera_reconnect_start")
     didChange?()
     start()
@@ -172,7 +172,7 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
     let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
     guard let connection = Self.factory.peerConnection(with: configuration, constraints: constraints,
                                                         delegate: self) else {
-      throw DoorbellCompanionError("Could not start WebRTC")
+      throw DoorbellCompanionError(localized("nativeStartWebRtcFailed"))
     }
     self.connection = connection
     let video = RTCRtpTransceiverInit()
@@ -205,7 +205,7 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
   private func connect(attempt current: Int) async throws {
     try requireAttempt(current)
     let endpoints = home.endpoints
-    guard !endpoints.isEmpty else { throw DoorbellCompanionError("Sign in to Home Assistant first") }
+    guard !endpoints.isEmpty else { throw DoorbellCompanionError(localized("nativeSignInFirst")) }
     let tokenTask = Task { [home] in try await home.accessToken() }
     defer { tokenTask.cancel() }
 
@@ -257,7 +257,7 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
     connectionTimeout = Task { [weak self] in
       try? await Task.sleep(nanoseconds: 12_000_000_000)
       guard !Task.isCancelled, let self, self.attempt == current, !self.iceConnected else { return }
-      self.connectionFailed("Camera connection timed out", retryable: true)
+      self.connectionFailed(localized("nativeCameraTimeout"), retryable: true)
     }
 
     let connection: RTCPeerConnection
@@ -325,7 +325,7 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
       }
       guard msgID == offerID else { continue }
       if message["type"] as? String == "result" && message["success"] as? Bool == false {
-        try handleSignalingError(DoorbellCompanionError("Home Assistant rejected the WebRTC offer"))
+        try handleSignalingError(DoorbellCompanionError(localized("iosOfferRejected")))
       }
       guard let event = message["event"] as? JSON else { continue }
       switch event["type"] as? String {
@@ -364,7 +364,7 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
           remoteCandidates.append(candidate)
         }
       case "error":
-        try handleSignalingError(DoorbellCompanionError(event["message"] as? String ?? "Home Assistant WebRTC error"))
+        try handleSignalingError(DoorbellCompanionError(event["message"] as? String ?? localized("iosWebRtcError")))
       default:
         break
       }
@@ -579,17 +579,17 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
         self.iceConnected = true
         self.connectionTimeout?.cancel()
         self.connectionTimeout = nil
-        self.status = "Live"
+        self.status = localized("nativeLive")
         self.mark("ice_connected")
       case .disconnected:
         self.disconnectTimeout = Task { [weak self] in
           try? await Task.sleep(nanoseconds: 2_000_000_000)
           guard !Task.isCancelled, let self, self.connection === peerConnection else { return }
-          self.connectionFailed("Camera connection interrupted", retryable: true)
+          self.connectionFailed(localized("nativeCameraInterrupted"), retryable: true)
         }
         return
       case .failed:
-        self.connectionFailed("Remote media connection failed (NAT/ICE)", retryable: true)
+        self.connectionFailed(localized("nativeMediaConnectionFailed"), retryable: true)
         return
       default:
         return
@@ -666,11 +666,11 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
   private let snapshot = UIImageView()
   private let statusLabel = UILabel()
   private let statusDot = UIView()
-  private let muteButton = CallControl(symbol: "mic.fill", title: "Mute", color: UIColor(white: 1, alpha: 0.22))
+  private let muteButton = CallControl(symbol: "mic.fill", title: localized("nativeMute"), color: UIColor(white: 1, alpha: 0.22))
   private let retryButton = UIButton(type: .system)
   private let actionRow = UIStackView()
   private lazy var actions = call.actions
-  private lazy var moreButton = ActionShortcut(image: UIImage(systemName: "ellipsis"), title: "More")
+  private lazy var moreButton = ActionShortcut(image: UIImage(systemName: "ellipsis"), title: localized("nativeMore"))
   private var shortcutWidth: CGFloat = 0
   private var pendingActions = Set<String>()
   private let actionMessage = UILabel()
@@ -686,7 +686,6 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
   private var displayLink: CADisplayLink?
   private var lastFrame: CFTimeInterval = 0
   private var fillsScreen = true
-  private var live = false
 
   init(call: CameraCall, toggleMute: @escaping () -> Void, endCall: @escaping () -> Void) {
     self.call = call
@@ -746,7 +745,7 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
       statusRow.bottomAnchor.constraint(equalTo: chip.bottomAnchor, constant: -6),
     ])
     var retryStyle = UIButton.Configuration.filled()
-    retryStyle.title = "Retry"
+    retryStyle.title = localized("nativeRetry")
     retryButton.configuration = retryStyle
     retryButton.addAction(UIAction { [weak self] _ in self?.call.retry() }, for: .touchUpInside)
     let header = UIStackView(arrangedSubviews: [title, chip, retryButton])
@@ -757,7 +756,7 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
     muteButton.addAction(UIAction { [weak self] _ in
       self?.toggleMuteAction()
     }, for: .touchUpInside)
-    let endButton = CallControl(symbol: "phone.down.fill", title: "End", color: .systemRed)
+    let endButton = CallControl(symbol: "phone.down.fill", title: localized("iosEndCall"), color: .systemRed)
     endButton.addAction(UIAction { [weak self] _ in self?.endCall() }, for: .touchUpInside)
     let buttons = UIStackView(arrangedSubviews: [muteButton, endButton])
     buttons.spacing = 56
@@ -785,6 +784,8 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
       header.centerXAnchor.constraint(equalTo: guide.centerXAnchor),
       buttons.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -24),
       buttons.centerXAnchor.constraint(equalTo: guide.centerXAnchor),
+      buttons.leadingAnchor.constraint(greaterThanOrEqualTo: guide.leadingAnchor, constant: 16),
+      buttons.trailingAnchor.constraint(lessThanOrEqualTo: guide.trailingAnchor, constant: -16),
       actionRow.leadingAnchor.constraint(greaterThanOrEqualTo: guide.leadingAnchor, constant: 20),
       actionRow.trailingAnchor.constraint(lessThanOrEqualTo: guide.trailingAnchor, constant: -20),
       actionRow.centerXAnchor.constraint(equalTo: guide.centerXAnchor),
@@ -897,7 +898,7 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
     guard moreButton.superview != nil else { return }
     moreButton.menu = UIMenu(children: actions.dropFirst().map { action in
       let pending = pendingActions.contains(action.entityId)
-      return UIAction(title: pending ? "\(action.name) · Sending…" : action.name,
+      return UIAction(title: pending ? localized("nativeSendingAction", action.name) : action.name,
                       image: Self.actionImage(for: action, override: call.iconKey(for: action)),
                       attributes: pending ? .disabled : []) { [weak self] _ in self?.run(action) }
     })
@@ -906,14 +907,14 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
   private func run(_ action: HAAction) {
     guard pendingActions.insert(action.entityId).inserted else { return }
     updateShortcuts()
-    showActionMessage("\(action.name) · Sending…")
+    showActionMessage(localized("nativeSendingAction", action.name))
     Task { @MainActor [weak self] in
       guard let self else { return }
       do {
         try await call.run(action)
-        showActionMessage("\(action.name) · Done ✓")
+        showActionMessage(localized("iosActionDone", action.name))
       } catch {
-        showActionMessage("\(action.name): \(error.localizedDescription)")
+        showActionMessage(localized("iosActionFailed", action.name, error.localizedDescription))
       }
       pendingActions.remove(action.entityId)
       updateShortcuts()
@@ -1031,12 +1032,11 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
 
   private func update() {
     statusLabel.text = call.status
-    live = call.status == "Live"
-    statusDot.backgroundColor = live ? .systemGreen : .systemOrange
+    statusDot.backgroundColor = call.iceConnected ? .systemGreen : .systemOrange
     retryButton.isHidden = !call.canRetry
     muteButton.isHidden = !call.canMute
     muteButton.update(symbol: call.muted ? "mic.slash.fill" : "mic.fill",
-                      title: call.muted ? "Unmute" : "Mute")
+                      title: call.muted ? localized("nativeUnmute") : localized("nativeMute"))
     if track !== call.video {
       detach()
       snapshot.isHidden = false
@@ -1130,6 +1130,7 @@ private final class CallControl: UIControl {
     caption.font = .preferredFont(forTextStyle: .footnote)
     caption.textColor = .white
     caption.textAlignment = .center
+    caption.numberOfLines = 2
     for child in [circle, icon, caption] {
       addSubview(child)
       child.translatesAutoresizingMaskIntoConstraints = false

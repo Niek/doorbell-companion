@@ -32,7 +32,7 @@ import UserNotifications
     let launched = super.application(application, didFinishLaunchingWithOptions: launchOptions)
     CameraCall.warmUp()
     if home.pendingDisconnect {
-      pushSetupError = "Run Disconnect again to finish signing out of Home Assistant"
+      pushSetupError = localized("nativeFinishSignOut")
     }
     calls.tokenChanged = { [weak self] in self?.syncPush() }
     home.userChanged = { [weak self] in self?.syncPush() }
@@ -121,7 +121,7 @@ import UserNotifications
       result(status())
     case "disconnect":
       guard !disconnecting else {
-        result(flutterError(DoorbellCompanionError("Already disconnecting from Home Assistant")))
+        result(flutterError(DoorbellCompanionError(localized("iosDisconnecting"))))
         return
       }
       let forceLocal = (arguments["forceLocal"] as? Bool) == true
@@ -141,7 +141,7 @@ import UserNotifications
         } catch {
           if home.pendingDisconnect {
             pushReady = false
-            pushSetupError = "Run Disconnect again to finish signing out of Home Assistant"
+            pushSetupError = localized("nativeFinishSignOut")
             publishStatus()
           }
           result(flutterError(error))
@@ -158,7 +158,7 @@ import UserNotifications
       }
     case "testCall":
       guard let bell = home.selectedDoorbell(camera: arguments["camera"] as? String) else {
-        result(flutterError(DoorbellCompanionError("This doorbell is no longer available")))
+        result(flutterError(DoorbellCompanionError(localized("iosDoorbellUnavailable"))))
         return
       }
       calls.test(bell)
@@ -166,7 +166,7 @@ import UserNotifications
     case "testRemotePush":
       guard calls.pushToken != nil,
             let bell = home.selectedDoorbell(camera: arguments["camera"] as? String) else {
-        result(flutterError(DoorbellCompanionError("A registered iPhone and an enabled doorbell are required")))
+        result(flutterError(DoorbellCompanionError(localized("iosTestRequirements"))))
         return
       }
       sendTestPush(bell: bell, result: result)
@@ -194,7 +194,7 @@ import UserNotifications
 
   private func sendTestPush(bell: Doorbell, result: @escaping FlutterResult) {
     guard testPushTask == nil else {
-      result(flutterError(DoorbellCompanionError("A test call is already scheduled")))
+      result(flutterError(DoorbellCompanionError(localized("iosTestScheduled"))))
       return
     }
     let application = UIApplication.shared
@@ -251,7 +251,7 @@ import UserNotifications
     guard var presenter = calls.currentWindow?.rootViewController ?? window?.rootViewController else { return }
     while let presented = presenter.presentedViewController { presenter = presented }
     let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
-    alert.addAction(UIAlertAction(title: "OK", style: .default))
+    alert.addAction(UIAlertAction(title: localized("iosOk"), style: .default))
     presenter.present(alert, animated: true)
   }
 
@@ -315,7 +315,7 @@ import UserNotifications
         guard parameters?.host == "auth-callback",
               parameters?.queryItems?.first(where: { $0.name == "state" })?.value == state,
               let code = parameters?.queryItems?.first(where: { $0.name == "code" })?.value else {
-          self.channel?.invokeMethod("onOAuthError", arguments: "Invalid Home Assistant sign-in response")
+          self.channel?.invokeMethod("onOAuthError", arguments: localized("iosInvalidSignInResponse"))
           return
         }
         await self.finishAuthentication(at: endpoint, code: code, verifier: verifier)
@@ -326,12 +326,12 @@ import UserNotifications
     guard session.start() else {
       authentication = nil
       oauthState = nil
-      throw DoorbellCompanionError("Could not open Home Assistant sign-in")
+      throw DoorbellCompanionError(localized("iosOpenSignInFailed"))
     }
   }
 
   private func finishAuthentication(at endpoint: URL, code: String, verifier: String) async {
-    channel?.invokeMethod("onOAuthProgress", arguments: "Finding Home Assistant doorbells…")
+    channel?.invokeMethod("onOAuthProgress", arguments: localized("iosFindingDoorbells"))
     let discoveredLocalURL = discovery.internalURL(for: endpoint.absoluteString)
     do {
       try await home.signIn(at: endpoint, with: code, verifier: verifier)

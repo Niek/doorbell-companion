@@ -34,6 +34,13 @@ import java.util.concurrent.atomic.AtomicReference
 internal fun JSONObject.optNonBlankString(key: String): String? =
     if (isNull(key)) null else optString(key).takeIf { it.isNotBlank() }
 
+// The network interceptor has no Android context. Resolve its error where it is displayed.
+private class UnverifiedHost(val host: String) : IOException("Home Assistant at $host did not confirm its identity")
+
+internal fun Throwable.userMessage(context: Context, fallback: Int): String =
+    if (this is UnverifiedHost) context.getString(R.string.androidHostUnverified, host)
+    else message ?: context.getString(fallback)
+
 internal fun String.hasMdnsHost(): Boolean =
     toHttpUrlOrNull()?.host?.endsWith(".local", ignoreCase = true) == true
 
@@ -77,8 +84,6 @@ object HomeAssistantAuth {
     private const val CALL_SCRIPT = "ha_call_script"
     private const val USER_ID = "ha_user_id"
     const val CALL_SCRIPT_ID = CallScript.ID
-    const val NEEDS_HOUSEHOLD_SETUP =
-        "Ask a Home Assistant administrator to sign in to Doorbell Companion once to set up doorbell calls"
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
     private val nonAlnum = Regex("[^a-z0-9]+")
 
@@ -100,7 +105,7 @@ object HomeAssistantAuth {
             val instanceId = unverifiedHttpOrigins[origin(url)]?.second
             if (instanceId != null) {
                 val route = LocalHomeAssistant.verify(url.host, instanceId) { chain.call().isCanceled() }
-                    ?: throw IOException("Home Assistant at ${url.host} did not confirm its identity")
+                    ?: throw UnverifiedHost(url.host)
                 LocalHomeAssistant.withRoute(route) { chain.proceed(chain.request()) }
             } else {
                 chain.proceed(chain.request())
@@ -215,7 +220,7 @@ object HomeAssistantAuth {
         var outcome = RegistrationCleanup.Outcome.NONE
         if (!forceLocal) {
             val refresh = p.getString("ha_refresh_token", null)
-                ?: error("Home Assistant sign-in credentials are missing")
+                ?: error(context.getString(R.string.androidMissingCredentials))
             val candidates = endpoints(context).ifEmpty { listOf(baseUrl) }
             val webhookId = p.getString("ha_webhook_id", null)?.takeIf { it.isNotBlank() }
             var endpoint = p.getString(PENDING_REVOCATION, null)
@@ -232,9 +237,9 @@ object HomeAssistantAuth {
                     val notice = notice(context, RegistrationCleanup.Outcome.of(retired))
                     clearLocalSession(context)
                     return@synchronized notice
-                } ?: error("Could not verify your Home Assistant sign-in. Check the connection and try again.")
+                } ?: error(context.getString(R.string.androidSignInVerificationFailed))
                 endpoint = firstReachableEndpoint(candidates, token)
-                    ?: error("Could not reach Home Assistant. Check the connection and try again.")
+                    ?: error(context.getString(R.string.androidCheckConnection))
 
                 val isAdmin = if (p.contains(IS_ADMIN)) p.getBoolean(IS_ADMIN, false) else null
                 val retire = when (RegistrationCleanup.plan(isAdmin, webhookId != null)) {
@@ -243,7 +248,7 @@ object HomeAssistantAuth {
                     RegistrationCleanup.Plan.DELETE_ENTRY -> {
                         // A role saved before the user lost admin rights gets 401/403 here; retire instead.
                         val entryId = registrationEntryId(context, endpoint, token, webhookId)
-                        entryId != null && !deleteRegistration(endpoint, token, entryId)
+                        entryId != null && !deleteRegistration(context, endpoint, token, entryId)
                     }
                 }
                 if (retire) {
@@ -260,13 +265,13 @@ object HomeAssistantAuth {
                         .putString(PENDING_REVOCATION, endpoint)
                         .putString(PENDING_OUTCOME, outcome.saved)
                         .commit()
-                ) { "Could not save disconnect progress" }
+                ) { context.getString(R.string.androidSaveDisconnectFailed) }
             } else {
                 outcome = RegistrationCleanup.Outcome.fromSaved(p.getString(PENDING_OUTCOME, null))
             }
 
             check((listOf(endpoint) + candidates).distinct().any { revokeSession(it, refresh) }) {
-                "Could not revoke the Home Assistant session. Check the connection and try Disconnect again."
+                context.getString(R.string.nativeRevokeSessionFailed)
             }
         }
         val notice = notice(context, outcome)
@@ -281,12 +286,10 @@ object HomeAssistantAuth {
     }
 
     private fun removableEntryNotice(context: Context) =
-        "Signed out. A Home Assistant administrator can remove \"${deviceName(context)}\" " +
-            "under Settings > Devices & services > Mobile App."
+        context.getString(R.string.nativeRemovableEntry, deviceName(context))
 
     private fun stillRegisteredNotice(context: Context) =
-        "Signed out, but this phone may still get doorbell notifications. Ask a Home Assistant administrator " +
-            "to remove \"${deviceName(context)}\" under Settings > Devices & services > Mobile App."
+        context.getString(R.string.nativeStillRegistered, deviceName(context))
 
     /**
      * Leaves a registration that this session cannot delete without a push target or doorbells.
@@ -381,17 +384,17 @@ object HomeAssistantAuth {
                         404, 410 -> null
                         200 -> response.body?.string()?.takeIf { it.isNotBlank() }?.let { body ->
                             runCatching { JSONObject(body).optNonBlankString("hass_device_id") }.getOrNull()
-                                ?: error("Home Assistant did not identify the phone registration")
+                                ?: error(context.getString(R.string.nativeUnknownRegistration))
                         }
-                        else -> error("Could not verify the phone registration (HTTP ${response.code})")
+                        else -> error(context.getString(R.string.androidRegistrationHttpError, response.code.toString()))
                     }
                 }
             } catch (_: IOException) {
-                error("Could not verify the phone registration. Check the connection and try again.")
+                error(context.getString(R.string.androidRegistrationFailed))
             }
         }
         val expectedRegId = registrationDeviceId(context)
-        val devices = registeredDevices(endpoint, token)
+        val devices = registeredDevices(context, endpoint, token)
         val matching = (0 until devices.length()).mapNotNull { devices.optJSONObject(it) }.filter { device ->
             val identifiers = device.optJSONArray("identifiers") ?: return@filter false
             (0 until identifiers.length()).any {
@@ -401,15 +404,15 @@ object HomeAssistantAuth {
         }
         if (deviceId == null && matching.isEmpty()) return null
         val device = matching.singleOrNull { it.optString("id") == deviceId }
-            ?: error("Could not verify that the Home Assistant registration belongs to this phone")
+            ?: error(context.getString(R.string.nativeRegistrationMismatch))
         val entries = device.optJSONArray("config_entries")
         val entryId = if (entries == null) device.optNonBlankString("config_entry_id")
             else if (entries.length() == 1 && !entries.isNull(0)) entries.optString(0).takeIf { it.isNotBlank() } else null
         return entryId
-            ?: error("Could not identify the phone's Mobile App entry in Home Assistant")
+            ?: error(context.getString(R.string.nativeUnknownMobileApp))
     }
 
-    private fun registeredDevices(endpoint: String, token: String): JSONArray {
+    private fun registeredDevices(context: Context, endpoint: String, token: String): JSONArray {
         val devices = AtomicReference<JSONArray>()
         val done = CountDownLatch(1)
         val socket = httpClient.newWebSocket(Request.Builder().url(wsUrl(endpoint)).build(), object : WebSocketListener() {
@@ -435,7 +438,7 @@ object HomeAssistantAuth {
         })
         try {
             done.await(8, TimeUnit.SECONDS)
-            return devices.get() ?: error("Could not read the Home Assistant device registry. Try Disconnect again.")
+            return devices.get() ?: error(context.getString(R.string.androidDeviceRegistryFailed))
         } finally {
             socket.cancel()
         }
@@ -606,7 +609,7 @@ object HomeAssistantAuth {
                 if (attempt < 6) Thread.sleep(350L)
             }
         }
-        throw (lastError ?: IOException("Network unavailable"))
+        throw (lastError ?: IOException(context.getString(R.string.androidNetworkUnavailable)))
     }
 
     /** Fast non-blocking check for a still-valid access token. */
@@ -746,26 +749,28 @@ object HomeAssistantAuth {
 
     fun discoverDoorbellsAndWarmup(context: Context): List<DoorbellInfo> {
         val candidates = endpoints(context)
-        if (candidates.isEmpty()) error("Home Assistant not configured")
+        if (candidates.isEmpty()) error(context.getString(R.string.androidNotConfigured))
         val p = prefs(context)
-        var token = getAccessToken(context) ?: error("Could not authenticate with Home Assistant")
+        var token = getAccessToken(context) ?: error(context.getString(R.string.androidAuthenticationFailed))
         var endpoint = firstReachableEndpoint(candidates, token)
         var refreshed = false
         if (endpoint == null) {
             // A stale/revoked cached token returns 401 on reachable endpoints; refresh once and re-probe.
-            token = getAccessToken(context, forceRefresh = true) ?: error("Could not authenticate with Home Assistant")
+            token = getAccessToken(context, forceRefresh = true)
+                ?: error(context.getString(R.string.androidAuthenticationFailed))
             refreshed = true
-            endpoint = firstReachableEndpoint(candidates, token) ?: error("Could not reach Home Assistant")
+            endpoint = firstReachableEndpoint(candidates, token) ?: error(context.getString(R.string.nativeReachFailed))
         }
 
-        var warmup = runWarmupSession(endpoint, token)
+        var warmup = runWarmupSession(context, endpoint, token)
         if (warmup == null && !refreshed) {
             // The cached access token was rejected. Refresh it and retry once.
-            token = getAccessToken(context, forceRefresh = true) ?: error("Authentication rejected by Home Assistant")
+            token = getAccessToken(context, forceRefresh = true)
+                ?: error(context.getString(R.string.androidAuthenticationRejected))
             val retryEndpoint = firstReachableEndpoint(candidates, token) ?: endpoint
-            warmup = runWarmupSession(retryEndpoint, token)
+            warmup = runWarmupSession(context, retryEndpoint, token)
         }
-        val finalWarmup = warmup ?: error("Authentication rejected by Home Assistant")
+        val finalWarmup = warmup ?: error(context.getString(R.string.androidAuthenticationRejected))
 
         val doorbells = finalWarmup.doorbells
         val arr = JSONArray()
@@ -869,6 +874,7 @@ object HomeAssistantAuth {
 
     /** Returns null specifically on auth_invalid so caller can force-refresh and retry once. */
     private fun runWarmupSession(
+        context: Context,
         baseUrl: String,
         token: String,
     ): WarmupResult? {
@@ -958,23 +964,23 @@ object HomeAssistantAuth {
                         }
                     }
                 } catch (e: Exception) {
-                    errorRef.set(e.message ?: "Failed to parse Home Assistant response")
+                    errorRef.set(e.message ?: context.getString(R.string.androidParseResponseFailed))
                     latch.countDown()
                 }
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                if (!phase2Started.get()) errorRef.compareAndSet(null, "Home Assistant closed the connection")
+                if (!phase2Started.get()) errorRef.compareAndSet(null, context.getString(R.string.androidConnectionClosed))
                 latch.countDown()
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (!phase2Started.get()) errorRef.compareAndSet(null, "Home Assistant closed the connection")
+                if (!phase2Started.get()) errorRef.compareAndSet(null, context.getString(R.string.androidConnectionClosed))
                 latch.countDown()
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                errorRef.set(t.message ?: "WebSocket connection failed")
+                errorRef.set(t.userMessage(context, R.string.androidWebSocketFailed))
                 latch.countDown()
             }
         })
@@ -983,7 +989,7 @@ object HomeAssistantAuth {
         if (completed) ws.close(1000, null) else ws.cancel()
         if (authRejected.get()) return null
         errorRef.get()?.let { error(it) }
-        if (!completed && !phase2Started.get()) error("Timed out connecting to Home Assistant")
+        if (!completed && !phase2Started.get()) error(context.getString(R.string.androidConnectionTimedOut))
         return WarmupResult(
             doorbells = doorbellsRef.get(),
             actions = parseActions(results[3]?.optJSONArray("result") ?: JSONArray()),
@@ -1202,10 +1208,10 @@ object HomeAssistantAuth {
 
     fun callConnection(context: Context): Pair<String, String> {
         check(!isPendingDisconnect(context))
-        val token = getAccessToken(context) ?: error("Not authenticated")
+        val token = getAccessToken(context) ?: error(context.getString(R.string.androidNotAuthenticated))
         val urls = endpoints(context)
         val endpoint = urls.singleOrNull() ?: firstReachableEndpoint(urls, token)
-            ?: error("Could not reach Home Assistant")
+            ?: error(context.getString(R.string.nativeReachFailed))
         return endpoint to token
     }
 
@@ -1218,19 +1224,19 @@ object HomeAssistantAuth {
 
     internal fun runAction(context: Context, entityId: String, source: ActionSource) {
         val action = getAvailableActions(context).firstOrNull { it.entityId == entityId }
-            ?: error("This action is no longer available in Home Assistant")
+            ?: error(context.getString(R.string.androidActionUnavailable))
         val (domain, service) = serviceFor(action)
         val candidates = endpoints(context)
-        if (candidates.isEmpty()) error("Home Assistant not configured")
-        val token = getAccessToken(context) ?: error("Not authenticated")
+        if (candidates.isEmpty()) error(context.getString(R.string.androidNotConfigured))
+        val token = getAccessToken(context) ?: error(context.getString(R.string.androidNotAuthenticated))
         val endpoint = candidates.singleOrNull() ?: firstReachableEndpoint(candidates, token)
-            ?: error("Could not reach Home Assistant")
+            ?: error(context.getString(R.string.nativeReachFailed))
         val request = haRequest(endpoint, token, "/api/services/$domain/$service")
             .post(JSONObject(source.serviceData(action)).toString().toRequestBody(jsonMedia))
             .build()
         httpClient.newCall(request).execute().use { resp ->
             Log.i("DoorbellCompanion", "Action $domain.$service -> HTTP ${resp.code}")
-            if (!resp.isSuccessful) error("Home Assistant refused the action (HTTP ${resp.code})")
+            if (!resp.isSuccessful) error(context.getString(R.string.androidActionRefused, resp.code.toString()))
         }
     }
 
@@ -1244,7 +1250,7 @@ object HomeAssistantAuth {
                 val nativeEvents = o.optJSONArray("native_ring_events") ?: JSONArray()
                 DoorbellInfo(
                     cameraEntityId = o.optString("camera_entity_id"),
-                    name = o.optString("name", "Doorbell"),
+                    name = o.optString("name", context.getString(R.string.nativeDoorbell)),
                     ringEntityIds = (0 until rings.length()).map { rings.getString(it) },
                     nativeRingEvents = (0 until nativeEvents.length()).map { nativeEvents.getString(it) }.toSet(),
                 )
@@ -1316,12 +1322,13 @@ object HomeAssistantAuth {
 
         val allDoorbells = getSavedDoorbells(context)
         if (directEntity != null) {
-            val name = allDoorbells.firstOrNull { it.cameraEntityId == directEntity }?.name ?: "Doorbell"
+            val name = allDoorbells.firstOrNull { it.cameraEntityId == directEntity }?.name
+                ?: context.getString(R.string.nativeDoorbell)
             return directEntity to name
         }
 
         val first = getEnabledDoorbells(context).firstOrNull() ?: allDoorbells.firstOrNull()
-        return first?.cameraEntityId to (directName ?: first?.name ?: "Doorbell")
+        return first?.cameraEntityId to (directName ?: first?.name ?: context.getString(R.string.nativeDoorbell))
     }
 
     private fun subscriptionFingerprint(context: Context): String {
@@ -1338,11 +1345,11 @@ object HomeAssistantAuth {
 
     fun setupPushAutomation(context: Context, refreshTriggers: Boolean = false): String = synchronized(pushLock) {
         val p = prefs(context)
-        check(!p.contains(PENDING_REVOCATION)) { "Run Disconnect again to finish signing out of Home Assistant" }
+        check(!p.contains(PENDING_REVOCATION)) { context.getString(R.string.nativeFinishSignOut) }
         val candidates = endpoints(context)
-        if (candidates.isEmpty()) error("Home Assistant not configured")
+        if (candidates.isEmpty()) error(context.getString(R.string.androidNotConfigured))
         val fcmToken = p.getString("fcm_token", null)?.takeIf { it.isNotBlank() }
-            ?: error("Firebase token not ready yet")
+            ?: error(context.getString(R.string.androidTokenNotReady))
         val pushUrl = PUSH_RELAY_URL
         val notifyService = "notify.${deviceSlug(context)}"
         val fingerprint = subscriptionFingerprint(context)
@@ -1359,9 +1366,9 @@ object HomeAssistantAuth {
             return@synchronized notifyService
         }
 
-        val token = getAccessToken(context) ?: error("Not authenticated with Home Assistant")
+        val token = getAccessToken(context) ?: error(context.getString(R.string.androidNotSignedIn))
         val endpoint = firstReachableEndpoint(candidates, token)
-            ?: error("Could not reach Home Assistant")
+            ?: error(context.getString(R.string.nativeReachFailed))
 
         val needsTokenUpdate = p.getString("ha_registered_push_token", null) != fcmToken ||
             p.getString("ha_push_url", null) != pushUrl
@@ -1369,7 +1376,7 @@ object HomeAssistantAuth {
             when (updateRegistration(context, endpoint, webhookId, pushUrl, fcmToken)) {
                 RegistrationUpdateResult.UPDATED -> Unit
                 RegistrationUpdateResult.NOT_FOUND -> webhookId = null
-                RegistrationUpdateResult.FAILED -> error("Could not update this phone's Home Assistant registration")
+                RegistrationUpdateResult.FAILED -> error(context.getString(R.string.androidUpdateRegistrationFailed))
             }
         }
 
@@ -1391,10 +1398,12 @@ object HomeAssistantAuth {
                 .post(regBody.toString().toRequestBody(jsonMedia))
                 .build()
             httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) error("mobile_app registration failed (HTTP ${resp.code})")
+                if (!resp.isSuccessful) {
+                    error(context.getString(R.string.androidMobileAppRegistrationFailed, resp.code.toString()))
+                }
                 val body = JSONObject(resp.body?.string() ?: "{}")
                 webhookId = body.optNonBlankString("webhook_id")
-                    ?: error("Home Assistant did not return a webhook_id")
+                    ?: error(context.getString(R.string.androidMissingWebhookId))
             }
             p.edit().putString("ha_webhook_id", webhookId).remove("ha_notify_service").apply()
             Thread.sleep(500)
@@ -1442,7 +1451,7 @@ object HomeAssistantAuth {
         httpClient.newCall(request).execute().use { response ->
             val result = runCatching { JSONObject(response.body?.string().orEmpty()) }.getOrNull()
             check(response.isSuccessful && result?.optBoolean("success") == true) {
-                "Home Assistant could not save this phone's doorbell subscriptions"
+                context.getString(R.string.nativeSaveSubscriptionsFailed)
             }
         }
         p.edit()
@@ -1456,7 +1465,7 @@ object HomeAssistantAuth {
             }
             .apply()
         // The phone is registered either way, so calls start as soon as an administrator signs in.
-        check(householdReady) { NEEDS_HOUSEHOLD_SETUP }
+        check(householdReady) { context.getString(R.string.nativeNeedsHouseholdSetup) }
         notifyService
     }
 
@@ -1468,7 +1477,7 @@ object HomeAssistantAuth {
         val asset = FlutterInjector.instance().flutterLoader().getLookupKeyForAsset("assets/doorbell_automation.json")
         val id = context.assets.open(asset).bufferedReader().use { JSONObject(it.readText()) }.getString("id")
         val states = httpClient.newCall(haRequest(endpoint, token, "/api/states").get().build()).execute().use { resp ->
-            if (!resp.isSuccessful) error("Could not read Home Assistant states (HTTP ${resp.code})")
+            if (!resp.isSuccessful) error(context.getString(R.string.androidReadStatesFailed, resp.code.toString()))
             JSONArray(resp.body?.string().orEmpty())
         }
         return (0 until states.length()).mapNotNull { states.optJSONObject(it) }.any { state ->
@@ -1512,14 +1521,14 @@ object HomeAssistantAuth {
                 resp.isSuccessful -> JSONObject(data)
                 resp.code == 404 || (resp.code == 400 &&
                     runCatching { JSONObject(data).optNonBlankString("message") }.getOrNull() == "Resource not found") -> null
-                else -> error("Could not read the shared Home Assistant automation (HTTP ${resp.code})")
+                else -> error(context.getString(R.string.androidReadAutomationFailed, resp.code.toString()))
             }
         }
         // Preserve the household's triggers when upgrading the automation from cached settings.
         if (!refreshTriggers && existing != null) {
             if (jsonEquals(config.opt("actions"), existing.opt("actions"))) return
             config.put("triggers", existing.getJSONArray("triggers"))
-            saveAutomation(baseUrl, token, path, config)
+            saveAutomation(context, baseUrl, token, path, config)
             return
         }
         val triggers = config.getJSONArray("triggers")
@@ -1549,7 +1558,7 @@ object HomeAssistantAuth {
                 it == "id" || jsonEquals(config.opt(it), existing.opt(it))
             }
         ) return
-        saveAutomation(baseUrl, token, path, config)
+        saveAutomation(context, baseUrl, token, path, config)
     }
 
     /**
@@ -1566,10 +1575,10 @@ object HomeAssistantAuth {
             val data = resp.body?.string().orEmpty()
             val json = runCatching { JSONObject(data) }.getOrNull()
             when {
-                resp.isSuccessful -> json ?: error("Could not read the Doorbell Companion call script")
+                resp.isSuccessful -> json ?: error(context.getString(R.string.androidReadScriptFailed))
                 // The config API answers 400 "Resource not found" for a script that isn't there.
                 resp.code == 404 || (resp.code == 400 && json?.optString("message") == "Resource not found") -> null
-                else -> error("Could not read the Doorbell Companion call script (HTTP ${resp.code})")
+                else -> error(context.getString(R.string.androidReadScriptHttpError, resp.code.toString()))
             }
         }
         // Test builds of version 2 kept the marker in the script variables.
@@ -1586,7 +1595,7 @@ object HomeAssistantAuth {
             CallScript.Install.WRITE -> {
                 val request = haRequest(baseUrl, token, path).post(config.toString().toRequestBody(jsonMedia)).build()
                 httpClient.newCall(request).execute().use { resp ->
-                    if (!resp.isSuccessful) error("Could not save the Doorbell Companion call script (HTTP ${resp.code})")
+                    if (!resp.isSuccessful) error(context.getString(R.string.androidSaveScriptFailed, resp.code.toString()))
                 }
             }
         }
@@ -1609,7 +1618,7 @@ object HomeAssistantAuth {
      */
     fun checkCallScript(context: Context, endpoint: String, token: String): Boolean {
         val domains = httpClient.newCall(haRequest(endpoint, token, "/api/services").get().build()).execute().use { resp ->
-            if (!resp.isSuccessful) error("Could not read Home Assistant services (HTTP ${resp.code})")
+            if (!resp.isSuccessful) error(context.getString(R.string.androidReadServicesFailed, resp.code.toString()))
             JSONArray(resp.body?.string().orEmpty())
         }
         val script = (0 until domains.length()).mapNotNull { domains.optJSONObject(it) }
@@ -1630,10 +1639,10 @@ object HomeAssistantAuth {
         cleanupCall(request).use { check(it.isSuccessful) }
     }
 
-    private fun saveAutomation(baseUrl: String, token: String, path: String, config: JSONObject) {
+    private fun saveAutomation(context: Context, baseUrl: String, token: String, path: String, config: JSONObject) {
         val request = haRequest(baseUrl, token, path).post(config.toString().toRequestBody(jsonMedia)).build()
         httpClient.newCall(request).execute().use { resp ->
-            if (!resp.isSuccessful) error("Could not save HA automation (HTTP ${resp.code})")
+            if (!resp.isSuccessful) error(context.getString(R.string.androidSaveAutomationFailed, resp.code.toString()))
         }
     }
 
@@ -1661,9 +1670,9 @@ object HomeAssistantAuth {
 
     fun sendTestPushViaHa(context: Context, camera: String? = null) {
         val candidates = endpoints(context)
-        if (candidates.isEmpty()) error("Home Assistant not configured")
-        val token = getAccessToken(context) ?: error("Not authenticated")
-        val endpoint = firstReachableEndpoint(candidates, token) ?: error("Could not reach Home Assistant")
+        if (candidates.isEmpty()) error(context.getString(R.string.androidNotConfigured))
+        val token = getAccessToken(context) ?: error(context.getString(R.string.androidNotAuthenticated))
+        val endpoint = firstReachableEndpoint(candidates, token) ?: error(context.getString(R.string.nativeReachFailed))
         val notifyService = prefs(context).getString("ha_notify_service", null)?.takeIf { it.isNotBlank() }
             ?: setupPushAutomation(context)
         val serviceSlug = notifyService.removePrefix("notify.")
@@ -1684,7 +1693,7 @@ object HomeAssistantAuth {
             .build()
         httpClient.newCall(req).execute().use { resp ->
             Log.i("DoorbellCompanion", "Test push via $notifyService -> HTTP ${resp.code}")
-            if (!resp.isSuccessful) error("HA notify failed: HTTP ${resp.code}")
+            if (!resp.isSuccessful) error(context.getString(R.string.androidNotifyFailed, resp.code.toString()))
         }
     }
 
@@ -1692,18 +1701,18 @@ object HomeAssistantAuth {
         Request.Builder().url("$baseUrl$path").header("Authorization", "Bearer $token")
 
     /** Returns false when only an administrator may delete the entry. */
-    private fun deleteRegistration(endpoint: String, token: String, entryId: String): Boolean {
+    private fun deleteRegistration(context: Context, endpoint: String, token: String, entryId: String): Boolean {
         val path = "/api/config/config_entries/entry/$entryId"
         return try {
             cleanupCall(haRequest(endpoint, token, path).delete().build()).use { response ->
                 when {
                     response.isSuccessful || response.code == 404 -> true
                     response.code == 401 || response.code == 403 -> false
-                    else -> error("Could not remove the phone registration (HTTP ${response.code})")
+                    else -> error(context.getString(R.string.androidDeleteRegistrationHttpError, response.code.toString()))
                 }
             }
         } catch (_: IOException) {
-            error("Could not remove the phone registration. Check the connection and try again.")
+            error(context.getString(R.string.androidDeleteRegistrationFailed))
         }
     }
 

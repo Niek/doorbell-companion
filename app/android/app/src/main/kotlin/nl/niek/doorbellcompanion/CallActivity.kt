@@ -64,7 +64,7 @@ class CallActivity : Activity() {
 
     /**
      * Shows the outcome on this screen's button, whichever call screen started the request:
-     * reopening the call while a request is in flight must not leave the new button on "Sending…".
+     * reopening the call while a request is in flight must not leave the new button in the sending state.
      */
     private val actionFinished = PendingActions.Listener { entityId, error ->
         main.post {
@@ -74,7 +74,8 @@ class CallActivity : Activity() {
             if (pendingActions.isPending(entityId)) return@post
             val button = actionButtons[entityId]
             if (button != null) {
-                if (error == null) button.showStatus("Done ✓", "✓") else button.showStatus("Failed ✕", "✕")
+                if (error == null) button.showStatus(getString(R.string.androidActionDone), "✓")
+                else button.showStatus(getString(R.string.androidActionFailed), "✕")
                 button.alpha = 1f
                 button.isEnabled = false
                 button.postDelayed({
@@ -84,7 +85,8 @@ class CallActivity : Activity() {
                 }, 2000)
             }
             if (error != null || button == null) {
-                Toast.makeText(this, "${action.name}: ${error ?: "Done ✓"}", Toast.LENGTH_LONG).show()
+                val result = error ?: getString(R.string.androidActionDone)
+                Toast.makeText(this, getString(R.string.androidActionStatus, action.name, result), Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -105,7 +107,7 @@ class CallActivity : Activity() {
             } else if (SystemClock.elapsedRealtime() < retryDeadline) {
                 main.postDelayed(this, 500)
             } else {
-                showCameraFailure("Could not reach Home Assistant")
+                showCameraFailure(getString(R.string.nativeReachFailed))
             }
         }
     }
@@ -139,14 +141,14 @@ class CallActivity : Activity() {
     private val backgroundAction get() = CallBackgroundAction.forSession(
         answered, ringId, intent.hasExtra(RingNotification.EXTRA_JOIN_RING),
     )
-    private var doorbellName: String = "Doorbell"
+    private lateinit var doorbellName: String
     private var callStart = SystemClock.elapsedRealtime()
     private var timing = CallTiming.current
 
     private fun Int.dp(): Int = (this * resources.displayMetrics.density).toInt()
 
     /** A round icon button with a caption underneath, styled like the system call screen. */
-    private inner class CallButton(iconRes: Int, label: String, color: Int, onClick: () -> Unit) {
+    private inner class CallButton(iconRes: Int, labelRes: Int, color: Int, onClick: () -> Unit) {
         private val icon = ImageView(this@CallActivity).apply {
             setImageResource(iconRes)
             imageTintList = ColorStateList.valueOf(Color.WHITE)
@@ -159,12 +161,12 @@ class CallActivity : Activity() {
                 },
                 null,
             )
-            contentDescription = label
+            contentDescription = getString(labelRes)
             isClickable = true
             setOnClickListener { onClick() }
         }
         private val caption = TextView(this@CallActivity).apply {
-            text = label
+            setText(labelRes)
             textSize = 13f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
@@ -184,10 +186,10 @@ class CallActivity : Activity() {
             get() = view.visibility
             set(value) { view.visibility = value }
 
-        fun update(iconRes: Int, label: String) {
+        fun update(iconRes: Int, labelRes: Int) {
             icon.setImageResource(iconRes)
-            icon.contentDescription = label
-            caption.text = label
+            icon.contentDescription = getString(labelRes)
+            caption.setText(labelRes)
         }
     }
 
@@ -207,7 +209,7 @@ class CallActivity : Activity() {
 
     private fun showStatus() {
         val waiting = answered && cameraLive && !focus.audible
-        subtitle.text = if (waiting) "Live · Audio paused" else cameraStatus
+        subtitle.text = if (waiting) getString(R.string.androidLiveAudioPaused) else cameraStatus
         liveDot.setColor(if (cameraLive && !waiting) Color.parseColor("#34C759") else Color.parseColor("#FFB627"))
     }
 
@@ -314,7 +316,7 @@ class CallActivity : Activity() {
         val trailing = when {
             actions.size == 1 -> null
             fits -> second
-            else -> shortcut("More", getDrawable(R.drawable.ic_more), ::showMoreActions)
+            else -> shortcut(getString(R.string.nativeMore), getDrawable(R.drawable.ic_more), ::showMoreActions)
         }
         val reserved = if (trailing == null) 0 else trailing.measuredWidth + gap
         actionButtons[actions.first().entityId] = first
@@ -339,7 +341,7 @@ class CallActivity : Activity() {
         val iconColor = TextView(this).currentTextColor
         for (action in actions.drop(1)) {
             val pending = pendingActions.isPending(action.entityId)
-            val item = popup.menu.add(if (pending) "${action.name} · Sending…" else action.name)
+            val item = popup.menu.add(if (pending) getString(R.string.nativeSendingAction, action.name) else action.name)
             item.icon = iconFor(action)?.mutate()?.apply { setTint(iconColor) }
             item.isEnabled = !pending
             item.setOnMenuItemClickListener { runAction(action); true }
@@ -357,7 +359,7 @@ class CallActivity : Activity() {
     }
 
     private fun showPending(button: TextView) {
-        button.showStatus("Sending…", "…")
+        button.showStatus(getString(R.string.androidActionSending), "…")
         button.isEnabled = false
         button.alpha = 0.65f
     }
@@ -382,7 +384,7 @@ class CallActivity : Activity() {
         if (isFinishing || isDestroyed || !isShowingCamera(source.cameraEntityId)) return
         if (!pendingActions.tryStart(action.entityId)) return
         actionButtons[action.entityId]?.let(::showPending)
-            ?: Toast.makeText(this, "${action.name} · Sending…", Toast.LENGTH_SHORT).show()
+            ?: Toast.makeText(this, getString(R.string.nativeSendingAction, action.name), Toast.LENGTH_SHORT).show()
         val appContext = applicationContext
         HomeAssistantAuth.ioExecutor.execute {
             val error = try {
@@ -390,7 +392,7 @@ class CallActivity : Activity() {
                 null
             } catch (e: Exception) {
                 Log.w("DoorbellCompanion", "Action ${action.entityId} failed: ${e.message}")
-                e.message ?: "Action failed"
+                e.userMessage(appContext, R.string.androidActionFailedNotice)
             }
             // Every open call screen listening on the shared tracker shows the result, see [actionFinished].
             pendingActions.finish(action.entityId, error)
@@ -512,7 +514,7 @@ class CallActivity : Activity() {
 
         doorbellName = adoptedRing?.doorbellName?.takeIf { it.isNotBlank() }
             ?: intent.getStringExtra("doorbell_name")?.takeIf { it.isNotBlank() }
-            ?: HomeAssistantAuth.prefs(this).getString("last_doorbell_name", "Doorbell") ?: "Doorbell"
+            ?: HomeAssistantAuth.prefs(this).getString("last_doorbell_name", null) ?: getString(R.string.nativeDoorbell)
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -569,9 +571,9 @@ class CallActivity : Activity() {
             }
             setPadding(14.dp(), 6.dp(), 14.dp(), 6.dp())
         }
-        setStatus("Connecting camera…")
+        setStatus(getString(R.string.nativeConnectingCamera))
         retryButton = Button(this).apply {
-            text = "Retry"
+            text = getString(R.string.nativeRetry)
             visibility = View.GONE
             setOnClickListener {
                 automaticRetryUsed = false
@@ -597,11 +599,11 @@ class CallActivity : Activity() {
             addView(retryButton)
         }
 
-        dismiss = CallButton(R.drawable.ic_call_end, "Decline", Color.parseColor("#E5383B")) { dismissCall() }
-        muteBtn = CallButton(R.drawable.ic_mic, "Mute", Color.argb(110, 255, 255, 255)) { toggleMute() }.apply {
+        dismiss = CallButton(R.drawable.ic_call_end, R.string.androidDecline, Color.parseColor("#E5383B")) { dismissCall() }
+        muteBtn = CallButton(R.drawable.ic_mic, R.string.nativeMute, Color.argb(110, 255, 255, 255)) { toggleMute() }.apply {
             visibility = View.GONE
         }
-        answer = CallButton(R.drawable.ic_call, "Answer", Color.parseColor("#2DB84D")) {
+        answer = CallButton(R.drawable.ic_call, R.string.androidAnswer, Color.parseColor("#2DB84D")) {
             if (answered) startAnsweredAudio() else answerCall()
         }
 
@@ -745,10 +747,10 @@ class CallActivity : Activity() {
         } else {
             answered = false
             title.text = doorbellName
-            setStatus("Connecting camera…")
+            setStatus(getString(R.string.nativeConnectingCamera))
             answer.visibility = View.VISIBLE
             muteBtn.visibility = View.GONE
-            dismiss.update(R.drawable.ic_call_end, "Decline")
+            dismiss.update(R.drawable.ic_call_end, R.string.androidDecline)
             releaseWebRtcView()
             startHomeAssistantCamera(incomingCamera)
         }
@@ -797,7 +799,7 @@ class CallActivity : Activity() {
             return
         }
         automaticRetryUsed = true
-        setStatus("Reconnecting camera…")
+        setStatus(getString(R.string.nativeReconnectingCamera))
         retryDeadline = SystemClock.elapsedRealtime() + 15_000
         main.postDelayed(retryWhenOnline, 1_000)
     }
@@ -806,13 +808,13 @@ class CallActivity : Activity() {
         callStart = SystemClock.elapsedRealtime()
         timing?.mark("camera_reconnect_start")
         retryButton.visibility = View.GONE
-        setStatus("Reconnecting camera…")
+        setStatus(getString(R.string.nativeReconnectingCamera))
         startHomeAssistantCamera(activeCameraEntityId, usePrewarm = false)
     }
 
     private fun startHomeAssistantCamera(intentCameraId: String?, usePrewarm: Boolean = true) {
         if (!HomeAssistantAuth.isConfigured(this)) {
-            setStatus("Connect Home Assistant first")
+            setStatus(getString(R.string.androidConnectFirst))
             return
         }
         val prefs = HomeAssistantAuth.prefs(this)
@@ -820,7 +822,7 @@ class CallActivity : Activity() {
             ?: prefs.getString("last_ha_camera", null)?.takeIf { it.isNotBlank() }
             ?: HomeAssistantAuth.resolveCameraForPush(this, emptyMap()).first
         if (entityId == null) {
-            setStatus("No doorbell camera selected in Home Assistant")
+            setStatus(getString(R.string.androidNoCameraSelected))
             return
         }
         activeCameraEntityId = entityId
@@ -849,7 +851,8 @@ class CallActivity : Activity() {
                     }.start()
                 }
                 updateMotion()
-                setStatus(String.format("Live · %.1f s", ms / 1000.0), live = true)
+                val seconds = String.format(resources.configuration.locales[0], "%.1f", ms / 1000.0)
+                setStatus(getString(R.string.androidLiveElapsed, seconds), live = true)
             }
         }, 0f)
         rendererInitialized = true
@@ -868,17 +871,15 @@ class CallActivity : Activity() {
                         track.addSink(remoteVideo)
                         updateMotion()
                         if (!firstFrameRendered && snapshotView.visibility != View.VISIBLE) {
-                            setStatus("Starting live video…")
+                            setStatus(getString(R.string.androidStartingVideo))
                         }
                     }
                 }
             },
-            statusListener = { message ->
+            statusListener = { status ->
                 runOnUiThread {
-                    val connected = message.startsWith("Connected")
-                    // Before answering, keep the "Live" label once video is up; still surface errors.
-                    if (isCurrent() && (!firstFrameRendered || answered || !connected)) {
-                        setStatus(message, live = connected)
+                    if (isCurrent() && status.shouldDisplay(firstFrameRendered, answered)) {
+                        setStatus(getString(status.label), live = status.connected)
                     }
                 }
             },
@@ -903,7 +904,7 @@ class CallActivity : Activity() {
                         timing?.mark("snapshot_rendered")
                         snapshotView.visibility = View.VISIBLE
                         Log.i("DoorbellCompanion", "HA snapshot after $ms ms")
-                        setStatus("Connecting live video…")
+                        setStatus(getString(R.string.androidConnectingVideo))
                     }
                 }
             },
@@ -945,7 +946,10 @@ class CallActivity : Activity() {
     }
 
     private fun updateMuteButton() {
-        muteBtn.update(if (muted) R.drawable.ic_mic_off else R.drawable.ic_mic, if (muted) "Unmute" else "Mute")
+        muteBtn.update(
+            if (muted) R.drawable.ic_mic_off else R.drawable.ic_mic,
+            if (muted) R.string.nativeUnmute else R.string.nativeMute,
+        )
     }
 
     override fun onStart() {
@@ -1000,7 +1004,7 @@ class CallActivity : Activity() {
         if (!answered) return
         showStatus()
         if (focus.playback == CallPlayback.OFF) {
-            answer.update(R.drawable.ic_call, "Retry audio")
+            answer.update(R.drawable.ic_call, R.string.androidRetryAudio)
             answer.visibility = View.VISIBLE
         } else {
             answer.visibility = View.GONE
@@ -1030,7 +1034,7 @@ class CallActivity : Activity() {
         val result = audio.requestAudioFocus(focusReq)
         if (result != AudioManager.AUDIOFOCUS_REQUEST_FAILED) audioFocusRequest = focusReq
         if (result == AudioManager.AUDIOFOCUS_REQUEST_DELAYED) {
-            Toast.makeText(this, "Waiting for call audio", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, R.string.androidWaitingForAudio, Toast.LENGTH_SHORT).show()
         }
         return result
     }
@@ -1111,8 +1115,8 @@ class CallActivity : Activity() {
             return
         }
         answer.visibility = View.GONE
-        dismiss.update(R.drawable.ic_call_end, "Cancel")
-        setStatus("Joining call…")
+        dismiss.update(R.drawable.ic_call_end, R.string.androidCancel)
+        setStatus(getString(R.string.androidJoiningCall))
         val call = restored ?: SharedCall(applicationContext, ring, camera, joining = true)
         sharedCall = call
         call.joinResult = { accepted ->
@@ -1131,7 +1135,7 @@ class CallActivity : Activity() {
     }
 
     private fun joinUnavailable() {
-        Toast.makeText(this, "This call is no longer available", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, R.string.nativeCallUnavailable, Toast.LENGTH_SHORT).show()
         finish()
     }
 
@@ -1178,7 +1182,7 @@ class CallActivity : Activity() {
         answerCamera()
         title.text = doorbellName
         muteBtn.visibility = if (haRemote?.isMicAttached() == true) View.VISIBLE else View.GONE
-        dismiss.update(R.drawable.ic_call_end, "Hang up")
+        dismiss.update(R.drawable.ic_call_end, R.string.androidHangUp)
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
