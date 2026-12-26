@@ -359,7 +359,7 @@ class CallActivity : Activity() {
     }
 
     private fun showPending(button: TextView) {
-        button.showStatus(getString(R.string.androidActionSending), "…")
+        button.showStatus(getString(R.string.nativeSending), "…")
         button.isEnabled = false
         button.alpha = 0.65f
     }
@@ -391,8 +391,8 @@ class CallActivity : Activity() {
                 HomeAssistantAuth.runAction(appContext, action.entityId, source)
                 null
             } catch (e: Exception) {
-                Log.w("DoorbellCompanion", "Action ${action.entityId} failed: ${e.message}")
-                e.userMessage(appContext, R.string.androidActionFailedNotice)
+                Log.w("DoorbellCompanion", "Action failed: ${e.javaClass.simpleName}")
+                e.userError(R.string.androidActionFailedNotice).text(appContext)
             }
             // Every open call screen listening on the shared tracker shows the result, see [actionFinished].
             pendingActions.finish(action.entityId, error)
@@ -795,7 +795,7 @@ class CallActivity : Activity() {
         if (snapshotView.drawable != null) snapshotView.visibility = View.VISIBLE
         closeCameraConnection()
         if (!failure.retryable || automaticRetryUsed) {
-            showCameraFailure(failure.message, canRetry = !failure.requiresSignIn)
+            showCameraFailure(getString(failure.label), canRetry = !failure.requiresSignIn)
             return
         }
         automaticRetryUsed = true
@@ -814,7 +814,7 @@ class CallActivity : Activity() {
 
     private fun startHomeAssistantCamera(intentCameraId: String?, usePrewarm: Boolean = true) {
         if (!HomeAssistantAuth.isConfigured(this)) {
-            setStatus(getString(R.string.androidConnectFirst))
+            setStatus(getString(R.string.nativeSignInFirst))
             return
         }
         val prefs = HomeAssistantAuth.prefs(this)
@@ -1115,7 +1115,7 @@ class CallActivity : Activity() {
             return
         }
         answer.visibility = View.GONE
-        dismiss.update(R.drawable.ic_call_end, R.string.androidCancel)
+        dismiss.update(R.drawable.ic_call_end, R.string.nativeCancel)
         setStatus(getString(R.string.androidJoiningCall))
         val call = restored ?: SharedCall(applicationContext, ring, camera, joining = true)
         sharedCall = call

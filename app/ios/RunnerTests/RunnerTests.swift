@@ -183,6 +183,16 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(message.contains("HTTP 403"))
   }
 
+  func testUserMessagesKeepRecoveryInstructionsAndHideRawErrorDetails() {
+    let diagnostic = NSError(domain: "Test", code: 1, userInfo: [NSLocalizedDescriptionKey: "Private URL"])
+    let cameraFailure = localized("nativeCameraFailed")
+    XCTAssertEqual(userMessage(for: diagnostic, fallback: cameraFailure), cameraFailure)
+    XCTAssertEqual(userMessage(for: HAHTTPError(status: 403)), localized("nativeHttpError", "403"))
+    XCTAssertTrue(userMessage(for: HAHTTPError(status: 403)).contains("403"))
+    XCTAssertEqual(userMessage(for: HAAuthRejectedError()), localized("nativeSignInAgain"))
+    XCTAssertEqual(userMessage(for: URLError(.notConnectedToInternet)), localized("nativeReachFailed"))
+  }
+
   func testPermissionExplanationsAreBundled() {
     for key in ["NSLocalNetworkUsageDescription", "NSCameraUsageDescription", "NSMicrophoneUsageDescription"] {
       let explanation = Bundle.main.localizedString(forKey: key, value: nil, table: "InfoPlist")

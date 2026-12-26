@@ -177,14 +177,14 @@ class HomeAssistantRemote(
     private val connectionTimeout = Runnable {
         schedule {
             if (!iceConnected && SystemClock.uptimeMillis() >= connectionDeadline) {
-                reportFailure(context.getString(R.string.nativeCameraTimeout), retryable = true)
+                reportFailure(R.string.nativeCameraTimeout, retryable = true)
             }
         }
     }
     private val mediaDisconnectTimeout = Runnable {
         schedule {
             if (iceState == PeerConnection.IceConnectionState.DISCONNECTED) {
-                reportFailure(context.getString(R.string.nativeCameraInterrupted), retryable = true)
+                reportFailure(R.string.nativeCameraInterrupted, retryable = true)
             }
         }
     }
@@ -247,11 +247,11 @@ class HomeAssistantRemote(
         } catch (_: Exception) {}
     }
 
-    data class Failure(val message: String, val retryable: Boolean, val requiresSignIn: Boolean)
+    data class Failure(val label: Int, val retryable: Boolean, val requiresSignIn: Boolean)
 
     enum class Status(val label: Int, val connected: Boolean = false) {
         CONNECTING(R.string.androidConnectingHomeAssistant),
-        NEEDS_SETUP(R.string.androidConnectFirst),
+        NEEDS_SETUP(R.string.nativeSignInFirst),
         CONNECTING_CAMERA(R.string.nativeConnectingCamera),
         ONE_WAY_AUDIO(R.string.androidOneWayAudio, connected = true),
         MIC_OFF(R.string.androidMicrophoneOff, connected = true),
@@ -270,9 +270,13 @@ class HomeAssistantRemote(
     }
 
     // Called on the connection executor. A prewarmed session can fail before the view attaches.
-    private fun reportFailure(message: String, retryable: Boolean = false, requiresSignIn: Boolean = false) {
+    private fun reportFailure(
+        label: Int = R.string.nativeCameraFailed,
+        retryable: Boolean = false,
+        requiresSignIn: Boolean = false,
+    ) {
         if (failure != null) return
-        val error = Failure(message, retryable, requiresSignIn)
+        val error = Failure(label, retryable, requiresSignIn)
         failure = error
         main.removeCallbacks(connectionTimeout)
         main.removeCallbacks(mediaDisconnectTimeout)
@@ -376,7 +380,7 @@ class HomeAssistantRemote(
             }
             schedule {
                 when {
-                    token == null -> reportFailure(context.getString(R.string.nativeRefreshSignInFailed), retryable = true)
+                    token == null -> reportFailure(R.string.nativeRefreshSignInFailed, retryable = true)
                     forceRefresh || racingSockets.isEmpty() -> {
                         armConnectionTimeout()
                         currentToken = token
@@ -392,7 +396,7 @@ class HomeAssistantRemote(
     }
 
     private fun reportSignInRequired() {
-        reportFailure(context.getString(R.string.nativeSignInAgain), requiresSignIn = true)
+        reportFailure(R.string.nativeSignInAgain, requiresSignIn = true)
     }
 
     /** Keeps cold WebRtcEngine initialization off `executor` so WebSocket auth is never blocked. */
@@ -408,7 +412,7 @@ class HomeAssistantRemote(
                     schedule { createPeerAndOffer(iceServers) }
                 } catch (e: Exception) {
                     Log.w("DoorbellCompanion", "WebRTC warmup failed: ${e.javaClass.simpleName}")
-                    schedule { reportFailure(context.getString(R.string.nativeStartWebRtcFailed)) }
+                    schedule { reportFailure() }
                 }
             }
         }
@@ -497,10 +501,10 @@ class HomeAssistantRemote(
         authRequiredSockets.remove(socket)
         if (!wsAuthed && racingSockets.isEmpty()) {
             if (connectionDeadline != Long.MAX_VALUE) {
-                reportFailure(context.getString(R.string.nativeReachFailed), retryable = true)
+                reportFailure(R.string.nativeReachFailed, retryable = true)
             }
         } else if (socket === ws && !remoteDescriptionSet) {
-            reportFailure(context.getString(R.string.androidConnectionLost), retryable = true)
+            reportFailure(R.string.nativeConnectionFailed, retryable = true)
         }
     }
 
@@ -605,10 +609,8 @@ class HomeAssistantRemote(
                             startPeerSetup(parseIceServers(iceArr?.toString()))
                         }
                     } else if (id == offerMsgId && !msg.optBoolean("success", true)) {
-                        val err = msg.optJSONObject("error")?.optNonBlankString("message")
-                            ?: context.getString(R.string.androidOfferRejected)
-                        Log.w("DoorbellCompanion", "HA offer failed: $err")
-                        if (!iceConnected) reportFailure(err)
+                        Log.w("DoorbellCompanion", "HA rejected WebRTC offer")
+                        if (!iceConnected) reportFailure()
                     }
                 }
                 "event" -> {
@@ -638,8 +640,8 @@ class HomeAssistantRemote(
                                         }
                                     }
                                     override fun onSetFailure(error: String) {
-                                        Log.w("DoorbellCompanion", "HA setRemoteDescription failed: $error")
-                                        schedule { reportFailure(context.getString(R.string.androidNegotiationFailed)) }
+                                        Log.w("DoorbellCompanion", "HA setRemoteDescription failed")
+                                        schedule { reportFailure() }
                                     }
                                 }, SessionDescription(SessionDescription.Type.ANSWER, sdp))
                             }
@@ -659,10 +661,9 @@ class HomeAssistantRemote(
                             }
                         }
                         "error" -> {
-                            val errMsg = ev.optString("message", context.getString(R.string.androidStreamError))
-                            Log.w("DoorbellCompanion", "HA WebRTC event error: $errMsg")
+                            Log.w("DoorbellCompanion", "HA reported a WebRTC stream error")
                             // Once media is connected, ICE decides when the peer must be replaced.
-                            if (!iceConnected) reportFailure(errMsg)
+                            if (!iceConnected) reportFailure()
                         }
                     }
                 }
@@ -701,7 +702,7 @@ class HomeAssistantRemote(
                                 main.postDelayed(mediaDisconnectTimeout, 2_000)
                             PeerConnection.IceConnectionState.FAILED -> {
                                 timing?.mark("ice_failed")
-                                reportFailure(context.getString(R.string.nativeMediaConnectionFailed), retryable = true)
+                                reportFailure(retryable = true)
                             }
                             else -> Unit
                         }
@@ -798,17 +799,17 @@ class HomeAssistantRemote(
                             }
                         }
                         override fun onSetFailure(error: String) {
-                            schedule { reportFailure(context.getString(R.string.androidPrepareOfferFailed)) }
+                            schedule { reportFailure() }
                         }
                     }, offer)
                 }
                 override fun onCreateFailure(error: String) {
-                    schedule { reportFailure(context.getString(R.string.androidCreateOfferFailed)) }
+                    schedule { reportFailure() }
                 }
             }, MediaConstraints())
         } catch (e: Exception) {
             Log.w("DoorbellCompanion", "HA PeerConnection setup failed: ${e.javaClass.simpleName}")
-            reportFailure(context.getString(R.string.nativeStartWebRtcFailed))
+            reportFailure()
         }
     }
 

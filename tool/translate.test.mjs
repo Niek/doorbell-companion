@@ -39,17 +39,38 @@ test('adding a language and changing one message translates only what is needed'
   await run({ check: true });
 });
 
-test('manual edits survive sync and require review if their English context changes', async t => {
+test('only changed English wording prompts a review of manual edits', async t => {
   const { run, read, save, calls } = fixture(t);
   await run({ add: ['nl'] });
   save('nl', { ...read('nl'), nativeMute: 'Dempen' });
   await assert.rejects(run({ check: true }), /strings.xml/);
   await run();
   save('en', { ...read('en'), '@nativeMute': { description: 'Mute the microphone' } });
+  await run({ check: true });
+  await assert.rejects(run({ keep: ['nl:nativeMute'] }), /No matching/);
+  save('en', { ...read('en'), nativeMute: 'Mute microphone' });
   await assert.rejects(run(), /nl:nativeMute/);
   await run({ keep: ['nl:nativeMute'] });
   await run({ check: true });
   assert.equal(read('nl').nativeMute, 'Dempen');
+  assert.equal(calls.length, 1);
+});
+
+test('unknown keys and manually edited translations cannot be silently deleted', async t => {
+  const { run, read, save, calls } = fixture(t);
+  await run({ add: ['nl'] });
+  const nl = read('nl');
+  save('nl', { ...nl, typo: 'Behouden' });
+  await assert.rejects(run(), /nl:typo/);
+  assert.equal(read('nl').typo, 'Behouden');
+  const en = read('en');
+  delete en.viewLive;
+  save('en', en);
+  save('nl', { ...nl, viewLive: 'Live kijken' });
+  await assert.rejects(run(), /nl:viewLive/);
+  save('nl', nl);
+  await run();
+  assert.equal(read('nl').viewLive, undefined);
   assert.equal(calls.length, 1);
 });
 
@@ -71,13 +92,14 @@ test('a malformed batch or API failure leaves every language untouched', async t
 test('native catalogues preserve argument order, percent signs, quotes and platform boundaries', () => {
   const en = {
     viewLive: 'View', nativeResult: '{name}: {result}', androidOnly: 'Android',
-    iosOnly: 'iOS', iosNSCameraUsageDescription: 'Camera permission',
+    androidPercent: '50% today, 100% tomorrow', iosOnly: 'iOS', iosNSCameraUsageDescription: 'Camera permission',
   };
   const fr = { ...en, nativeResult: '100% {result} & "{name}" <ici>', androidOnly: "L'appel" };
   const files = nativeResources({ en, fr });
   const xml = files['android/app/src/main/res/values-fr/strings.xml'];
   assert.ok(xml.includes('100%% %2$s &amp; \\"%1$s\\" &lt;ici&gt;'));
   assert.ok(xml.includes("L\\'appel"));
+  assert.ok(xml.includes('name="androidPercent" formatted="false">50% today, 100% tomorrow</string>'));
   assert.doesNotMatch(xml, /iosOnly|viewLive/);
   const local = JSON.parse(files['ios/Runner/Localizable.xcstrings']).strings;
   assert.deepEqual(Object.keys(local), ['nativeResult', 'iosOnly']);
@@ -89,17 +111,31 @@ test('native catalogues preserve argument order, percent signs, quotes and platf
   assert.throws(() => validateMessage('test', '{name}', '{name'), /simple/);
 });
 
-test('all Swift lookups have bundled keys, including calls before Flutter starts', () => {
+test('Swift lookups match bundled keys and their argument counts', () => {
   // Unlike R.string and generated Dart getters, a misspelled Swift string still compiles.
   const runner = new URL('../app/ios/Runner/', import.meta.url);
   const read = file => readFileSync(new URL(file, runner), 'utf8');
   const { strings } = JSON.parse(read('Localizable.xcstrings'));
-  const used = new Set();
+  const en = JSON.parse(read('../../lib/l10n/app_en.arb'));
   for (const file of readdirSync(runner).filter(name => name.endsWith('.swift'))) {
-    for (const [, key] of read(file).matchAll(/\blocalized\("([\w]+)"/g)) {
-      used.add(key);
+    const source = read(file);
+    // Arguments are identifiers, property accesses or a simple conversion like String(status).
+    const calls = [...source.matchAll(/\blocalized\("(\w+)"((?:[^()]|\([^()]*\))*)\)/g)];
+    assert.equal(calls.length, source.match(/\blocalized\("/g)?.length ?? 0, file);
+    for (const [, key, args] of calls) {
       assert.ok(Object.hasOwn(strings, key), `${file}: ${key}`);
+      const placeholders = new Set(en[key].match(/\{\w+\}/g));
+      assert.equal(args.split(',').length - 1, placeholders.size, `${file}: ${key}`);
     }
   }
-  assert.ok(used.size > 0);
+});
+
+test('iOS permission fallback text matches the English catalogue', () => {
+  const runner = new URL('../app/ios/Runner/', import.meta.url);
+  const plist = readFileSync(new URL('Info.plist', runner), 'utf8');
+  const { strings } = JSON.parse(readFileSync(new URL('InfoPlist.xcstrings', runner), 'utf8'));
+  for (const [key, { localizations }] of Object.entries(strings)) {
+    const fallback = new RegExp(`<key>${key}</key>\\s*<string>(.*?)</string>`).exec(plist);
+    assert.equal(fallback?.[1], localizations.en.stringUnit.value.replaceAll('&', '&amp;').replaceAll('<', '&lt;'), key);
+  }
 });

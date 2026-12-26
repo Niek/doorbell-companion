@@ -30,16 +30,25 @@ function android(text) {
 }
 
 function catalog(keys, bundles, info) {
-  const strings = {};
-  for (const key of keys) {
-    const localizations = {};
-    for (const [locale, bundle] of Object.entries(bundles)) {
+  // One line per locale so a wording change produces a one-line diff.
+  const strings = keys.map(key => {
+    const localizations = Object.entries(bundles).map(([locale, bundle]) => {
       const value = format(bundles.en[key], bundle[key], '@');
-      localizations[locale] = { stringUnit: { state: 'translated', value } };
-    }
-    strings[info ? key.slice(3) : key] = { extractionState: 'manual', localizations };
-  }
-  return JSON.stringify({sourceLanguage: 'en', strings, version: '1.0'}, null, 2) + '\n';
+      return `      "${locale}": ${JSON.stringify({ stringUnit: { state: 'translated', value } })}`;
+    });
+    const name = info ? key.slice(3) : key;
+    return `    "${name}": {"extractionState": "manual", "localizations": {
+${localizations.join(',\n')}
+    }}`;
+  });
+  return `{
+  "sourceLanguage": "en",
+  "strings": {
+${strings.join(',\n')}
+  },
+  "version": "1.0"
+}
+`;
 }
 
 export function nativeResources(bundles) {
@@ -57,7 +66,8 @@ export function nativeResources(bundles) {
     const folder = lang === 'en' ? 'values' : `values-${lang}`;
     files[`${res}/${folder}/strings.xml`] = xml + '<resources>\n' + androidKeys.map(key => {
       const value = android(format(bundles.en[key], bundle[key], 's'));
-      return `    <string name="${key}">${value}</string>\n`;
+      const literal = value.includes('%') && !variables(bundles.en[key]).length;
+      return `    <string name="${key}"${literal ? ' formatted="false"' : ''}>${value}</string>\n`;
     }).join('') + '</resources>\n';
   }
   files['ios/Runner/Localizable.xcstrings'] = catalog(iosKeys.filter(key => !info(key)), bundles, false);

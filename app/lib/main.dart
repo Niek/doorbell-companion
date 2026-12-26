@@ -29,7 +29,7 @@ class DoorbellItem {
   final String name;
   final bool enabled;
 
-  String displayName(AppLocalizations l10n) => name.isEmpty ? l10n.doorbell : name;
+  String displayName(AppLocalizations l10n) => name.isEmpty ? l10n.nativeDoorbell : name;
 
   /// Home Assistant entities shown as buttons during calls from this doorbell.
   final List<String> actionEntityIds;
@@ -412,7 +412,7 @@ class DoorbellCompanionController extends ChangeNotifier {
       case 'onOAuthError':
         oauthProgress = null;
         final message = call.arguments as String?;
-        oauthError = (l10n) => message ?? l10n.connectionFailed;
+        oauthError = (l10n) => message ?? l10n.nativeConnectionFailed;
         _discoveryActive = false;
         startDiscovery();
         notifyListeners();
@@ -450,7 +450,7 @@ class DoorbellCompanionController extends ChangeNotifier {
       await _channel.invokeMethod('startOAuth', {'url': url});
     } on PlatformException catch (e) {
       oauthProgress = null;
-      oauthError = (l10n) => e.message ?? l10n.invalidUrl;
+      oauthError = (l10n) => e.message ?? l10n.nativeInvalidUrl;
       notifyListeners();
     }
   }
@@ -463,56 +463,37 @@ class DoorbellCompanionController extends ChangeNotifier {
     } catch (_) {}
   }
 
-  Future<AppMessage?> setDoorbellEnabled(String cameraEntityId, bool enabled) async {
+  Future<AppMessage?> _updateStatus(String method, Map<String, Object?> arguments, AppMessage fallback) async {
     try {
-      final raw = await _channel.invokeMethod<Map<Object?, Object?>>('setDoorbellEnabled', {
-        'cameraEntityId': cameraEntityId,
-        'enabled': enabled,
-      });
+      final raw = await _channel.invokeMapMethod<Object?, Object?>(method, arguments);
       if (raw != null) _applyStatus(raw);
       return null;
     } on PlatformException catch (e) {
-      return (AppLocalizations l10n) => e.message ?? l10n.updateDoorbellFailed;
+      return (AppLocalizations l10n) => e.message ?? fallback(l10n);
     }
   }
 
-  Future<AppMessage?> setActionOptions(String entityId, {String? icon, bool lockScreen = false}) async {
-    try {
-      final raw = await _channel.invokeMethod<Map<Object?, Object?>>('setActionOptions', {
-        'entityId': entityId,
-        'icon': icon,
-        'lockScreen': lockScreen,
-      });
-      if (raw != null) _applyStatus(raw);
-      return null;
-    } on PlatformException catch (e) {
-      return (AppLocalizations l10n) => e.message ?? l10n.saveActionSettingsFailed;
-    }
-  }
+  Future<AppMessage?> setDoorbellEnabled(String cameraEntityId, bool enabled) => _updateStatus(
+    'setDoorbellEnabled',
+    {'cameraEntityId': cameraEntityId, 'enabled': enabled},
+    (l10n) => l10n.updateDoorbellFailed,
+  );
+
+  Future<AppMessage?> setActionOptions(String entityId, {String? icon, bool lockScreen = false}) => _updateStatus(
+    'setActionOptions',
+    {'entityId': entityId, 'icon': icon, 'lockScreen': lockScreen},
+    (l10n) => l10n.saveActionSettingsFailed,
+  );
 
   /// Sets the call-screen actions for one doorbell, or for all doorbells when [cameraEntityId] is null.
-  Future<AppMessage?> setDoorbellActions(String? cameraEntityId, List<String> actionEntityIds) async {
-    try {
-      final raw = await _channel.invokeMethod<Map<Object?, Object?>>('setDoorbellActions', {
-        'cameraEntityId': cameraEntityId ?? '',
-        'actionEntityIds': actionEntityIds,
-      });
-      if (raw != null) _applyStatus(raw);
-      return null;
-    } on PlatformException catch (e) {
-      return (AppLocalizations l10n) => e.message ?? l10n.updateActionsFailed;
-    }
-  }
+  Future<AppMessage?> setDoorbellActions(String? cameraEntityId, List<String> actionEntityIds) => _updateStatus(
+    'setDoorbellActions',
+    {'cameraEntityId': cameraEntityId ?? '', 'actionEntityIds': actionEntityIds},
+    (l10n) => l10n.updateActionsFailed,
+  );
 
-  Future<AppMessage?> setFollowMotion(bool enabled) async {
-    try {
-      final raw = await _channel.invokeMapMethod<Object?, Object?>('setFollowMotion', {'enabled': enabled});
-      if (raw != null) _applyStatus(raw);
-      return null;
-    } on PlatformException catch (e) {
-      return (AppLocalizations l10n) => e.message ?? l10n.updateVideoFailed;
-    }
-  }
+  Future<AppMessage?> setFollowMotion(bool enabled) =>
+      _updateStatus('setFollowMotion', {'enabled': enabled}, (l10n) => l10n.updateVideoFailed);
 
   Future<AppMessage?> refreshDoorbells() async {
     refreshing = true;
@@ -522,7 +503,7 @@ class DoorbellCompanionController extends ChangeNotifier {
       if (raw != null) _applyStatus(raw);
       return null;
     } on PlatformException catch (e) {
-      return (AppLocalizations l10n) => e.message ?? l10n.refreshDoorbellsFailed;
+      return (AppLocalizations l10n) => e.message ?? l10n.nativeRefreshDoorbellsFailed;
     } finally {
       refreshing = false;
       notifyListeners();
@@ -547,7 +528,7 @@ class DoorbellCompanionController extends ChangeNotifier {
       }
       return null;
     } on PlatformException catch (e) {
-      return (AppLocalizations l10n) => e.message ?? l10n.disconnectFailed;
+      return (AppLocalizations l10n) => e.message ?? l10n.nativeDisconnectFailed;
     } finally {
       disconnecting = false;
       notifyListeners();
@@ -578,7 +559,7 @@ class DoorbellCompanionController extends ChangeNotifier {
       await _channel.invokeMethod('testRemotePush', {'camera': camera});
       return null;
     } on PlatformException catch (e) {
-      return (AppLocalizations l10n) => e.message ?? l10n.testRingFailed;
+      return (AppLocalizations l10n) => e.message ?? l10n.nativeTestRingFailed;
     } finally {
       countdown.cancel();
       testPushCamera = null;
@@ -862,7 +843,7 @@ class _OnboardingBody extends StatelessWidget {
               const SizedBox(height: 16),
               TextButton(
                 onPressed: controller.cancelOAuth,
-                child: Text(l10n.cancel),
+                child: Text(l10n.nativeCancel),
               ),
             ],
           ),
@@ -1122,7 +1103,7 @@ class _DoorbellCard extends StatelessWidget {
       icon: const Icon(Icons.notifications_active_outlined),
       label: Text(switch (countdown) {
         null => l10n.testRing,
-        0 => l10n.sending,
+        0 => l10n.nativeSending,
         final seconds => l10n.ringCountdown(seconds),
       }),
     );
@@ -1351,7 +1332,7 @@ class _ActionPickerPageState extends State<ActionPickerPage> {
         ),
         actions: [
           TextButton(onPressed: () => Navigator.of(ctx).pop(''), child: Text(l10n.defaultIcon)),
-          TextButton(onPressed: () => Navigator.of(ctx).pop(), child: Text(l10n.cancel)),
+          TextButton(onPressed: () => Navigator.of(ctx).pop(), child: Text(l10n.nativeCancel)),
         ],
       ),
     );
@@ -1581,7 +1562,7 @@ class SettingsScreen extends StatelessWidget {
           actions: [
             TextButton(
               onPressed: () => Navigator.of(ctx).pop(false),
-              child: Text(l10n.cancel),
+              child: Text(l10n.nativeCancel),
             ),
             FilledButton(
               style: FilledButton.styleFrom(
@@ -1614,7 +1595,7 @@ class SettingsScreen extends StatelessWidget {
           actions: [
             TextButton(
               onPressed: () => Navigator.of(ctx).pop(false),
-              child: Text(l10n.cancel),
+              child: Text(l10n.nativeCancel),
             ),
             FilledButton(
               style: FilledButton.styleFrom(

@@ -65,7 +65,7 @@ export async function sync({ app = root, check = false, add = [], keep = [], tra
   for (const key of keys) {
     if (!/^[a-z][a-zA-Z0-9]*$/.test(key)) throw Error(`Invalid key: ${key}`);
     validateMessage(key, en[key], en[key]);
-    current[key] = { en: digest(JSON.stringify([en[key], en['@' + key]])) };
+    current[key] = { en: digest(en[key]) };
   }
 
   const targets = new Set(readdirSync(join(app, dir)).filter(f => f.endsWith('.arb'))
@@ -75,11 +75,20 @@ export async function sync({ app = root, check = false, add = [], keep = [], tra
   const bundles = { en };
   const pending = new Map();
   const conflicts = [];
+  const unused = new Set(keep);
   for (const lang of [...targets].sort()) {
     if (!/^[a-z]{2}$/.test(lang) || lang === 'en' || !languages.of(lang)) {
       throw Error(`Expected a two-letter target language: ${lang}`);
     }
     const old = JSON.parse(read(arb(lang)) || '{}');
+    if (old['@@locale'] && old['@@locale'] !== lang) throw Error(`Wrong locale in ${arb(lang)}`);
+    // Only prune removed messages if the translation is still machine-generated.
+    for (const key of Object.keys(old)) {
+      if (key === '@@locale' || Object.hasOwn(current, key)) continue;
+      if (typeof old[key] !== 'string' || digest(old[key]) !== previous[key]?.[lang]) {
+        throw Error(`Unknown or manually edited key ${lang}:${key}. Review it before removing it.`);
+      }
+    }
     const bundle = bundles[lang] = { '@@locale': lang };
     const todo = [];
     for (const key of keys) {
@@ -87,7 +96,7 @@ export async function sync({ app = root, check = false, add = [], keep = [], tra
       const baseline = previous[key]?.[lang];
       const changed = current[key].en !== previous[key]?.en;
       const edited = old[key] !== undefined && digest(old[key]) !== baseline;
-      if (changed && edited && !keep.includes(`${lang}:${key}`)) {
+      if (changed && edited && !unused.delete(`${lang}:${key}`)) {
         conflicts.push(`${lang}:${key}`);
         continue;
       }
@@ -102,6 +111,7 @@ export async function sync({ app = root, check = false, add = [], keep = [], tra
     if (todo.length) pending.set(lang, todo);
   }
   if (conflicts.length) throw Error('English changed under manual edits. Review and pass --keep LANG:KEY or remove the translation to regenerate: ' + conflicts.join(', '));
+  if (unused.size) throw Error('No matching manual edits for --keep ' + [...unused].join(', '));
   if (check && pending.size) throw Error('Missing or outdated translations: ' +
     [...pending].map(([lang, todo]) => lang + ': ' + todo.join(', ')).join('\n'));
 

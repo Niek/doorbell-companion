@@ -92,7 +92,7 @@ import UserNotifications
           await syncTask?.value
           if let pushSetupError { throw DoorbellCompanionError(pushSetupError) }
           result(status())
-        } catch { result(flutterError(error)) }
+        } catch { result(flutterError(error, fallback: localized("nativeRefreshDoorbellsFailed"))) }
       }
     case "setFollowMotion":
       UserDefaults.standard.set(arguments["enabled"] as? Bool == true, forKey: "followMotion")
@@ -144,7 +144,7 @@ import UserNotifications
             pushSetupError = localized("nativeFinishSignOut")
             publishStatus()
           }
-          result(flutterError(error))
+          result(flutterError(error, fallback: localized("nativeDisconnectFailed")))
         }
       }
     case "getDoorbellPreview":
@@ -212,7 +212,7 @@ import UserNotifications
         try Task.checkCancellation()
         try await home.testPush(bell: bell)
         result(nil)
-      } catch { result(flutterError(error)) }
+      } catch { result(flutterError(error, fallback: localized("nativeTestRingFailed"))) }
     }
   }
 
@@ -271,7 +271,7 @@ import UserNotifications
         pushSetupError = nil
       } catch {
         pushReady = false
-        pushSetupError = error.localizedDescription
+        pushSetupError = userMessage(for: error, fallback: localized("nativeSetupFailed"))
       }
       publishStatus()
     }
@@ -307,7 +307,7 @@ import UserNotifications
           if (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin {
             self.channel?.invokeMethod("onOAuthCancelled", arguments: nil)
           } else {
-            self.channel?.invokeMethod("onOAuthError", arguments: error.localizedDescription)
+            self.channel?.invokeMethod("onOAuthError", arguments: localized("nativeSignInFailed"))
           }
           return
         }
@@ -315,7 +315,7 @@ import UserNotifications
         guard parameters?.host == "auth-callback",
               parameters?.queryItems?.first(where: { $0.name == "state" })?.value == state,
               let code = parameters?.queryItems?.first(where: { $0.name == "code" })?.value else {
-          self.channel?.invokeMethod("onOAuthError", arguments: localized("iosInvalidSignInResponse"))
+          self.channel?.invokeMethod("onOAuthError", arguments: localized("nativeSignInFailed"))
           return
         }
         await self.finishAuthentication(at: endpoint, code: code, verifier: verifier)
@@ -326,7 +326,7 @@ import UserNotifications
     guard session.start() else {
       authentication = nil
       oauthState = nil
-      throw DoorbellCompanionError(localized("iosOpenSignInFailed"))
+      throw DoorbellCompanionError(localized("nativeSignInFailed"))
     }
   }
 
@@ -336,14 +336,14 @@ import UserNotifications
     do {
       try await home.signIn(at: endpoint, with: code, verifier: verifier)
     } catch {
-      channel?.invokeMethod("onOAuthError", arguments: error.localizedDescription)
+      channel?.invokeMethod("onOAuthError", arguments: userMessage(for: error, fallback: localized("nativeSignInFailed")))
       return
     }
     home.saveLocalURL(discoveredLocalURL)
     discovery.stop()
     pushSetupError = nil
     do { try await home.refreshDoorbells() }
-    catch { pushSetupError = error.localizedDescription }
+    catch { pushSetupError = userMessage(for: error, fallback: localized("nativeSetupFailed")) }
     channel?.invokeMethod("onOAuthComplete", arguments: status())
     if home.doorbells.contains(where: \.talkback),
        AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
@@ -386,8 +386,8 @@ import UserNotifications
     }
   }
 
-  private func flutterError(_ error: Error) -> FlutterError {
-    FlutterError(code: "DOORBELL_COMPANION_IOS", message: error.localizedDescription, details: nil)
+  private func flutterError(_ error: Error, fallback: String? = nil) -> FlutterError {
+    FlutterError(code: "DOORBELL_COMPANION_IOS", message: userMessage(for: error, fallback: fallback), details: nil)
   }
 }
 

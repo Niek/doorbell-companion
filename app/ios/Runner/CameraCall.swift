@@ -80,11 +80,11 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
         try await self.connect(attempt: current)
       } catch {
         guard !Task.isCancelled, self.attempt == current else { return }
-        NSLog("Doorbell Companion camera: %@", error.localizedDescription)
+        NSLog("Doorbell Companion camera: %@ (%ld)", String(describing: type(of: error)), (error as NSError).code)
         // ICE drives teardown when an established peer loses media connectivity.
         guard !self.iceConnected else { return }
         let requiresSignIn = error is HARefreshRejectedError || error is HAAuthRejectedError
-        self.connectionFailed(requiresSignIn ? localized("nativeSignInAgain") : error.localizedDescription,
+        self.connectionFailed(userMessage(for: error, fallback: localized("nativeCameraFailed")),
                               retryable: Self.isConnectionError(error), requiresSignIn: requiresSignIn)
       }
     }
@@ -172,7 +172,7 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
     let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
     guard let connection = Self.factory.peerConnection(with: configuration, constraints: constraints,
                                                         delegate: self) else {
-      throw DoorbellCompanionError(localized("nativeStartWebRtcFailed"))
+      throw DoorbellCompanionError(localized("nativeCameraFailed"))
     }
     self.connection = connection
     let video = RTCRtpTransceiverInit()
@@ -325,7 +325,7 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
       }
       guard msgID == offerID else { continue }
       if message["type"] as? String == "result" && message["success"] as? Bool == false {
-        try handleSignalingError(DoorbellCompanionError(localized("iosOfferRejected")))
+        try handleSignalingError(DoorbellCompanionError(localized("nativeCameraFailed")))
       }
       guard let event = message["event"] as? JSON else { continue }
       switch event["type"] as? String {
@@ -364,7 +364,7 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
           remoteCandidates.append(candidate)
         }
       case "error":
-        try handleSignalingError(DoorbellCompanionError(event["message"] as? String ?? localized("iosWebRtcError")))
+        try handleSignalingError(DoorbellCompanionError(localized("nativeCameraFailed")))
       default:
         break
       }
@@ -391,7 +391,7 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
 
   private func handleSignalingError(_ error: Error) throws {
     guard iceConnected else { throw error }
-    NSLog("Doorbell Companion camera: %@", error.localizedDescription)
+    NSLog("Doorbell Companion camera: %@ (%ld)", String(describing: type(of: error)), (error as NSError).code)
   }
 
   private func sendCandidate(_ candidate: RTCIceCandidate) async throws {
@@ -579,7 +579,7 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
         self.iceConnected = true
         self.connectionTimeout?.cancel()
         self.connectionTimeout = nil
-        self.status = localized("nativeLive")
+        self.status = localized("iosLive")
         self.mark("ice_connected")
       case .disconnected:
         self.disconnectTimeout = Task { [weak self] in
@@ -589,7 +589,7 @@ final class CameraCall: NSObject, RTCPeerConnectionDelegate {
         }
         return
       case .failed:
-        self.connectionFailed(localized("nativeMediaConnectionFailed"), retryable: true)
+        self.connectionFailed(localized("nativeCameraFailed"), retryable: true)
         return
       default:
         return
@@ -914,7 +914,7 @@ final class CameraCallViewController: UIViewController, RTCVideoViewDelegate {
         try await call.run(action)
         showActionMessage(localized("iosActionDone", action.name))
       } catch {
-        showActionMessage(localized("iosActionFailed", action.name, error.localizedDescription))
+        showActionMessage(localized("iosActionFailed", action.name, userMessage(for: error)))
       }
       pendingActions.remove(action.entityId)
       updateShortcuts()
