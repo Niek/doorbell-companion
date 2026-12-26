@@ -42,11 +42,11 @@ class SignInActivity : Activity() {
         }
         val toolbar = Toolbar(this)
         setActionBar(toolbar)
-        title = "Sign in to Home Assistant"
+        title = getString(R.string.androidSignIn)
         actionBar?.apply {
             subtitle = Uri.parse(url).encodedAuthority
             setDisplayHomeAsUpEnabled(true)
-            setHomeActionContentDescription("Cancel sign-in")
+            setHomeActionContentDescription(getString(R.string.androidCancelSignIn))
         }
 
         webView = WebView(this).apply {

@@ -30,7 +30,7 @@ class MainActivity : FlutterActivity() {
     private var passiveLanProbe: HomeAssistantDiscovery? = null
     private val discoveredInternalUrls = mutableMapOf<String, String>()
     private var pushReady = false
-    private var pushError: String? = null
+    private var pushError: DoorbellError? = null
     private val random = SecureRandom()
     private val base64Url = Base64.getUrlEncoder().withoutPadding()
     private val hostedOAuth by lazy { getSharedPreferences("pending_hosted_oauth", MODE_PRIVATE) }
@@ -40,7 +40,7 @@ class MainActivity : FlutterActivity() {
         pushReady = HomeAssistantAuth.isPushSynced(this)
         if (HomeAssistantAuth.isPendingDisconnect(this)) {
             pushReady = false
-            pushError = "Run Disconnect again to finish signing out of Home Assistant"
+            pushError = DoorbellError(R.string.nativeFinishSignOut)
         }
         if (savedInstanceState == null) {
             handleDeepLink(intent)
@@ -156,11 +156,11 @@ class MainActivity : FlutterActivity() {
                     }
                 }
             } catch (e: Exception) {
-                Log.w("DoorbellCompanion", "Push sync error: ${e.message}")
+                Log.w("DoorbellCompanion", "Push sync error: ${e.javaClass.simpleName}")
                 main.post {
                     if (!isDestroyed) {
                         pushReady = false
-                        pushError = e.message ?: "Could not register for doorbell calls"
+                        pushError = e.userError(R.string.nativeRegistrationFailed)
                         pushStatusToFlutter()
                     }
                 }
@@ -175,9 +175,9 @@ class MainActivity : FlutterActivity() {
         FirebaseMessaging.getInstance().token
             .addOnSuccessListener { saveToken(it) }
             .addOnFailureListener { e ->
-                Log.w("DoorbellCompanion", "FCM token fetch failed: ${e.message}")
+                Log.w("DoorbellCompanion", "FCM token fetch failed: ${e.javaClass.simpleName}")
                 if (HomeAssistantAuth.isConfigured(this) && !pushReady) {
-                    pushError = e.message ?: "Could not get push token"
+                    pushError = DoorbellError(R.string.nativeRegistrationFailed)
                     pushStatusToFlutter()
                 }
             }
@@ -187,7 +187,7 @@ class MainActivity : FlutterActivity() {
                 try {
                     HomeAssistantAuth.discoverDoorbellsAndWarmup(applicationContext)
                 } catch (e: Exception) {
-                    Log.w("DoorbellCompanion", "Doorbell discovery on launch failed: ${e.message}")
+                    Log.w("DoorbellCompanion", "Doorbell discovery on launch failed: ${e.javaClass.simpleName}")
                 }
                 main.post {
                     if (!isDestroyed) {
@@ -213,7 +213,7 @@ class MainActivity : FlutterActivity() {
                     val rawUrl = call.argument<String>("url")?.trim().orEmpty()
                     val validUrl = HomeAssistantAuth.validateBaseUrl(rawUrl)
                     if (validUrl == null) {
-                        result.error("INVALID_URL", "Enter a valid http:// or https:// Home Assistant URL", null)
+                        result.error("INVALID_URL", getString(R.string.nativeInvalidUrl), null)
                     } else {
                         startSignIn(validUrl)
                         result.success(null)
@@ -243,9 +243,10 @@ class MainActivity : FlutterActivity() {
                             main.post {
                                 if (!isDestroyed) {
                                     pushReady = false
-                                    pushError = e.message ?: "Could not refresh"
+                                    val failure = e.userError(R.string.nativeRefreshDoorbellsFailed)
+                                    pushError = failure
                                     pushStatusToFlutter()
-                                    result.error("REFRESH_FAILED", e.message ?: "Could not refresh", null)
+                                    result.error("REFRESH_FAILED", failure.text(this), null)
                                 }
                             }
                         }
@@ -312,10 +313,11 @@ class MainActivity : FlutterActivity() {
                                 if (!isDestroyed) {
                                     if (HomeAssistantAuth.isPendingDisconnect(this)) {
                                         pushReady = false
-                                        pushError = "Run Disconnect again to finish signing out of Home Assistant"
+                                        pushError = DoorbellError(R.string.nativeFinishSignOut)
                                         pushStatusToFlutter()
                                     }
-                                    result.error("DISCONNECT_FAILED", e.message ?: "Could not disconnect", null)
+                                    val failure = e.userError(R.string.nativeDisconnectFailed)
+                                    result.error("DISCONNECT_FAILED", failure.text(this), null)
                                 }
                             }
                         }
@@ -361,10 +363,11 @@ class MainActivity : FlutterActivity() {
                                 HomeAssistantAuth.sendTestPushViaHa(applicationContext, camera)
                                 main.post { if (!isDestroyed) result.success(null) }
                             } catch (e: Exception) {
-                                Log.w("DoorbellCompanion", "Remote test push failed: ${e.message}")
+                                Log.w("DoorbellCompanion", "Remote test push failed: ${e.javaClass.simpleName}")
                                 main.post {
                                     if (!isDestroyed) {
-                                        result.error("TEST_PUSH_FAILED", e.message ?: "Could not send the test call", null)
+                                        val failure = e.userError(R.string.nativeTestRingFailed)
+                                        result.error("TEST_PUSH_FAILED", failure.text(this), null)
                                     }
                                 }
                             }
@@ -490,7 +493,7 @@ class MainActivity : FlutterActivity() {
             "pushReady" to pushReady,
             "ringtone" to RingNotification.ringtoneTitle(this),
         )
-        pushError?.let { map["pushError"] = it }
+        pushError?.let { map["pushError"] = it.text(this) }
         return map
     }
 
@@ -590,7 +593,7 @@ class MainActivity : FlutterActivity() {
         if (!valid) {
             cancelPendingOAuth()
             startMdnsDiscovery()
-            channel?.invokeMethod("onOAuthError", "Sign-in expired. Please try again.")
+            channel?.invokeMethod("onOAuthError", getString(R.string.androidSignInExpired))
             return
         }
         completeOAuthCode(uri!!.getQueryParameter("code"), url!!, verifier!!)
@@ -599,27 +602,27 @@ class MainActivity : FlutterActivity() {
     private fun completeOAuthCode(code: String?, baseUrl: String, verifier: String) {
         cancelPendingOAuth()
         if (code.isNullOrBlank()) {
-            channel?.invokeMethod("onOAuthError", "Sign-in was cancelled")
+            channel?.invokeMethod("onOAuthError", getString(R.string.androidSignInCancelled))
             return
         }
-        channel?.invokeMethod("onOAuthProgress", "Discovering doorbells & setting up notifications…")
+        channel?.invokeMethod("onOAuthProgress", getString(R.string.androidSettingUpNotifications))
         val knownInternalUrl = discoveredInternalUrls[baseUrl]
         syncExecutor.execute {
             try {
                 val ok = HomeAssistantAuth.exchangeCode(
                     applicationContext, baseUrl, code, HomeAssistantAuth.ANDROID_CLIENT_ID, verifier,
                 )
-                if (!ok) error("Token exchange failed")
+                if (!ok) throw DoorbellError(R.string.nativeSignInFailed)
                 HomeAssistantAuth.saveInternalUrl(applicationContext, knownInternalUrl)
                 HomeAssistantAuth.discoverDoorbellsAndWarmup(applicationContext)
-                var setupErr: String? = null
+                var setupErr: DoorbellError? = null
                 var ready = false
                 try {
                     HomeAssistantAuth.setupPushAutomation(applicationContext, refreshTriggers = true)
                     ready = true
                 } catch (e: Exception) {
-                    Log.w("DoorbellCompanion", "Initial push setup note: ${e.message}")
-                    setupErr = e.message
+                    Log.w("DoorbellCompanion", "Initial push setup note: ${e.javaClass.simpleName}")
+                    setupErr = e.userError(R.string.nativeRegistrationFailed)
                 }
                 main.post {
                     if (!isDestroyed) {
@@ -633,7 +636,7 @@ class MainActivity : FlutterActivity() {
             } catch (e: Exception) {
                 main.post {
                     if (!isDestroyed) {
-                        channel?.invokeMethod("onOAuthError", e.message ?: "Connection failed")
+                        channel?.invokeMethod("onOAuthError", e.userError(R.string.nativeSignInFailed).text(this))
                     }
                 }
             }

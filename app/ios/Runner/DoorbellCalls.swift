@@ -467,7 +467,7 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
     super.init()
     let center = UNUserNotificationCenter.current()
     center.delegate = self
-    let join = UNNotificationAction(identifier: "doorbell_join", title: "Join call", options: [.foreground])
+    let join = UNNotificationAction(identifier: "doorbell_join", title: localized("nativeJoinCall"), options: [.foreground])
     center.setNotificationCategories([
       UNNotificationCategory(identifier: "doorbell_answered", actions: [join], intentIdentifiers: [], options: [])
     ])
@@ -517,7 +517,7 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
 
   func receiveIncomingCall(_ value: [AnyHashable: Any], completion: @escaping () -> Void) {
     let id = (value["call_id"] as? String).flatMap(UUID.init(uuidString:)) ?? UUID()
-    let name = value["doorbell_name"] as? String ?? "Doorbell"
+    let name = value["doorbell_name"] as? String ?? localized("nativeDoorbell")
     let camera = value["camera_entity_id"] as? String
     let workerTimeMs = (value["received_at"] as? NSNumber)?.int64Value
       ?? (value["received_at"] as? String).flatMap(Int64.init)
@@ -588,7 +588,7 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
         self.postDoorbellNotification(
           callID: id,
           doorbellName: doorbellName,
-          body: "Missed doorbell",
+          body: localized("nativeMissedDoorbell"),
           snapshot: snapshotData,
           onlyWhileRinging: false,
           backgroundTaskName: "Post missed doorbell notification",
@@ -734,7 +734,7 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
     provider.reportCall(with: id, endedAt: Date(), reason: .answeredElsewhere)
     active.notificationTask?.cancel()
     postDoorbellNotification(
-      callID: id, doorbellName: active.media.bell.name, body: "Answered elsewhere",
+      callID: id, doorbellName: active.media.bell.name, body: localized("nativeAnsweredElsewhere"),
       snapshot: active.snapshotData, onlyWhileRinging: false, backgroundTaskName: "Report doorbell pickup",
       after: active.notificationTask, removeFallback: true,
       joinRing: canJoin ? active.shared?.ringID : nil, camera: active.media.bell.camera
@@ -768,7 +768,7 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
     active?.notificationTask = postDoorbellNotification(
       callID: callID,
       doorbellName: doorbellName,
-      body: "Someone is at the door",
+      body: localized("nativeSomeoneAtDoor"),
       snapshot: data,
       onlyWhileRinging: true,
       backgroundTaskName: "Post doorbell snapshot",
@@ -789,7 +789,7 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
             self?.active?.answered == false else { return }
       let content = UNMutableNotificationContent()
       content.title = doorbellName
-      content.body = "Missed doorbell"
+      content.body = localized("nativeMissedDoorbell")
       content.threadIdentifier = "doorbell"
       let trigger = UNTimeIntervalNotificationTrigger(timeInterval: Self.missedFallbackDelaySeconds, repeats: false)
       do {
@@ -933,8 +933,8 @@ final class DoorbellCalls: NSObject, @preconcurrency PKPushRegistryDelegate, @pr
 
   private func joinUnavailable() {
     guard let root = currentWindow?.rootViewController, root.presentedViewController == nil else { return }
-    let alert = UIAlertController(title: "This call is no longer available", message: nil, preferredStyle: .alert)
-    alert.addAction(UIAlertAction(title: "OK", style: .default))
+    let alert = UIAlertController(title: localized("nativeCallUnavailable"), message: nil, preferredStyle: .alert)
+    alert.addAction(UIAlertAction(title: localized("iosOk"), style: .default))
     root.present(alert, animated: true)
   }
 

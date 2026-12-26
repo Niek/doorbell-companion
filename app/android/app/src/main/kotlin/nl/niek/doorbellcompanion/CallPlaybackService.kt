@@ -20,7 +20,9 @@ class CallPlaybackService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val channel = NotificationChannel(CHANNEL, "Ongoing calls", NotificationManager.IMPORTANCE_LOW)
+        val channel = NotificationChannel(
+            CHANNEL, getString(R.string.androidOngoingCalls), NotificationManager.IMPORTANCE_LOW,
+        )
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         val open = Intent(this, CallActivity::class.java)
             .setAction(RETURN_TO_CALL)
@@ -28,8 +30,8 @@ class CallPlaybackService : Service() {
         val pending = PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE)
         val builder = Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_stat_doorbell)
-            .setContentTitle("Doorbell call in progress")
-            .setContentText("Tap to return to the call")
+            .setContentTitle(getString(R.string.androidCallInProgress))
+            .setContentText(getString(R.string.androidReturnToCall))
             .setContentIntent(pending)
             .setCategory(Notification.CATEGORY_CALL)
             .setOngoing(true)

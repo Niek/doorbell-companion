@@ -112,6 +112,7 @@ export function checkRelay(env) {
 }
 
 function checks(opts) {
+  run(process.execPath, '../tool/translate.mjs', '--check');
   if (opts.android) {
     for (const file of ['key.properties','upload-keystore.jks']) {
       if (!statSync(join(dir, 'android', file)).size) throw Error(`Empty ${file}`);

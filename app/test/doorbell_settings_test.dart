@@ -1,3 +1,4 @@
+import 'package:doorbell_companion/l10n/app_localizations.dart';
 import 'package:doorbell_companion/main.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -42,7 +43,11 @@ void main() {
       final controller = DoorbellCompanionController();
       addTearDown(controller.dispose);
       await tester.pumpWidget(
-        MaterialApp(home: SettingsScreen(controller: controller)),
+        MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: SettingsScreen(controller: controller),
+        ),
       );
       await tester.pumpAndSettle();
       expect(find.text('Gate'), findsOneWidget);
