@@ -188,7 +188,7 @@ Architecture notes for Android and iOS live in [`app/README.md`](app/README.md).
 
 ## Build from source & self-hosting
 
-Requires Flutter with Dart `^3.14` (CI uses Flutter `3.50.1`).
+Requires Flutter 3.50.2 or newer for `gen-l10n` with `material_ui` (CI uses Flutter `3.50.3`).
 
 ### Android
 

@@ -5,6 +5,7 @@ version: 1.0.25+28
 
 environment:
   sdk: ^3.14.0
+  flutter: '>=3.50.2' # gen-l10n support for standalone material_ui delegates.
 
 dependencies:
   flutter:
