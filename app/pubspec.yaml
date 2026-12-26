@@ -9,6 +9,9 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  intl: any # Use the version pinned by flutter_localizations.
   material_ui: ^1.11.1
 
 dev_dependencies:
@@ -17,6 +20,7 @@ dev_dependencies:
   flutter_lints: ^6.0.0
 
 flutter:
+  generate: true
   uses-material-design: true
   assets:
     - assets/doorbell_automation.json

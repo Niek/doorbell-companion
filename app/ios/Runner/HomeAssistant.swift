@@ -10,20 +10,20 @@ struct DoorbellCompanionError: LocalizedError {
 }
 
 struct HAAuthRejectedError: LocalizedError {
-  var errorDescription: String? { "Home Assistant rejected the session" }
+  var errorDescription: String? { localized("iosSessionRejected") }
 }
 
 struct HARefreshRejectedError: LocalizedError {
-  var errorDescription: String? { "Sign in to Home Assistant again" }
+  var errorDescription: String? { localized("nativeSignInAgain") }
 }
 
 struct HARefreshFailedError: LocalizedError {
   let retryable: Bool
-  var errorDescription: String? { "Could not refresh Home Assistant sign-in" }
+  var errorDescription: String? { localized("nativeRefreshSignInFailed") }
 }
 
 struct HAWebSocketUnavailableError: LocalizedError {
-  var errorDescription: String? { "Home Assistant WebSocket is unreachable" }
+  var errorDescription: String? { localized("iosSocketUnavailable") }
 }
 
 func isHomeAssistantTransportError(_ failure: Error) -> Bool {
@@ -41,7 +41,7 @@ func isHomeAssistantTransportError(_ failure: Error) -> Bool {
 struct HAHTTPError: LocalizedError {
   let status: Int
   let path: String
-  var errorDescription: String? { "Home Assistant returned HTTP \(status) for \(path)" }
+  var errorDescription: String? { localized("iosHttpError", String(status), path) }
 }
 
 /// A Home Assistant entity that can be triggered with one tap from the call screen.
@@ -353,10 +353,10 @@ final class HomeAssistant {
           let host = components?.host, !host.isEmpty,
           components?.user == nil, components?.password == nil,
           components?.query == nil, components?.fragment == nil else {
-      throw DoorbellCompanionError("Enter a valid Home Assistant URL")
+      throw DoorbellCompanionError(localized("iosValidUrlRequired"))
     }
     while components?.path.hasSuffix("/") == true { components?.path.removeLast() }
-    guard let url = components?.url else { throw DoorbellCompanionError("Invalid Home Assistant URL") }
+    guard let url = components?.url else { throw DoorbellCompanionError(localized("iosInvalidUrl")) }
     return url
   }
 
@@ -411,7 +411,7 @@ final class HomeAssistant {
     ])
     guard let access = response["access_token"] as? String,
           let refresh = response["refresh_token"] as? String else {
-      throw DoorbellCompanionError("Home Assistant did not return sign-in credentials")
+      throw DoorbellCompanionError(localized("iosMissingCredentials"))
     }
     let value = HACredentials(
       url: url, clientID: Self.clientID, refreshToken: refresh, accessToken: access,
@@ -442,7 +442,7 @@ final class HomeAssistant {
 
   func accessToken(forceRefresh: Bool = false) async throws -> String {
     if let refreshTask { return try await refreshTask.value }
-    guard let credentials else { throw DoorbellCompanionError("Sign in to Home Assistant first") }
+    guard let credentials else { throw DoorbellCompanionError(localized("nativeSignInFirst")) }
     if !forceRefresh && credentials.expiration.timeIntervalSinceNow > 120 {
       return credentials.accessToken
     }
@@ -458,7 +458,7 @@ final class HomeAssistant {
             do {
               let response = try await self.tokenResponse(url: endpoint, fields: fields)
               guard let access = response["access_token"] as? String, !access.isEmpty else {
-                throw DoorbellCompanionError("Home Assistant did not return an access token")
+                throw DoorbellCompanionError(localized("iosMissingToken"))
               }
               var updated = credentials
               updated.accessToken = access
@@ -505,7 +505,7 @@ final class HomeAssistant {
     let socket = HASocket(baseURL: endpoint, session: session ?? webSockets)
     do {
       guard try await socket.receive()["type"] as? String == "auth_required" else {
-        throw DoorbellCompanionError("Unexpected Home Assistant WebSocket response")
+        throw DoorbellCompanionError(localized("iosUnexpectedSocketResponse"))
       }
       let access = try await token()
       try Task.checkCancellation()
@@ -515,7 +515,7 @@ final class HomeAssistant {
         throw HAAuthRejectedError()
       }
       guard responseType == "auth_ok" else {
-        throw DoorbellCompanionError("Home Assistant rejected the camera session")
+        throw DoorbellCompanionError(localized("iosCameraSessionRejected"))
       }
       return socket
     } catch {
@@ -904,7 +904,7 @@ final class HomeAssistant {
       ]) { _, new in new })
       guard let object = try JSONSerialization.jsonObject(with: response) as? JSON,
             let webhook = object["webhook_id"] as? String else {
-        throw DoorbellCompanionError("Home Assistant did not register this iPhone")
+        throw DoorbellCompanionError(localized("iosRegistrationFailed"))
       }
       deviceRegistration = webhook
       registrationServer = url
@@ -933,7 +933,7 @@ final class HomeAssistant {
         householdReady = false
       }
     }
-    guard let registration = deviceRegistration else { throw DoorbellCompanionError("Missing phone registration") }
+    guard let registration = deviceRegistration else { throw DoorbellCompanionError(localized("iosMissingRegistration")) }
     var routes: [String: [String: String]] = [:]
     for bell in enabled {
       for entity in bell.triggers {
@@ -951,7 +951,7 @@ final class HomeAssistant {
       ],
     ])
     guard (try JSONSerialization.jsonObject(with: result) as? JSON)?["success"] as? Bool == true else {
-      throw DoorbellCompanionError("Home Assistant could not save this phone's doorbell subscriptions")
+      throw DoorbellCompanionError(localized("nativeSaveSubscriptionsFailed"))
     }
     // The phone is registered either way, so calls start as soon as an administrator signs in.
     guard householdReady else {
@@ -966,8 +966,7 @@ final class HomeAssistant {
     }
   }
 
-  static let needsHouseholdSetup =
-    "Ask a Home Assistant administrator to sign in to Doorbell Companion once to set up doorbell calls"
+  static let needsHouseholdSetup = localized("nativeNeedsHouseholdSetup")
 
   private func registrationInfo(appData: JSON) -> JSON {
     [
@@ -981,7 +980,7 @@ final class HomeAssistant {
   /// entities expose their config ID as the `id` attribute, which any user can read.
   private func sharedAutomationEnabled(at endpoint: URL, token: String) async throws -> Bool {
     guard let id = try Self.sharedAutomationTemplate()["id"] as? String else {
-      throw DoorbellCompanionError("Invalid doorbell automation template")
+      throw DoorbellCompanionError(localized("iosInvalidAutomation"))
     }
     let data = try await request(at: endpoint, path: "api/states", token: token)
     let states = try JSONSerialization.jsonObject(with: data) as? [JSON] ?? []
@@ -996,7 +995,7 @@ final class HomeAssistant {
     guard let assetURL = Bundle.main.privateFrameworksURL?
       .appendingPathComponent("App.framework/flutter_assets/assets/doorbell_automation.json"),
           let config = try JSONSerialization.jsonObject(with: Data(contentsOf: assetURL)) as? JSON else {
-      throw DoorbellCompanionError("Doorbell automation template is missing")
+      throw DoorbellCompanionError(localized("iosMissingAutomation"))
     }
     return config
   }
@@ -1004,7 +1003,7 @@ final class HomeAssistant {
   private func syncSharedAutomation(at endpoint: URL, token: String, refreshTriggers: Bool) async throws {
     var config = try Self.sharedAutomationTemplate()
     guard let id = config["id"] as? String, let dispatchTriggers = config["triggers"] as? [JSON] else {
-      throw DoorbellCompanionError("Invalid doorbell automation template")
+      throw DoorbellCompanionError(localized("iosInvalidAutomation"))
     }
     let path = "api/config/automation/config/\(id)"
     let data = try await request(at: endpoint, path: path, token: token, allowMissing: true)
@@ -1046,7 +1045,7 @@ final class HomeAssistant {
     guard let assetURL = Bundle.main.privateFrameworksURL?
       .appendingPathComponent("App.framework/flutter_assets/assets/doorbell_call_script.json"),
           var config = try JSONSerialization.jsonObject(with: Data(contentsOf: assetURL)) as? JSON else {
-      throw DoorbellCompanionError("Doorbell call script template is missing")
+      throw DoorbellCompanionError(localized("iosMissingScript"))
     }
     config.removeValue(forKey: "id")
     let path = "api/config/script/config/\(Self.callScriptID)"
@@ -1184,7 +1183,7 @@ final class HomeAssistant {
       }
 
       guard await revokeSession(at: [endpoint] + endpoints.filter { $0 != endpoint }, token: credentials.refreshToken) else {
-        throw DoorbellCompanionError("Could not revoke the Home Assistant session. Check the connection and try Disconnect again.")
+        throw DoorbellCompanionError(localized("nativeRevokeSessionFailed"))
       }
     }
     let notice = notice(for: outcome)
@@ -1201,12 +1200,11 @@ final class HomeAssistant {
   }
 
   private var removableEntryNotice: String {
-    "Signed out. A Home Assistant administrator can remove \"\(name)\" under Settings > Devices & services > Mobile App."
+    localized("nativeRemovableEntry", name)
   }
 
   private var stillRegisteredNotice: String {
-    "Signed out, but this phone may still get doorbell notifications. Ask a Home Assistant administrator " +
-      "to remove \"\(name)\" under Settings > Devices & services > Mobile App."
+    localized("nativeStillRegistered", name)
   }
 
   /// Leaves a registration that this session cannot delete without a push target or doorbells.
@@ -1258,7 +1256,7 @@ final class HomeAssistant {
         if !data.isEmpty {
           let config = try? JSONSerialization.jsonObject(with: data) as? JSON
           guard let id = config?["hass_device_id"] as? String, !id.isEmpty else {
-            throw DoorbellCompanionError("Home Assistant did not identify the phone registration")
+            throw DoorbellCompanionError(localized("nativeUnknownRegistration"))
           }
           hassDeviceID = id
         }
@@ -1269,19 +1267,19 @@ final class HomeAssistant {
     let socket = try await authorizedSocket(at: endpoint, token: token, session: session)
     defer { socket.close() }
     guard let devices = try await socket.command("config/device_registry/list") as? [JSON] else {
-      throw DoorbellCompanionError("Could not read the Home Assistant device registry")
+      throw DoorbellCompanionError(localized("iosDeviceRegistryFailed"))
     }
     let matching = devices.filter { device in
       (device["identifiers"] as? [[String]])?.contains(["mobile_app", deviceID]) == true
     }
     if hassDeviceID == nil, matching.isEmpty { return nil }
     guard let hassDeviceID, let device = matching.first(where: { $0["id"] as? String == hassDeviceID }) else {
-      throw DoorbellCompanionError("Could not verify that the Home Assistant registration belongs to this phone")
+      throw DoorbellCompanionError(localized("nativeRegistrationMismatch"))
     }
     let entries = device["config_entries"] as? [String]
     let entryID = entries.map { $0.count == 1 ? $0[0] : "" } ?? device["config_entry_id"] as? String
     guard let entryID, !entryID.isEmpty else {
-      throw DoorbellCompanionError("Could not identify the phone's Mobile App entry in Home Assistant")
+      throw DoorbellCompanionError(localized("nativeUnknownMobileApp"))
     }
     return entryID
   }
@@ -1295,7 +1293,7 @@ final class HomeAssistant {
     } catch let error as HAHTTPError where error.status == 401 || error.status == 403 {
       return false
     } catch {
-      throw DoorbellCompanionError("Could not remove the phone registration. \(error.localizedDescription)")
+      throw DoorbellCompanionError(localized("iosRemoveRegistrationFailed", error.localizedDescription))
     }
   }
 
@@ -1321,7 +1319,7 @@ final class HomeAssistant {
   /// Races all deduplicated endpoints in parallel so cellular doesn't wait for a dead LAN timeout.
   private func reachableEndpoint(token: String) async throws -> URL {
     let candidates = endpoints
-    guard !candidates.isEmpty else { throw DoorbellCompanionError("Home Assistant is unreachable") }
+    guard !candidates.isEmpty else { throw DoorbellCompanionError(localized("iosHomeAssistantUnreachable")) }
     if candidates.count == 1 {
       _ = try await request(at: candidates[0], path: "api/", token: token)
       return candidates[0]
@@ -1342,7 +1340,7 @@ final class HomeAssistant {
       return nil
     }
     try Task.checkCancellation()
-    guard let winner else { throw DoorbellCompanionError("Home Assistant is unreachable") }
+    guard let winner else { throw DoorbellCompanionError(localized("iosHomeAssistantUnreachable")) }
     return winner
   }
 
@@ -1480,7 +1478,7 @@ final class HomeAssistant {
     }
     guard let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode),
           let result = try JSONSerialization.jsonObject(with: data) as? JSON else {
-      throw DoorbellCompanionError("Home Assistant sign-in failed")
+      throw DoorbellCompanionError(localized("iosSignInFailed"))
     }
     return result
   }
@@ -1510,13 +1508,13 @@ final class HomeAssistant {
     if status == errSecItemNotFound {
       status = SecItemAdd(keychainQuery.merging(attributes) { _, new in new } as CFDictionary, nil)
     }
-    guard status == errSecSuccess else { throw DoorbellCompanionError("Could not save Home Assistant sign-in") }
+    guard status == errSecSuccess else { throw DoorbellCompanionError(localized("iosSaveSignInFailed")) }
   }
 
   private static func deleteCredentials() throws {
     let status = SecItemDelete(keychainQuery as CFDictionary)
     guard status == errSecSuccess || status == errSecItemNotFound else {
-      throw DoorbellCompanionError("Could not clear this phone's Home Assistant sign-in. Try Disconnect again.")
+      throw DoorbellCompanionError(localized("iosClearSignInFailed"))
     }
   }
 }
@@ -1547,10 +1545,10 @@ final class HASocket {
       switch try await task.receive() {
       case .string(let value): data = Data(value.utf8)
       case .data(let value): data = value
-      @unknown default: throw DoorbellCompanionError("Unknown Home Assistant WebSocket response")
+      @unknown default: throw DoorbellCompanionError(localized("iosUnknownSocketResponse"))
       }
       guard let result = try JSONSerialization.jsonObject(with: data) as? JSON else {
-        throw DoorbellCompanionError("Invalid Home Assistant WebSocket response")
+        throw DoorbellCompanionError(localized("iosInvalidSocketResponse"))
       }
       return result
     } onCancel: {
@@ -1583,7 +1581,7 @@ final class HASocket {
       if message["success"] as? Bool == true {
         results[index] = message["result"]
       } else if requests[index].required {
-        throw DoorbellCompanionError("Home Assistant rejected \(requests[index].type)")
+        throw DoorbellCompanionError(localized("iosRequestRejected", requests[index].type))
       }
     }
     return results

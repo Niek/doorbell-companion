@@ -27,6 +27,7 @@ Doorbell Companion rings your phone like a real call instead—a full-screen cal
 - **Call actions.** In **Settings → Doorbells**, add shortcuts for one or all doorbells. Open locks and covers, toggle lights, switches or automations, press buttons or run scripts. Scripts receive `camera_entity_id` and `doorbell_name`. Android requires unlocking unless you enable **Allow on lock screen** for that action.
 - **Zero-config onboarding.** Finds Home Assistant on your Wi-Fi, signs in via Home Assistant's own login page, and creates one shared ring automation for every phone in your household.
 - **Per-phone doorbell toggles.** Choose which doorbells ring each phone independently in **Settings**.
+- **Languages.** The app follows your phone’s language in English, Dutch, German, French, Spanish, Italian and Portuguese. [Help improve translations](docs/translations.md).
 - **Shared calls.** Answer on one phone to silence the others. Tap **Join call** on the **Answered elsewhere** notification to join. Declining silences only your phone.
 - **Private by design.** Video, audio, snapshots, and Home Assistant credentials stay strictly between your phone and your Home Assistant. The stateless push relay only forwards ring notifications and stores no user data ([Privacy Policy](PRIVACY.md)).
 

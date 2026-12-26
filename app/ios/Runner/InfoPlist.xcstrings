@@ -1,0 +1,147 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+    "NSLocalNetworkUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Find and connect to Home Assistant and your doorbell on your local network."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Doorbell Companion sucht in deinem lokalen Netzwerk nach Home Assistant und deiner Türklingel und stellt eine Verbindung zu beiden her."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Permite detectar Home Assistant y tu timbre en la red local y conectarse a ellos."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Doorbell Companion recherche Home Assistant et votre sonnette sur votre réseau local pour s’y connecter."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Consente di trovare Home Assistant e il campanello sulla rete locale e di connettersi a entrambi."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zoek op je lokale netwerk naar Home Assistant en je deurbel om er verbinding mee te maken."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Permite encontrar o Home Assistant e a campainha na rede local e se conectar a eles."
+          }
+        }
+      }
+    },
+    "NSCameraUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Doorbell Companion uses the WebRTC video library to display live video from your doorbell camera."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Doorbell Companion nutzt die WebRTC-Videobibliothek, um Live-Video von deiner Türklingelkamera anzuzeigen."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Doorbell Companion utiliza la biblioteca de vídeo WebRTC para mostrar vídeo en directo desde la cámara de tu timbre."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Doorbell Companion utilise la bibliothèque vidéo WebRTC pour afficher la vidéo en direct de la caméra de votre sonnette."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Doorbell Companion utilizza la libreria video WebRTC per mostrare il video in diretta dalla videocamera del tuo campanello."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Doorbell Companion gebruikt de WebRTC-videobibliotheek om livebeelden van je deurbel te tonen."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O Doorbell Companion usa a biblioteca de vídeo WebRTC para exibir vídeo ao vivo da câmera da sua campainha."
+          }
+        }
+      }
+    },
+    "NSMicrophoneUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Talk to visitors when you answer a doorbell call."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sprich mit Besuchern, wenn du einen Klingelanruf annimmst."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Habla con los visitantes cuando respondas a una llamada del timbre."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Parlez aux visiteurs lorsque vous répondez à un appel de sonnette."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Parla con i visitatori quando rispondi a una chiamata del campanello."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Praat met bezoekers als je een deurbeloproep beantwoordt."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fale com os visitantes ao atender uma chamada da campainha."
+          }
+        }
+      }
+    }
+  },
+  "version": "1.0"
+}

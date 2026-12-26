@@ -22,6 +22,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
+import android.os.LocaleList
 import android.os.Looper
 import android.os.VibrationAttributes
 import android.os.VibrationEffect
@@ -90,7 +91,7 @@ object RingNotification {
     const val EXTRA_JOIN_NOTIFICATION = "join_notification"
     internal const val THUMBNAIL_SIZE_PX = 160
     private const val BIG_PICTURE_MAX_PX = 400
-    @Volatile private var channelsCreated = false
+    @Volatile private var channelLocales: LocaleList? = null
 
     private val main = Handler(Looper.getMainLooper())
     private val ringSequence = AtomicLong(System.currentTimeMillis())
@@ -100,7 +101,7 @@ object RingNotification {
 
     private var sharedCall: SharedCall? = null
     private var activeRingId: Long = 0L
-    private var activeDoorbellName: String = "Doorbell"
+    private lateinit var activeDoorbellName: String
     private var activeCameraEntityId: String? = null
     private var activeSnapshot: Bitmap? = null
     private var activeCallActivity: WeakReference<CallActivity>? = null
@@ -108,38 +109,46 @@ object RingNotification {
     private var ringTimeoutRunnable: Runnable? = null
 
     fun createChannel(context: Context) {
-        if (channelsCreated) return
+        val locales = context.resources.configuration.locales
+        if (channelLocales == locales) return
         val nm = context.getSystemService(NotificationManager::class.java)
         // This channel's sound is the ringtone RingtoneService loops, so users choose it in
         // the system notification settings. Android keeps a user's sound when the channel
         // is created again, so only the name and description below change on existing installs.
-        val channel = NotificationChannel(CHANNEL, "Doorbell ringtone", NotificationManager.IMPORTANCE_HIGH).apply {
-            description = "Choose the sound that rings when someone is at the door"
+        val channel = NotificationChannel(
+            CHANNEL,
+            context.getString(R.string.androidRingtoneChannel),
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = context.getString(R.string.androidRingtoneHint)
             setSound(
                 RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE),
                 AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE).build()
             )
             enableVibration(true)
         }
-        val loopChannel = NotificationChannel(LOOP_CHANNEL, "Doorbell calls", NotificationManager.IMPORTANCE_HIGH).apply {
-            description = "Incoming call screen. Choose the sound under Doorbell ringtone. " +
-                "Turn on Override Do Not Disturb to ring during Do Not Disturb."
+        val loopChannel = NotificationChannel(
+            LOOP_CHANNEL,
+            context.getString(R.string.androidCallsChannel),
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = context.getString(R.string.androidCallsHint)
             setSound(null, null)
             enableVibration(true)
         }
         val missedChannel = NotificationChannel(
             MISSED_CHANNEL,
-            "Missed doorbell calls",
+            context.getString(R.string.androidMissedCallsChannel),
             NotificationManager.IMPORTANCE_DEFAULT,
         ).apply {
-            description = "Missed doorbell rings"
+            description = context.getString(R.string.androidMissedCallsHint)
             setSound(null, null)
             enableVibration(false)
         }
         nm.createNotificationChannel(channel)
         nm.createNotificationChannel(loopChannel)
         nm.createNotificationChannel(missedChannel)
-        channelsCreated = true
+        channelLocales = locales
     }
 
     fun show(context: Context, doorbellName: String, cameraEntityId: String?, sharedId: String?) {
@@ -364,7 +373,7 @@ object RingNotification {
             .setSmallIcon(R.drawable.ic_stat_doorbell)
             .setColor(0xFF2F6BFF.toInt())
             .setContentTitle(doorbellName)
-            .setContentText(if (elsewhere) "Answered elsewhere" else "Missed doorbell")
+            .setContentText(context.getString(if (elsewhere) R.string.nativeAnsweredElsewhere else R.string.nativeMissedDoorbell))
             .setCategory(if (elsewhere) Notification.CATEGORY_STATUS else Notification.CATEGORY_MISSED_CALL)
             .setWhen(now)
             .setShowWhen(true)
@@ -373,7 +382,8 @@ object RingNotification {
             .apply {
                 if (joinIntent != null) {
                     val icon = Icon.createWithResource(context, R.drawable.ic_call)
-                    addAction(Notification.Action.Builder(icon, "Join call", joinIntent).build())
+                    val joinLabel = context.getString(R.string.nativeJoinCall)
+                    addAction(Notification.Action.Builder(icon, joinLabel, joinIntent).build())
                 }
             }
 
@@ -444,13 +454,14 @@ object RingNotification {
      * MediaPlayer on the calling thread.
      */
     fun ringtoneTitle(context: Context): String {
-        val uri = ringtoneUri(context) ?: return "Silent"
+        val uri = ringtoneUri(context) ?: return context.getString(R.string.androidSilent)
         if (uri == Settings.System.DEFAULT_RINGTONE_URI) {
             val phoneRingtone = RingtoneManager.getActualDefaultRingtoneUri(context, RingtoneManager.TYPE_RINGTONE)
                 ?.let { soundTitle(context, it) }
-            return if (phoneRingtone != null) "Phone ringtone ($phoneRingtone)" else "Phone ringtone"
+                ?: return context.getString(R.string.androidPhoneRingtone)
+            return context.getString(R.string.androidPhoneRingtoneName, phoneRingtone)
         }
-        return soundTitle(context, uri) ?: "Custom sound"
+        return soundTitle(context, uri) ?: context.getString(R.string.androidCustomSound)
     }
 
     private fun soundTitle(context: Context, uri: Uri): String? {
@@ -508,7 +519,7 @@ object RingNotification {
     fun build(
         context: Context,
         looping: Boolean,
-        doorbellName: String = "Doorbell",
+        doorbellName: String = context.getString(R.string.nativeDoorbell),
         cameraEntityId: String? = null,
         thumbnail: Bitmap? = null,
         publicVersion: Notification? = null,
@@ -533,8 +544,8 @@ object RingNotification {
         val builder = Notification.Builder(context, if (looping) LOOP_CHANNEL else CHANNEL)
             .setSmallIcon(R.drawable.ic_stat_doorbell)
             .setColor(0xFF2F6BFF.toInt())
-            .setContentTitle("$doorbellName ringing")
-            .setContentText("Someone is at the door")
+            .setContentTitle(context.getString(R.string.androidRinging, doorbellName))
+            .setContentText(context.getString(R.string.nativeSomeoneAtDoor))
             .setCategory(Notification.CATEGORY_CALL)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setContentIntent(pending)
@@ -552,8 +563,8 @@ object RingNotification {
             builder.setStyle(Notification.CallStyle.forIncomingCall(caller.build(), decline, answer))
         } else {
             thumbnail?.let { builder.setLargeIcon(it) }
-            builder.addAction(R.drawable.ic_call_end, "Decline", decline)
-            builder.addAction(R.drawable.ic_call, "Answer", answer)
+            builder.addAction(R.drawable.ic_call_end, context.getString(R.string.androidDecline), decline)
+            builder.addAction(R.drawable.ic_call, context.getString(R.string.androidAnswer), answer)
         }
         return builder.build()
     }
@@ -576,7 +587,8 @@ class RingtoneService : Service() {
         }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val doorbellName = intent?.getStringExtra("doorbell_name")?.takeIf { it.isNotBlank() } ?: "Doorbell"
+        val doorbellName = intent?.getStringExtra("doorbell_name")?.takeIf { it.isNotBlank() }
+            ?: getString(R.string.nativeDoorbell)
         val cameraEntityId = intent?.getStringExtra("camera_entity_id")?.takeIf { it.isNotBlank() }
         val ringId = intent?.getLongExtra(RingNotification.EXTRA_RING_ID, 0L) ?: 0L
         val notification = RingNotification.build(this, true, doorbellName, cameraEntityId, ringId = ringId)

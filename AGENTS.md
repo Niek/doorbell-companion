@@ -11,8 +11,13 @@ Doorbell Companion handles incoming doorbell calls from Home Assistant on Androi
 
 The Android application ID and iOS bundle ID are both `nl.niek.doorbellcompanion`.
 
+## Localisation
+
+Keep app-owned messages in [app_en.arb](app/lib/l10n/app_en.arb), including native calls, notifications and iOS permission prompts. Run `node tool/translate.mjs` from the root after edits and commit the updated ARBs, lockfile and native resources. See [translations](docs/translations.md) for key naming, Gemini setup and manual corrections.
+
 ## Local checks
 
+- From the root, run `node --test tool/translate.test.mjs` and `node tool/translate.mjs --check` offline.
 - From `app/`, run `flutter pub get` and `flutter analyze`. Match the Flutter version in the Android workflow when reproducing CI.
 - From `app/`, run `flutter build apk --release` for Android or `flutter build ios --simulator` on macOS for an iOS compile check. Use a signed iPhone build to verify APNs VoIP delivery and CallKit.
 - In the app, use **View live** on a doorbell for camera and audio, then **Test ring** with the phone locked to verify the Home Assistant push path.

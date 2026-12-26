@@ -167,7 +167,7 @@ class HomeAssistantRemote(
 ) {
     @Volatile private var onVideo: (VideoTrack) -> Unit = {}
     @Volatile private var onAudioAvailable: () -> Unit = {}
-    @Volatile private var status: (String) -> Unit = {}
+    @Volatile private var status: (Status) -> Unit = {}
     @Volatile private var onMicState: (Boolean) -> Unit = {}
     @Volatile private var onSnapshot: (Bitmap) -> Unit = {}
     private val executor = Executors.newSingleThreadExecutor()
@@ -177,14 +177,14 @@ class HomeAssistantRemote(
     private val connectionTimeout = Runnable {
         schedule {
             if (!iceConnected && SystemClock.uptimeMillis() >= connectionDeadline) {
-                reportFailure("Camera connection timed out", retryable = true)
+                reportFailure(context.getString(R.string.nativeCameraTimeout), retryable = true)
             }
         }
     }
     private val mediaDisconnectTimeout = Runnable {
         schedule {
             if (iceState == PeerConnection.IceConnectionState.DISCONNECTED) {
-                reportFailure("Camera connection interrupted", retryable = true)
+                reportFailure(context.getString(R.string.nativeCameraInterrupted), retryable = true)
             }
         }
     }
@@ -212,7 +212,7 @@ class HomeAssistantRemote(
     @Volatile private var currentVideoTrack: VideoTrack? = null
     @Volatile private var latestSnapshot: Bitmap? = null
     @Volatile private var firstFrameDecoded = false
-    @Volatile private var latestStatus: String = "Connecting to Home Assistant…"
+    @Volatile private var latestStatus = Status.CONNECTING
     @Volatile private var onFailure: (Failure) -> Unit = {}
     @Volatile private var failure: Failure? = null
     private var iceState = PeerConnection.IceConnectionState.NEW
@@ -249,7 +249,21 @@ class HomeAssistantRemote(
 
     data class Failure(val message: String, val retryable: Boolean, val requiresSignIn: Boolean)
 
-    private fun reportStatus(msg: String) {
+    enum class Status(val label: Int, val connected: Boolean = false) {
+        CONNECTING(R.string.androidConnectingHomeAssistant),
+        NEEDS_SETUP(R.string.androidConnectFirst),
+        CONNECTING_CAMERA(R.string.nativeConnectingCamera),
+        ONE_WAY_AUDIO(R.string.androidOneWayAudio, connected = true),
+        MIC_OFF(R.string.androidMicrophoneOff, connected = true),
+        TWO_WAY_AUDIO(R.string.androidTwoWayAudio, connected = true),
+        LIVE_AUDIO(R.string.androidLiveAudio, connected = true);
+
+        // Keep the first-frame label until pickup, even if audio status changes.
+        fun shouldDisplay(firstFrameRendered: Boolean, answered: Boolean) =
+            !firstFrameRendered || answered || !connected
+    }
+
+    private fun reportStatus(msg: Status) {
         if (failure != null) return
         latestStatus = msg
         status(msg)
@@ -268,7 +282,7 @@ class HomeAssistantRemote(
     fun attachListeners(
         videoListener: (VideoTrack) -> Unit,
         audioListener: () -> Unit,
-        statusListener: (String) -> Unit,
+        statusListener: (Status) -> Unit,
         failureListener: (Failure) -> Unit,
         micStateListener: (Boolean) -> Unit = {},
         snapshotListener: (Bitmap) -> Unit = {},
@@ -296,7 +310,7 @@ class HomeAssistantRemote(
         val prefs = HomeAssistantAuth.prefs(context)
         val urls = HomeAssistantAuth.endpoints(context)
         if (urls.isEmpty()) {
-            reportStatus("Connect Home Assistant first")
+            reportStatus(Status.NEEDS_SETUP)
             return
         }
         val internalUrl = HomeAssistantAuth.getInternalUrl(context)
@@ -362,7 +376,7 @@ class HomeAssistantRemote(
             }
             schedule {
                 when {
-                    token == null -> reportFailure("Could not refresh Home Assistant sign-in", retryable = true)
+                    token == null -> reportFailure(context.getString(R.string.nativeRefreshSignInFailed), retryable = true)
                     forceRefresh || racingSockets.isEmpty() -> {
                         armConnectionTimeout()
                         currentToken = token
@@ -378,7 +392,7 @@ class HomeAssistantRemote(
     }
 
     private fun reportSignInRequired() {
-        reportFailure("Sign in to Home Assistant again", requiresSignIn = true)
+        reportFailure(context.getString(R.string.nativeSignInAgain), requiresSignIn = true)
     }
 
     /** Keeps cold WebRtcEngine initialization off `executor` so WebSocket auth is never blocked. */
@@ -394,7 +408,7 @@ class HomeAssistantRemote(
                     schedule { createPeerAndOffer(iceServers) }
                 } catch (e: Exception) {
                     Log.w("DoorbellCompanion", "WebRTC warmup failed: ${e.javaClass.simpleName}")
-                    schedule { reportFailure("Could not start WebRTC") }
+                    schedule { reportFailure(context.getString(R.string.nativeStartWebRtcFailed)) }
                 }
             }
         }
@@ -483,10 +497,10 @@ class HomeAssistantRemote(
         authRequiredSockets.remove(socket)
         if (!wsAuthed && racingSockets.isEmpty()) {
             if (connectionDeadline != Long.MAX_VALUE) {
-                reportFailure("Could not reach Home Assistant", retryable = true)
+                reportFailure(context.getString(R.string.nativeReachFailed), retryable = true)
             }
         } else if (socket === ws && !remoteDescriptionSet) {
-            reportFailure("Lost connection to Home Assistant", retryable = true)
+            reportFailure(context.getString(R.string.androidConnectionLost), retryable = true)
         }
     }
 
@@ -591,7 +605,8 @@ class HomeAssistantRemote(
                             startPeerSetup(parseIceServers(iceArr?.toString()))
                         }
                     } else if (id == offerMsgId && !msg.optBoolean("success", true)) {
-                        val err = msg.optJSONObject("error")?.optString("message") ?: "WebRTC offer rejected"
+                        val err = msg.optJSONObject("error")?.optNonBlankString("message")
+                            ?: context.getString(R.string.androidOfferRejected)
                         Log.w("DoorbellCompanion", "HA offer failed: $err")
                         if (!iceConnected) reportFailure(err)
                     }
@@ -624,7 +639,7 @@ class HomeAssistantRemote(
                                     }
                                     override fun onSetFailure(error: String) {
                                         Log.w("DoorbellCompanion", "HA setRemoteDescription failed: $error")
-                                        schedule { reportFailure("Camera stream negotiation failed") }
+                                        schedule { reportFailure(context.getString(R.string.androidNegotiationFailed)) }
                                     }
                                 }, SessionDescription(SessionDescription.Type.ANSWER, sdp))
                             }
@@ -644,7 +659,7 @@ class HomeAssistantRemote(
                             }
                         }
                         "error" -> {
-                            val errMsg = ev.optString("message", "Camera stream error")
+                            val errMsg = ev.optString("message", context.getString(R.string.androidStreamError))
                             Log.w("DoorbellCompanion", "HA WebRTC event error: $errMsg")
                             // Once media is connected, ICE decides when the peer must be replaced.
                             if (!iceConnected) reportFailure(errMsg)
@@ -686,7 +701,7 @@ class HomeAssistantRemote(
                                 main.postDelayed(mediaDisconnectTimeout, 2_000)
                             PeerConnection.IceConnectionState.FAILED -> {
                                 timing?.mark("ice_failed")
-                                reportFailure("Remote media connection failed (NAT/ICE)", retryable = true)
+                                reportFailure(context.getString(R.string.nativeMediaConnectionFailed), retryable = true)
                             }
                             else -> Unit
                         }
@@ -783,17 +798,17 @@ class HomeAssistantRemote(
                             }
                         }
                         override fun onSetFailure(error: String) {
-                            schedule { reportFailure("Could not prepare WebRTC offer") }
+                            schedule { reportFailure(context.getString(R.string.androidPrepareOfferFailed)) }
                         }
                     }, offer)
                 }
                 override fun onCreateFailure(error: String) {
-                    schedule { reportFailure("Could not create WebRTC offer") }
+                    schedule { reportFailure(context.getString(R.string.androidCreateOfferFailed)) }
                 }
             }, MediaConstraints())
         } catch (e: Exception) {
             Log.w("DoorbellCompanion", "HA PeerConnection setup failed: ${e.javaClass.simpleName}")
-            reportFailure("Could not start WebRTC")
+            reportFailure(context.getString(R.string.nativeStartWebRtcFailed))
         }
     }
 
@@ -810,7 +825,7 @@ class HomeAssistantRemote(
         val oid = msgIdGen.getAndIncrement()
         offerMsgId = oid
         timing?.mark("ha_offer_sent", "inlined_candidates=$inlinedCount")
-        reportStatus("Connecting camera…")
+        reportStatus(Status.CONNECTING_CAMERA)
         socket.send(
             JSONObject()
                 .put("id", oid)
@@ -911,17 +926,17 @@ class HomeAssistantRemote(
     private fun applyAnsweredAudioState() {
         if (!talkback || !serverAcceptsMic) {
             setMicAttached(false)
-            reportStatus("Connected • Live audio (1-way)")
+            reportStatus(Status.ONE_WAY_AUDIO)
             return
         }
         if (!microphoneAllowed) {
             setMicAttached(false)
-            reportStatus("Connected • Live audio (mic off)")
+            reportStatus(Status.MIC_OFF)
             return
         }
         if (localAudio != null) {
             setMicAttached(true)
-            reportStatus("Connected • Two-way audio")
+            reportStatus(Status.TWO_WAY_AUDIO)
             return
         }
         try {
@@ -939,11 +954,11 @@ class HomeAssistantRemote(
             }
             setMicAttached(attached)
             Log.i("DoorbellCompanion", "HA talkback microphone attached: $attached")
-            reportStatus(if (attached) "Connected • Two-way audio" else "Connected • Live audio (1-way)")
+            reportStatus(if (attached) Status.TWO_WAY_AUDIO else Status.ONE_WAY_AUDIO)
         } catch (e: Exception) {
             Log.w("DoorbellCompanion", "HA microphone attach failed: ${e.javaClass.simpleName}")
             setMicAttached(false)
-            reportStatus("Connected • Live audio")
+            reportStatus(Status.LIVE_AUDIO)
         }
     }
 
